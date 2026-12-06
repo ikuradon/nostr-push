@@ -1,0 +1,253 @@
+# Nostr Web Push Gateway: implementation guide
+
+*Non-normative.* This guide accompanies [NIP-WP](NIP-WP.md). The NIP fixes the wire contract; this document is SHOULD-level advice for building a gateway, running an attached relay, operating a vendor bridge and writing a client SDK. It describes how the reference implementation is meant to work. Other implementations may differ as long as they keep the NIP's observable behaviour. Where this guide uses MUST it repeats a rule whose violation breaks safety or the NIP's guarantees, not an additional wire rule.
+
+Contents: 1 Gateway internals · 2 Relay operators · 3 Vendor bridges · 4 iOS notes · 5 Client SDK · 6 Pilot stages and deferred features.
+
+## 1. Gateway internals
+
+### 1.1 Event sources and the watch set
+
+A subscription's watch set is the union of:
+
+- `attached`: the gateway's `attached_relays`, read through the relay read grant (section 2).
+- With `watches_external`: `nip65_read` (the user's `kind:10002` relays marked `read` or unmarked), `dm_relays` (`kind:10050`, DM filter only), `extra` (client-supplied, up to `max_extra_relays`) and `fallback` (`fallback_relays`).
+- With `accepts_nip9a`: `nip9a` relays, which push to callbacks. The gateway opens no REQ for these on the user's behalf.
+
+Advice:
+
+- When the watch set changes, subscribe to new relays before retiring old ones.
+- Per relay, one REQ per filter group, for example `{"kinds":[1,6,7,16,1111,30023],"#p":["<user>"]}` and, on DM relays, `{"kinds":[1059,4],"#p":["<user>"]}`. Merging many users into one REQ is a later optimisation.
+- Never translate sender filters into `authors` for `kind:1059` or `kind:9735`: the outer author is not the sender.
+- A REQ with neither `EOSE` nor `CLOSED` within about 15 s has failed; retry it. An open socket does not prove a live subscription.
+- Never answer an `AUTH` challenge on an external relay. Track diagnostics per (relay, filter group): `public`, `dm`, `callback`. Mark a group `auth-required` only on a `CLOSED` with prefix `auth-required:` for its REQ, or on an `AUTH` challenge left unanswered (external) or failed, while no event of that group has arrived since. A successfully authenticated attached connection whose DM REQ reached `EOSE` with no events is `quiet`, not `auth-required`. Many relays answer an unauthenticated `kind:1059` REQ with an empty `EOSE`: that is `unverified` and must not count as coverage.
+- Report relays in the user's lists that no source covers as `not-covered`.
+- Extension states the reference gateway may report: `connected` (connected, no accepted REQ yet), `subscribed` (REQ sent, waiting for `EOSE`), `rejected` (REQ refused for a reason other than auth). Clients treat them as not covered.
+- `readiness`: compute per group from the relay states of the enabled sources; a relay covered for one group says nothing about the other. Report `off` when all the group's categories are disabled, and never `ok` while a relay from the user's lists for that group is `not-covered` or a list it needs (for example `kind:10050` for `dm`) is missing. NIP-9A relays count only as `callback-verified`; the client narrows that to the groups in the accepted `kind:30390` revision.
+
+**Capability changes.** Store only sources the gateway offers. When an operator turns on `watches_external`, `fallback_relays` or `accepts_nip9a`, existing subscriptions keep their stored sources; start no external traffic for a subscription until its client PATCHes `relays` to opt in. When a capability is turned off, report the affected sources as `unsupported`.
+
+### 1.2 Bootstrap of lists
+
+The gateway needs `kind:3` (follows), `kind:10000` (public mutes), `kind:10002`, `kind:10050`, and `kind:0` if zaps are enabled. Prefer the signed events the client sends in `lists`. Verify signature and author; keep the newest per kind (`created_at`, ties by lowest id) from any source.
+
+The NIP forbids traffic about a user outside the subscription's enabled sources, so list bootstrap stays inside that boundary:
+
+- Lists arrive primarily as client-supplied signed events (`lists` in create or PATCH, bearer `POST /lists`). The SDK resends them after every follow or mute change.
+- A gateway with `watches_external` may additionally query for the user's lists **only on relay URLs of sources the subscription has enabled**: the `nip65_read` relays (once a `kind:10002` is known), the `dm_relays`, the `extra` relays and, with `fallback` on, `fallback_relays`. Never the user's write relays or the gateway's own discovery relays unless they are such URLs.
+- Attached relays may be read as usual. A consented same-relay refetch of a NIP-9A callback event (`nip9a[].refetch: true`) is not a list query; nothing else is fetched for callback-only users.
+- A closed personal gateway works from `lists` alone.
+
+Report missing lists in `missing_lists`. Without a verified `kind:3`, `follows` matches nobody.
+
+### 1.3 Classification and filtering
+
+- Reply versus mention. The NIP leaves this to each gateway (clients verify only the kind class), so the reference gateway uses one deterministic rule and never fetches parents (fetching would add latency and extra relay queries; the NIP no longer mentions it). For a `kind:1` that tags recipient *U*:
+  1. Parent reference: the `e` tag marked `reply`; else the `e` tag marked `root`; else, if only unmarked `e` tags exist (positional), the last one; no `e` tag means `mention`.
+  2. If the parent `e` tag has an author hint (its pubkey element), *U* gets `reply` iff the hint is *U*.
+  3. Without a hint, *U* gets `reply` iff *U* is the event's only `p` tag; otherwise `mention`.
+  For `kind:1111` (NIP-22) the parent reference is the lowercase `e` (or `a`) tag and its pubkey element is the hint; steps 2 and 3 apply to lowercase `p` tags. Uppercase `P` (root author) alone makes no candidate. `kind:30023` is always `mention`.
+
+  Multi-recipient fixture (author *X*, tags *A*, *B*):
+
+  | Event tags | *A* | *B* |
+  | --- | --- | --- |
+  | `["e",r,"","root"]`, `["e",q,"","reply","<A>"]`, `["p",A]`, `["p",B]` | `reply` | `mention` |
+  | `["e",r,"","root","<B>"]`, `["p",A]`, `["p",B]` | `mention` | `reply` |
+  | `["e",q,"","reply"]` (no hint), `["p",A]`, `["p",B]` | `mention` | `mention` |
+  | `["e",r]`, `["e",q]` (positional, no hint), `["p",A]` | `reply` | — |
+  | no `e` tag, `["p",A]`, `["p",B]` | `mention` | `mention` |
+  | `kind:1111` with `["e",q,"","<B>"]`, `["p",B]`, `["p",A]` | `mention` | `reply` |
+
+  Ship this table as a shared fixture with the SDK and the gateway; add NIP-22 shapes as they come up.
+- Never notify the user's own events.
+- Mutes: NFKC plus case folding on both sides, substring match, public content only. Apply public `kind:10000` tags only for the mute types advertised in `preferences.mutes`, so clients can explain what is effective.
+- Private mutes: decrypt in memory, never log or echo them.
+- Zap validation (deferred): the `description` holds a valid `kind:9734` whose `p` matches the user and the receipt, `e`/`a` match if present; the receipt author equals the `nostrPubkey` of the recipient's LNURL pay endpoint (from `kind:0` `lud16`/`lud06`, fetched under the endpoint rules and cached); the `bolt11` description hash equals SHA-256 of `description` and the amount matches. Any failure or unreachable endpoint: drop and count.
+
+### 1.4 Freshness, deduplication and catch-up
+
+`kind:1059` wraps carry a `created_at` randomised up to two days into the past (NIP-59), so freshness is judged by gateway clock, not `created_at`. Let *M* be the clock margin (1 hour) and *R* the seen-id retention, *R* > 2 days + 2*M* (at least 3 days), at most 7 days.
+
+1. **Baseline.** On the first REQ for a (subscription, relay), use `since` = now − 2 days − *M* for wraps and now for other kinds; mark everything before `EOSE` as seen without notifying. Clients sync their inbox on first start instead.
+2. **Seen set.** Per subscription, across all relays and callbacks. Record **every evaluated id**, including events that were filtered, muted or dropped, not only notified ones; otherwise an event muted two days ago notifies after an unmute and a restart.
+3. **Checkpoint.** Per (relay, filter group), the gateway clock time up to which every result is committed. Never derived from an event's `created_at`.
+   - During a replay (initial or after reconnect), **freeze the starting checkpoint**. Commit each event's seen id and queued push durably as it arrives, and advance the checkpoint only after all preceding results and the `EOSE` have committed. A crash midway through historical results then replays from the frozen point instead of skipping the remainder.
+   - Live events advance the checkpoint only after their own commit.
+   - Quiet but healthy connections: send a periodic liveness probe (a REQ with `limit: 0` answered by `EOSE`) and advance the checkpoint to the probe's send time. Without it a quiet user's checkpoint ages for days and every restart reports a false `gap`.
+4. **Catch-up.** After reconnect or restart, `since` = checkpoint − *M* (wraps: checkpoint − 2 days − *M*), clamped to no earlier than now − *R* + *M*. If clamping cuts the window or the relay's retention is shorter, report a `gap` and do not try to fill it.
+5. **Stale and future events.** Let *T* be the relay checkpoint for events received during catch-up and first-seen time otherwise. Do not notify a wrap older than *T* − 2 days − *M*; any other event older than *T* − *M* or older than the subscription; any event more than *M* after first-seen. Drops after a disconnection are reported as `gap`.
+6. **Atomic commit.** Seen id, checkpoint (per rule 3) and enqueue are one durable transaction per event and subscription. After a restart, resume committed pushes; never re-derive them.
+7. **NIP-9A callbacks** have no checkpoint, so freshness is first-seen: a non-wrap event delivered more than *M* late is dropped (count it). After any gateway outage longer than *M*, report a `gap` covering the downtime for every NIP-9A relay, because relays' retries will arrive stale.
+8. **Persist** subscriptions, token hashes, endpoint revisions, checkpoints, seen ids (for at least *R*) and the push queue.
+
+A crash after a push service accepted a push but before the gateway recorded it can deliver twice; clients tag notifications by event id.
+
+### 1.5 NIP-9A ingest
+
+- Callback URL: one per subscription per relay, at least 128 bits of entropy; it alone identifies both.
+- Challenge: answer `GET ?challenge=` with the percent-decoded value exactly, `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`; refusing challenges over 1024 bytes with `400` is reasonable. Mark the relay `callback-verified`.
+- `POST`: the NIP fixes what `200` acknowledges (accepted, no retry) and what `404` means (retired). The reference gateway answers `200` only after the body is durably stored, processes it asynchronously and deletes the stored body once processed. A `gone` subscription answers `200` without storing. Unknown or revoked callbacks answer `404`. Rate limit per callback URL. Ignore a body whose `relay` does not normalise to the callback's relay.
+- Missing `event`: refetch anonymously only from an attached relay, or with `watches_external` and `refetch: true` for that relay; never AUTH. Otherwise, or on failure, do not notify; report `callback-degraded`.
+- Inline and refetched events pass identical checks: id equals the callback `id`, id is the correct hash, signature verifies, addressed to the subscription's pubkey. A failing event is dropped silently and counted as `callback-degraded`.
+- Then classification, preferences, mutes, zap validation, freshness and dedupe exactly as for watched events.
+- One hop: never register the gateway's own callback elsewhere, never forward events to another gateway. A relay-operated 9A sender (run by the relay operator, reporting only that relay's events) counts as part of the relay.
+
+### 1.6 Payload construction
+
+- Readability is decided **per event**. A NIP-70 `-` event never gets `from`, `preview` or `amount`. On an attached relay a kind-wide setting is not enough; ask the relay's policy for this event and `anonymous`. Events from NIP-9A or the privileged connection are not anonymously readable unless an anonymous read or the policy confirms it. Unknown means omit.
+- Preview: plain text of `kind:1`, `kind:1111`, `kind:30023` without `content-warning`, cut at 280 code points. Omit `created_at` for `dm`.
+- Padding: RFC 8188 record padding (zero octets after the delimiter) to a multiple of 256 bytes within the budget (2304 at 2400).
+- Size budget. `aes128gcm` adds 103 bytes to one record. Web Push guarantees 4096 bytes of body; a bridge base64-encodes it into a vendor envelope (APNs 4096 bytes of JSON, FCM 4000 bytes of data).
+
+| Plaintext incl. padding | Encrypted | Base64 | APNs with minimal envelope (89 B) |
+| --- | --- | --- | --- |
+| 2900 | 3003 | 4004 | 4093: 3 bytes left |
+| 2400 | 2503 | 3340 | 3429: 667 bytes left for alert text |
+
+If the payload is still too large after the preview cap, send wake-only. Measure real envelopes in the pilot.
+
+### 1.7 Delivery and retries
+
+- RFC 8030 + RFC 8291 `aes128gcm` + RFC 8292 VAPID with a `mailto:` or `https:` `sub` claim, signed with the key bound to the subscription.
+- Headers: `TTL` 86400 for `dm`, `reply`, `mention`, `zap`; 3600 for `repost`, `reaction`. `Urgency` `high` for `dm`, `reply`, `mention`; `normal` for `zap`; `low` otherwise. `Topic` deferred. These headers and the size reveal the category class to the push service.
+- Each queued push carries its endpoint revision and a deadline = min(enqueue + TTL, subscription expiry). On retry, send `TTL` = remaining time; stop at the deadline.
+- `201`/`202`: accepted.
+- `404`/`410`: only if the push's endpoint revision is still current (ignore a late `410` for a replaced endpoint), set `gone`: stop sending and watching, refuse renew, keep id, token, settings and callbacks (callbacks answer `200` and drop) until `expires_at`. `gone` does not count toward `max_subscriptions_per_pubkey` (repeated iOS reinstalls would otherwise hit `429`).
+- Reviving `gone` (by `PUT /endpoint` or by a create for the same endpoint): resume with **catch-up** from the kept checkpoints (1.4 rule 4), not a silent baseline; report callbacks dropped meanwhile as a `gap`.
+- `413`: retry once as wake-only (now a NIP rule).
+- `429`: honour `Retry-After`, else exponential backoff with jitter, per push-service host, or per handle for a vendor bridge that signals device-level throttling (section 3).
+- `400`/`401`/`403`: likely key mismatch; set `gone` after a few consecutive failures. If many subscriptions on one host fail at once, suspect your own VAPID or clock and do not mark them in bulk.
+- `5xx`/timeout: back off until the deadline.
+
+### 1.8 Storm coalescing
+
+Coalesce before enqueueing. Past a burst limit (3 pushes in 60 s, to be tuned), count further notifications instead of sending; at the end of the cooldown send one wake-only with `count`. Keep counts durable so a restart does not lose or repeat a summary. Start with one fixed cooldown; escalation (60 s, 5 min, 1 h) can follow if the pilot shows a need.
+
+### 1.9 Endpoints, activation and abuse
+
+- Endpoint rules (SSRF), before storing and before each connection: `https://` only, no userinfo; resolve and reject loopback, private, link-local, CGNAT, multicast, unique-local and unspecified addresses (IPv4, IPv6, IPv4-mapped); connect only to the checked address; no redirects; connect and total timeouts (5 s, 15 s). Same with `wss://` for relay URLs and `https://` for LNURL. An operator may whitelist a colocated relay on a private address.
+- Known push-service hosts: Apple, FCM, Mozilla, Microsoft (`*.notify.windows.com`), plus operator-configured bridges and UnifiedPush distributors. Advertise them in `push_origins`. Restricting endpoints to these (answer `422 endpoint` otherwise) removes activation and the aggregate cap; the pilot does this.
+- Activation for other hosts: `pending_activation`, one activation push per endpoint revision with a code of at least 64 bits bound to that revision, rate-limited resends on `/test`, `/activate` idempotent. Clients persist a code that arrives before the create response.
+- Aggregate egress cap per destination host for unactivated traffic to unknown hosts; operator-set or scaling caps for shared hosts; per-subscription caps everywhere; limit subscriptions per endpoint host per pubkey.
+- Rate limits per IP and per pubkey; caps on relays per user and in total; `/test` once a minute; `/suppress` a small multiple of `max_suppress_ids` per minute.
+- Bearer PUT within one `push_origins` wildcard entry (for example WNS) counts as same origin.
+- Bridge proofs (NIP Bridges): fetch the bridge's `nostr-push-bridge.json` under the endpoint rules, cache it for at most a day, refetch once on an unknown `pubkey`. Check the proof on create and on every endpoint replacement to a proof-required origin. If the document cannot be fetched (timeout, `5xx`, unparsable), answer `503 bridge_unavailable` with `Retry-After`, never `422`: a native app treats `422` as permanent. Re-encode `vapid_public_key` and `p256dh` canonically (decode, then unpadded base64url) before hashing; reject uppercase hex. A proof whose `expires_at` is more than 24 h ahead may be refused by operator policy.
+
+### 1.10 Credentials and leases
+
+- NIP-98: remember accepted event ids for at least 600 s. Return the gateway time in a clock-skew `401`.
+- Tokens: store only a hash, compare in constant time, rotate only on request. A create for an existing endpoint issues a new token and invalidates the old one (`401 invalid_token`); answer `404` only for ids that do not exist.
+- Leases: 30 days in the pilot (7 to 30 generally). Send the expiring push 24 to 48 hours before expiry, only to active subscriptions. Delete at expiry; callbacks then answer `404`.
+- `max_body_bytes`: at least 512 KiB (the NIP's RECOMMENDED floor; the reference default). A client that gets `413` on create retries without `lists` and sends each list alone through bearer `POST /lists`.
+- Delete: cancel queued pushes and remove token hash, callbacks, seen ids and delivery history. Keep only the latest delivery time for List.
+
+### 1.11 VAPID rotation
+
+Avoid rotating. When needed: publish the new key, list the old one in `retiring_vapid_keys` with a `cutoff` **no earlier than the latest `expires_at` of any subscription bound to it**, refuse it for new subscriptions, clamp renewals to the cutoff, and keep signing with it until each subscription moves or expires. Destroy it only after the cutoff. Keep revision-conditional `410` handling and deadline-bounded `429` retries during the move.
+
+### 1.12 Logging
+
+No event content, previews, payloads, decrypted private mutes, tokens or full endpoints. Pubkeys as salted hashes.
+
+## 2. Relay operators
+
+### 2.1 Read grant
+
+The NIP states the grant abstractly. Constraints for the attached relay:
+
+- Honour the privileged read only on an operator-designated internal listener or network, never on the public listener. If the relay has one listener (stock strfry), check the source address.
+- Revocable by configuration reload.
+- Count and audit every privileged REQ, without event content.
+- Ordinary clients keep their restrictions. NIP-70 `-` events need no extra grant (a write-side rule).
+- The gateway stores nothing it learned only through the grant except what it needs to queue the push (id, recipient, kind, category, relay hint, `created_at`), unless the relay says the public may read the event. No content, no sender pubkeys. Gift wraps stay opaque.
+
+**Read policy hook.** `may_read(recipient | anonymous, event) → allow | deny`, reproducing the relay's per-event policy. Missing, erroring, slow or non-`allow` answers mean deny. The reference gateway ships a default hook ("recipient is in a `p` tag", `deny` for anonymous) that the operator must enable explicitly. A JSON-over-stdin/stdout plugin is enough for the pilot. With the default hook previews come only from the unauthenticated connection, which the gateway keeps open for public kinds.
+
+**Mixed-ACL kinds.** A public kind can still contain recipient-only events. Subscribe to such kinds on the privileged connection too, apply the per-recipient policy to each event, and deduplicate after authorisation. Test: two recipients with different access, ordinary public access unchanged, and grant revocation on the internal listener.
+
+**strfry.** Stock strfry limits AUTH-gated reads to events involving the authenticated key, and its plugin interface governs writes, so it cannot provide the grant; a patch is needed. Reference approach: a configured list of privileged reader pubkeys that bypass the restricted-read check after NIP-42 AUTH. A sidecar that reads the relay database directly works but duplicates the relay's authorisation logic.
+
+**Disclosure and consent.** The grant relaxes the expectation that DMs are visible only to participants (wraps stay opaque, but metadata does not). The NIP requires the relay to disclose the grant in its terms and its NIP-11 `description`, with `push_gateway` plus the gateway's `attached_relays` back-link as the machine-readable form. It also requires the `dm` opt-in to say the gateway receives the wraps and learns recipient and timing metadata; relay terms alone are weak for DM metadata. The grant itself is a private interface between the relay and its own gateway; nothing outside them depends on its shape.
+
+### 2.2 Advertising
+
+Add `push_gateway` and, if NIP-9A is supported, `"nip9a": true` to NIP-11. Keep `supported_nips` integer-only so typed NIP-11 decoders keep working.
+
+## 3. Vendor bridges
+
+Native apps cannot receive Web Push. A blind bridge accepts RFC 8030 requests and forwards the still-encrypted body to APNs or FCM.
+
+- The app creates the RFC 8291 key pair and auth secret on the device (iOS: Keychain group shared with the Notification Service Extension) and obtains an opaque **handle** from the bridge, which maps to the device token. Endpoint forms: `https://bridge.example.com/v1/apns/<production|sandbox>/<handle>`, `https://bridge.example.com/v1/fcm/<handle>`. When the vendor token changes, update the mapping and keep the handle.
+- Handles are per gateway and bound at issuance to that gateway's VAPID public key (the NIP now makes this, the `401` before forwarding and the `410` for revoked handles normative). The bridge requires `Content-Encoding: aes128gcm`, verifies the VAPID JWT and its `k` against the bound key before any vendor call, and cannot decrypt. Without this, an unrelated sender who learns a handle triggers the generic APNs fallback alert.
+- **Ownership proof.** VAPID authenticates the gateway, not the device owner: on an open gateway anyone who learns a handle can register it and cause real, generic alerts on someone else's phone. The NIP therefore defines `bridge_proof` for origins marked `"proof": true`. Issuance: the app authenticates to its bridge by the bridge's own means (for example App Attest or a vendor account), sends the gateway's VAPID key, the recipient pubkey and its `p256dh`; the bridge returns the endpoint and a proof with a short `expires_at` (minutes, at most 24 h). The app passes both to create or `PUT /endpoint`. Publish signing keys at `/.well-known/nostr-push-bridge.json` with `Access-Control-Allow-Origin: *`; during key rotation list old and new keys.
+- **Proof test vector.** Computed with a pure-Python BIP-340 implementation that reproduces BIP-340 test vector 0; not yet checked by a second implementation. All keys are throwaway test values (secp256k1 secret keys `1` for the bridge and `2` for the recipient; P-256 points `G` and `2G`); never use them elsewhere.
+
+  | Field | Value |
+  | --- | --- |
+  | bridge `pubkey` | `79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798` |
+  | recipient pubkey | `c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5` |
+  | `endpoint` | `https://bridge.example.org/v1/apns/production/h-test-0001` |
+  | `vapid_public_key` | `BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU` |
+  | `p256dh` | `BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E` |
+  | `expires_at` | `1764806400` |
+  | SHA-256 of the serialised array | `958fbba0bde09d8755925409405792409b2a3dfe1d777c5f87d27259a5de1bbc` |
+  | `sig` (auxiliary randomness all zero) | `61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d` |
+
+  Serialised array (UTF-8, no whitespace, one line):
+
+  ```
+  ["nostr-push-bridge-proof",1,"https://bridge.example.org/v1/apns/production/h-test-0001","BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU","c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5","BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E",1764806400]
+  ```
+
+  Negative fixtures for the SDK and gateway: the same proof with uppercase hex, a padded base64url key (must canonicalise to the same bytes and verify), one flipped byte in `endpoint` (fails), and `expires_at` in the past (fails).
+- The envelope below is the reference bridge's choice; an app and its bridge may agree on any other.
+- Body: base64 (RFC 4648 §4, padded) in field `wp`.
+- APNs: `apns-push-type: alert`, `apns-topic` bundle id, `apns-expiration` = now + TTL (`0` if TTL is 0), `apns-priority` 10 for `Urgency: high` else 5. Envelope `{"aps":{"alert":{"title":"Nostr","body":"New notification"},"mutable-content":1},"wp":"<base64>"}`. The NSE decrypts, applies the client rules and rewrites the alert; on timeout the generic alert shows.
+- FCM HTTP v1 data message `{"data":{"wp":"<base64>"}}`, `android.ttl` = TTL, `android.priority` `HIGH` for high urgency else `NORMAL`.
+- Envelope over the vendor limit: answer `413` without forwarding.
+- Response mapping: vendor accepted → `201`. APNs `410` / FCM `UNREGISTERED` / APNs `400 BadDeviceToken` → `410` if the handle's token mapping is still the one used, else `503`. Other APNs `400` (for example `DeviceTokenNotForTopic`) and configuration failures (APNs `403`, `404`, FCM auth) → `502`, so the gateway does not read them as a key mismatch. Vendor rate limits → `429`; when APNs throttles a single device token, scope `Retry-After` to that handle so host-wide backoff does not stall unrelated phones.
+- Log no bodies; log handles only hashed.
+
+## 4. iOS notes
+
+- Web Push works only for Home Screen web apps (16.4 and later). Order: load metadata and register the Service Worker early; on a user tap call `subscribe()` with `userVisibleOnly: true` and the gateway key; then have the signer (possibly a NIP-46 bunker in the foreground) sign the NIP-98 event for the exact create bytes, re-signing once on `401`.
+- Every push must show a notification, or the system revokes the subscription. This is why all filtering happens on the gateway.
+- Replacing a notification by `tag` is unreliable on iOS.
+- A cold Service Worker with no window, signer or network must still show something inside `waitUntil`. Measure whether a bearer renew fits there.
+- Native iOS apps use APNs through a vendor bridge; the pilot needs a test app with an NSE and a bridge handle API.
+
+## 5. Client SDK
+
+- **Dependencies.** No Nostr library dependency. A NIP-07-shaped signer (`getPublicKey`, `signEvent`, `nip44.encrypt`), defaulting to `window.nostr`, with thin adapters for NDK, nostr-tools and rx-nostr. A dependency-free Service Worker module for `importScripts` plus an ESM build. A drop-in script and Web Component. No global `window.nostrPush`.
+- **Publishing `kind:30390`.** Publish only to relays that serve `kind:30390` to its author alone (NIP-9A's rule); the event carries the secret callback URL. A host-supplied `publish(relay, event) → OK` hook; the SDK checks `OK`, reads the address back and checks the event id, polls diagnostics for `callback-verified`. Republish with `created_at` greater than the previous version; on a collision, re-read settings and retry from current state. Detect NIP-9A only by NIP-11 `"nip9a": true`.
+- **Tokens and renewal.** Keep tokens in IndexedDB for the Service Worker. Renew on app open and from the Service Worker when a push arrives, at most about once a day, only for the account's current subscription at its selected gateway. Never renew a retired subscription; use its token only to delete it. After a re-create, replace the stored token at once: the old one answers `401 invalid_token`.
+- **Routing records.** Keep one record per subscription: gateway (`api`), subscription id, account pubkey, token, retired flag, keyed so the Service Worker can look up (gateway of the receiving endpoint, `sub`, `to`). A web origin has one endpoint, so its gateway is the selected one; a native app maps each handle to its gateway.
+- **Activation before create returns.** The activation push can beat the create response. Store the code under (`sub`, `to`) and post it when create returns that id; drop it after a few minutes.
+- **Lists.** After a follow or mute change, send the newly signed list with bearer `POST /lists` (no signer prompt); use PATCH only when settings change too.
+- **NIP-9A upkeep.** Re-send the latest signed `kind:30390` unchanged (no new signature) on start if it is older than about a week. Record per relay which filter groups the accepted revision holds; count a `callback-verified` relay as covering only those. After a PATCH, read the address back and check the relay holds the new event id; show newly enabled groups as pending on that relay until it does.
+- **Lost create response.** Send every create with a fresh `create_id`, persisted before sending, and keep it until the response arrives. Retry the create (same endpoint, same `create_id`). On `200`, adopt the stored settings; only if the returned `create_id` is the one sent **and** `generation` is `1`, PATCH any differences automatically (on `409`, adopt the newer settings); otherwise PATCH only when the user explicitly edits.
+- **Body too large.** On `413` for a create, retry without `lists`, then send each list alone with bearer `POST /lists`.
+- **PATCH.** Omitted members are kept; send `null` to clear `label` or `private_mutes`.
+- **`429` on create.** List the account's subscriptions and offer to delete stale ones.
+- **DMs.** Before enabling `dm`, get explicit consent, say notifications are generic, that the gateway receives the user's gift wraps and learns who receives DMs and when, and that until account-wide suppression is available the user's own sent DMs can alert their other devices. Before publishing a DM, send only the self-addressed copy ids to `/suppress` and publish the copy only once `/suppress` has answered: after `204`, or after a failure, accepting that the copy may alert.
+- **Leaving a gateway.** Say that relays may keep posting full callback events to the old gateway until its lease ends if the old registration cannot be deleted.
+- **Same gateway, new VAPID key.** Unsubscribe and subscribe again in the foreground, then `PUT /endpoint` for every local account on that endpoint (bearer if same origin, else NIP-98). Never delete these subscriptions; retry failed PUTs on the next start; on `404` create and publish fresh `kind:30390` events. Compare the metadata key with the subscription's key on start.
+- **Switching gateways.** (1) Fetch the new metadata and check `version`. (2) For every local account sharing the endpoint, probe access with NIP-98 `GET /subscriptions`, and compare each account's required sources and categories with the new gateway's metadata; show known losses and get confirmation **before** releasing the endpoint. (3) Obtain a new endpoint: web unsubscribes and subscribes with the new key; native obtains a new bridge handle (or distributor endpoint) and revokes the old one, retrying later. (4) Create subscriptions with the client's own copy of settings and lists, re-encrypting private mutes to the new `pubkey`. (5) Publish a new `kind:30390` per NIP-9A relay with a fresh `d`. (6) Attempt bearer `DELETE` at the old gateway and retry on later starts; this stops relays posting full events to the old gateway until lease expiry. Cleanup remains best-effort.
+- **Unknown `sub` or mismatched `to`.** Show generically and use no token; delete only a retired subscription that matches its record exactly.
+- **Payload type and tag.** Decide the type in the NIP's order (`activation`, `expiring`, `wake`, `category:"test"`, else event with `id`). Tag OS notifications with a hash of gateway origin, `sub`, `to` and event id, so two accounts on one device never replace each other's alert.
+- **Readiness.** `off` means the user disabled the group; show it differently from `none` (enabled but uncovered). A Service Worker holding only a token cannot tell these apart itself.
+- **Category check.** After fetching, check only the kind class (`reply` and `mention` together); on failure show generic text and sync.
+- **Tests.** One create fixture through NDK, nostr-tools, rx-nostr and a custom signer; cold worker display without network; renew only the selected registration; tap opens the account in `to`; quiet phone reopening after expiry; late push to a retired handle.
+
+## 6. Pilot stages and deferred features
+
+1. Attached relay with the read grant (patched strfry), web SDK, Service Worker, APNs bridge issuing `bridge_proof`, listed with `"proof": true` and enforcing VAPID-restricted handles. Endpoints restricted to `push_origins` (no activation, no aggregate cap). No VAPID rotation (field kept). One fixed storm cooldown.
+2. NIP-9A ingest and the client `kind:30390` flow, inline events only (`refetch` later). Callback states are required from this stage.
+3. FCM bridge.
+
+Not yet assigned to a stage: `watches_external` (general and personal gateways), `extra` and `fallback`, and UnifiedPush (see NOTES).
+
+Deferred, specified in the NIP's vocabulary but implemented later: `zap` and zap validation, private mutes, word and thread mutes, account-wide `POST /suppress`, `access: "paid"`, merged multi-user REQs, cross-device PATCH UI, `followers`. Dropped from the wire for now, may return: id-only alerts for unobtainable callback events, `rotate_callbacks` (use remove and re-add), a truncation ladder (the single step is the 280-code-point cap then wake-only), the `Topic` header with bridge collapse mapping, a `lagging` state with `lag_seconds`.
+
+After the pilot the NIP and this guide go upstream together; the reference gateway is one implementation among others.

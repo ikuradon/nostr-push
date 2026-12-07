@@ -175,6 +175,7 @@ describe("reconcile", () => {
       failed: [],
       failures: [],
       removed: [],
+      recreated: [],
     });
     expect((await c.record(settings.id))?.endpointNeedsUpdate).toBe(false);
   });

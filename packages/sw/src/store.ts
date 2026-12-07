@@ -3,7 +3,7 @@
  * records"): one record per subscription, keyed by (gateway api, sub, to) so the worker can
  * look up the receiving endpoint's gateway, `sub` and `to`.
  */
-import type { PayloadType } from "@nostr-push/protocol/light";
+import type { PayloadType, Preferences } from "@nostr-push/protocol/light";
 
 export interface RoutingRecord {
   /** Gateway `api` base URL. */
@@ -25,6 +25,11 @@ export interface RoutingRecord {
   endpoint?: string;
   /** VAPID key (unpadded base64url) the endpoint was subscribed with (absent on 0.1.0 records). */
   vapidPublicKey?: string;
+  /**
+   * Last known preferences of the subscription at the gateway (written by the SDK on create,
+   * read and change; absent on older records). `reconcile` re-creates with them.
+   */
+  preferences?: Preferences;
 }
 
 /** The gateway selected for this origin's single push endpoint. */

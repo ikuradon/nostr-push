@@ -28,12 +28,21 @@ What the client implements:
   on `200` the stored settings are adopted, and differences are PATCHed automatically only
   when the returned `create_id` is the one sent and `generation` is `1` (`409` → adopt).
   `413` → retry without `lists`, then bearer `POST /lists` per list. `401` → re-sign once.
+  Once the gateway accepted the create and the record is stored, `create` resolves: a failed
+  PATCH (or read after its `409`) or a list not delivered is listed in
+  `CreateResult.incomplete` (`stage`, the `change` or `lists`, `error`) for the app to retry.
 - `change` (PATCH with `generation`), `modify` (read, merge, retry on `409 generation`),
   `list`, `read`, `remove`, `renew` (never for a retired record), `replaceEndpoint`
   (bearer, NIP-98 on `origin_change_requires_nip98`), `updateLists`, `activate`, `test`,
   `suppress`, `rotateToken`, `diagnostics`, `resumePendingActivations`, and `reconcile()`
   (start-up upkeep: early activation codes, due renewals, endpoint repair; per-record
-  `failures` with stage, status and code).
+  `failures` with stage, status and code; re-creates in `recreated`).
+- Records keep the subscription's last known preferences (from `create`, `read`, `change`,
+  `modify`). When `reconcile` re-creates after an unknown `endpoint_exists`, it sends them and
+  PATCHes them onto an adopted subscription (a `200` re-create ignores the body); only
+  preferences are carried. `recreated[].preferences` is `"applied"`, `"kept"` (the adopted
+  subscription's settings are newer), `"none"` (an older record without them: re-apply with
+  `modify`) or `"failed"` (`error`; `wanted` holds them).
 - Bearer operations (`remove`, `renew`, `rotateToken`, `updateLists`, `activate`, `test`,
   `suppress`, `diagnostics`, bearer `replaceEndpoint`, `record`) find the record by gateway
   and subscription id, of whichever account, and never call the signer. `remove` returns

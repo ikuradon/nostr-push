@@ -17,6 +17,8 @@ export interface FakeRelayBehaviour {
   closed?: string;
   /** Never sends EOSE. */
   silent?: boolean;
+  /** Answers a REQ after this many ms (default 0). */
+  delayMs?: number;
   /** The connection fails. */
   refuse?: boolean;
   /** NIP-11 document (served by `fetch` at the relay's HTTP URL). */
@@ -189,8 +191,11 @@ export class FakeSocketBase {
   }
 
   send(data: string): void {
+    if (this.readyState === CONNECTING) {
+      throw new DOMException("still connecting", "InvalidStateError");
+    }
     if (this.readyState !== OPEN) {
-      throw new Error("socket is not open");
+      return; // Like a browser: data sent after close is discarded.
     }
     let frame: unknown;
     try {
@@ -232,7 +237,7 @@ export class FakeSocketBase {
       if (!b.silent) {
         this.receive(["EOSE", sub]);
       }
-    }, 0);
+    }, b.delayMs ?? 0);
   }
 
   close(): void {

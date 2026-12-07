@@ -127,6 +127,12 @@ interface ReqState {
    * `#advanceRole`): only then does it count as caught up and its checkpoint move.
    */
   covered: boolean;
+  /**
+   * The subscription's coverage needs this REQ (as `#compute`'s check when it was sent): not
+   * the anonymous public REQ when the privileged one covers every public kind. Only a needed
+   * REQ reports a `gap`.
+   */
+  needed: boolean;
   closed: string | null;
 }
 
@@ -689,13 +695,13 @@ export class RelayWatcher {
 
   /**
    * A truncation cap learned after merged wires reached EOSE: their checkpoints moved (or
-   * move once the queued EOSE commit runs) and cannot be undone, so the members' catch-up
-   * windows are reported as gaps. A member whose EOSE commit is still queued is decided on its
-   * own chain, after that commit.
+   * move once the queued EOSE commit runs) and cannot be undone, so the needed members'
+   * catch-up windows are reported as gaps (an optional REQ's misses are no gap). A member
+   * whose EOSE commit is still queued is decided on its own chain, after that commit.
    */
   #lateCap(conn: Role, cap: number): void {
     const gapIfCovered = (m: ReqState) => {
-      if (m.covered && m.reqPhase === "catchup" && m.frozen !== undefined) {
+      if (m.covered && m.needed && m.reqPhase === "catchup" && m.frozen !== undefined) {
         this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
       }
     };
@@ -1212,6 +1218,7 @@ export class RelayWatcher {
       delivered: p.delivered,
       failed: m ? m.failed : false,
       covered: false,
+      needed: this.required(p.sub).some((n) => n.group === p.group && n.conn === wire.conn),
       closed: null,
     };
     this.#reqs.set(p.key, state);
@@ -1492,9 +1499,10 @@ export class RelayWatcher {
         if (this.#split(w, n)) {
           return;
         }
-        // No room to split: accept it as covering, with the catch-up windows as gaps.
+        // No room to split: accept it as covering, with the needed members' catch-up windows
+        // as gaps (an optional REQ's misses are no gap, as in `#compute`).
         for (const m of live) {
-          if (m.reqPhase === "catchup" && m.frozen !== undefined) {
+          if (m.needed && m.reqPhase === "catchup" && m.frozen !== undefined) {
             this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
           }
         }

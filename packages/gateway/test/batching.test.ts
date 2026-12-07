@@ -1463,3 +1463,78 @@ describe("code review round 1", () => {
     await h.ready();
   }, 20000);
 });
+
+describe("gate round", () => {
+  const truncated = (kind: string) =>
+    h.gateway.metrics.get("nostr_push_req_truncated_total", { relay: h.relay.url, kind });
+
+  describe("G2: an optional anonymous REQ's truncation writes no gap", () => {
+    /**
+     * Two subscriptions whose public kinds the privileged REQ covers entirely, two events each
+     * after their creation; the privileged checkpoints are moved past them (plus the margin),
+     * so only the anonymous replay reaches the relay's cap of 3.
+     */
+    const setup = async (over: Parameters<Harness["start"]>[0]) => {
+      await h.start(over);
+      const people = users(2);
+      const subs: Sub[] = [];
+      for (const [i, u] of people.entries()) {
+        subs.push(
+          await h.subscribe(u.sk, await h.push.device(`d${i}`), {
+            preferences: { categories: ["mention"] },
+          }),
+        );
+      }
+      await h.ready();
+      const after = unixNow();
+      await h.gateway.stop();
+      for (const u of people) {
+        for (const k of [1, 2]) {
+          h.relay.store(mentionOf([u.pk], after + k, `missed ${k}`));
+        }
+      }
+      // Past the events plus the margin (2 s).
+      await sleep(5200);
+      for (const s of subs) {
+        setCheckpoint(s.id, "priv", unixNow());
+      }
+      h.relay.maxLimit = 3;
+      return subs;
+    };
+    const kinds = { privilegedPublicKinds: [1, 1111, 30023] };
+    const timing = { probeIntervalSeconds: 3600, marginSeconds: 2 };
+
+    it("with no room to split (budget fallback)", async () => {
+      const over = {
+        ...kinds,
+        timing,
+        // Anonymous budget: one wire.
+        reqPlanning: { limits: { [h.relay.url]: { max_limit: 3, max_subscriptions: 3 } } },
+      };
+      const subs = await setup(over);
+      await h.start(over);
+      await h.ready();
+      await sleep(300);
+      expect(truncated("merged")).toBe(1);
+      for (const s of subs) {
+        expect(gap(s.id)).toBeNull();
+      }
+    });
+
+    it("with the cap declared by a late NIP-11", async () => {
+      const over = { ...kinds, timing };
+      const subs = await setup(over);
+      h.relay.nip11 = { limitation: { max_limit: 3 } };
+      h.relay.nip11DelayMs = 1500;
+      const asked = h.relay.nip11Requests.length;
+      await h.start(over);
+      await h.ready();
+      await waitFor(() => h.relay.nip11Requests.length > asked, 5000, "NIP-11 asked");
+      await sleep(2500);
+      expect(truncated("merged")).toBe(0);
+      for (const s of subs) {
+        expect(gap(s.id)).toBeNull();
+      }
+    });
+  });
+});

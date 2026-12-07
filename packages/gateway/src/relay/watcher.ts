@@ -16,8 +16,9 @@
  * - sent and committed on a socket that never challenged: `priv-u` (unverified, NIP-WP);
  * - anything else (a challenge pending, failed, or answered after the REQ): nothing.
  * The first privileged REQ also records its send time (`priv-b`): a REQ with no `priv`
- * checkpoint replays from there once authenticated, so a late challenge loses nothing that
- * can be dated.
+ * checkpoint replays from there (less the margin) once authenticated, so a late challenge
+ * loses nothing that can be dated. Gift wraps cannot be dated, so a DM replay from a
+ * boundary older than the margin reports the window as a `gap`.
  */
 import {
   CATEGORY_KINDS,
@@ -62,7 +63,8 @@ interface ReqState {
   epoch: number;
   /**
    * Set when the REQ replays from the first baseline boundary (no verified checkpoint yet):
-   * replayed events dated before it, and gift wraps (undatable), are baseline.
+   * the cutoff (the boundary less the margin, never before the subscription) before which
+   * replayed events are baseline; gift wraps (undatable) are always baseline there.
    */
   boundary: number | undefined;
   phase: Phase;
@@ -280,6 +282,8 @@ export class RelayWatcher {
           if (r.conn === "priv") {
             late ||= r.eoseReceived;
             r.covered = false;
+            // A DM received before the challenge says nothing about access after it.
+            r.delivered = false;
           }
         }
         if (late) {
@@ -406,6 +410,8 @@ export class RelayWatcher {
     const trust = conn === "anon" ? "auth" : this.#privTrust();
     let cp: number | undefined;
     let boundary: number | undefined;
+    /** Unverified coverage was claimed since the boundary (an EOSE before the challenge). */
+    let claimed = false;
     if (conn === "anon") {
       cp = store.getCheckpoint(sub.id, this.url, group, "anon");
     } else {
@@ -419,16 +425,7 @@ export class RelayWatcher {
           : verified;
       if (cp === undefined) {
         boundary = store.getCheckpoint(sub.id, this.url, group, "priv-b");
-        if (
-          boundary !== undefined &&
-          trust === "auth" &&
-          group === "dm" &&
-          unverified !== undefined
-        ) {
-          // Unverified coverage was claimed since the boundary: gift wraps the relay withheld
-          // meanwhile cannot be told from older ones (their dates are randomised).
-          store.setGap(sub.id, boundary, now);
-        }
+        claimed = trust === "auth" && unverified !== undefined;
       }
     }
     // An optional REQ (the anonymous public REQ when the privileged one covers every public
@@ -438,9 +435,9 @@ export class RelayWatcher {
     let since: number;
     if (boundary !== undefined) {
       // Authenticated (or retried) replay of a REQ whose first baseline never got verified
-      // coverage: catch up from that baseline's boundary.
+      // coverage: catch up from that baseline's boundary, with the margin.
       phase = "catchup";
-      since = group === "dm" ? boundary - TWO_DAYS - M : boundary;
+      since = group === "dm" ? boundary - TWO_DAYS - M : boundary - M;
       cp = boundary;
     } else if (cp === undefined) {
       phase = "baseline";
@@ -466,6 +463,15 @@ export class RelayWatcher {
         since = floor;
       }
     }
+    if (boundary !== undefined && group === "dm" && (claimed || boundary < now - M)) {
+      // Gift wraps the relay withheld since the boundary (a challenge that came late, failed
+      // or was never answered, or a REQ that never reached EOSE) cannot be told from older
+      // ones (their dates are randomised): the window is not covered. Reported when the
+      // boundary is older than the margin, whatever the socket's standing and whether or not
+      // an EOSE committed before the challenge, and at any age once unverified coverage was
+      // claimed since it (the relay answered without the events it withheld).
+      store.setGap(sub.id, boundary, now);
+    }
     const key = this.#reqId(group, conn, sub.id);
     const c = this.#conn(conn);
     const prev = this.#reqs.get(key);
@@ -488,7 +494,7 @@ export class RelayWatcher {
       gen: c.generation,
       trust,
       epoch: c.authEpoch,
-      boundary,
+      boundary: boundary === undefined ? undefined : Math.max(boundary - M, sub.created_at),
       phase,
       frozen: cp,
       sentAt: now,
@@ -595,8 +601,8 @@ export class RelayWatcher {
     }
     const receivedAt = this.#d.now();
     // Phase as of arrival: events before EOSE belong to the replay. Replaying from a first
-    // baseline boundary, what predates it (and every gift wrap, which cannot be dated) is
-    // baseline.
+    // baseline boundary, what predates its cutoff (and every gift wrap, which cannot be
+    // dated) is baseline.
     let phase: Phase = r.eoseReceived ? "live" : r.phase;
     if (
       phase === "catchup" &&

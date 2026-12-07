@@ -13,7 +13,7 @@ import {
 } from "@nostr-push/protocol";
 import { BridgeVerifier, httpKeyFetcher, type KeyFetcher } from "./bridge.ts";
 import type { GatewayConfig } from "./config.ts";
-import { Store, type SubscriptionRow } from "./db.ts";
+import { type ConnRole, Store, type SubscriptionRow } from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
@@ -346,17 +346,35 @@ export class Gateway {
       });
     }
     const active = new Set(this.store.listSubscriptions("active").map((s) => s.id));
-    // One cursor per REQ: the privileged REQ's is its verified or unverified checkpoint,
-    // whichever is newer; the fixed baseline boundary is no cursor.
-    const cursors = new Map<string, number>();
+    // One cursor per REQ: where it would resume now. The privileged REQ on a relay that has
+    // challenged resumes from its verified checkpoint, or else from its first baseline's
+    // boundary (unverified coverage does not count there); on a relay that has not, from
+    // the newer of its verified and unverified checkpoints.
+    const challenged = new Set(this.watchers.filter((w) => w.priv.challenged).map((w) => w.url));
+    const roles = new Map<string, Partial<Record<ConnRole, number>>>();
     for (const c of this.store.allCheckpoints()) {
-      if (!active.has(c.sub_id) || c.conn === "priv-b") {
+      if (!active.has(c.sub_id)) {
         continue;
       }
       const key = `${c.sub_id} ${c.relay} ${c.grp} ${c.conn === "anon" ? "anon" : "priv"}`;
-      cursors.set(key, Math.max(cursors.get(key) ?? 0, c.checkpoint));
+      const r = roles.get(key) ?? {};
+      r[c.conn as ConnRole] = c.checkpoint;
+      roles.set(key, r);
     }
-    const cps = [...cursors.values()];
+    const cps: number[] = [];
+    for (const [key, r] of roles) {
+      const relay = key.split(" ")[1] as string;
+      const cp =
+        r.anon ??
+        (challenged.has(relay)
+          ? (r.priv ?? r["priv-b"])
+          : r.priv !== undefined || r["priv-u"] !== undefined
+            ? Math.max(r.priv ?? 0, r["priv-u"] ?? 0)
+            : undefined);
+      if (cp !== undefined) {
+        cps.push(cp);
+      }
+    }
     gauges.push({
       name: "nostr_push_cursor_lag_seconds",
       value: cps.length > 0 ? now - Math.min(...cps) : 0,

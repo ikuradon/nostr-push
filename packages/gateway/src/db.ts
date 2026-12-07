@@ -69,7 +69,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -184,6 +184,12 @@ export class Store {
    * privileged REQ for `dm`, so it moves to that role; privileged public REQs start without
    * one (baseline, reported as a gap), never from the anonymous one.
    * 1 → 2: subscriptions gain `push_host` (the sender's per-host key), filled from `endpoint`.
+   * 2 → 3: every `priv` checkpoint written so far is ambiguous (round 0 DM rows, and rows an
+   * earlier revision advanced on sockets that never challenged), so it becomes `priv-u`
+   * (kept if newer). Each such REQ gets a conservative `priv-b`: its subscription's creation,
+   * unless a boundary is already recorded. Once the relay challenges, the REQ then replays
+   * from that boundary (clamped to the seen retention, reported as a `gap`), and gift wraps
+   * it cannot date are reported as a DM `gap`.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -219,6 +225,20 @@ export class Store {
         endpoint: string;
       }[]) {
         set.run(pushHostOf(r.endpoint), r.id);
+      }
+      if (version < 3) {
+        this.db.exec(`
+          INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+            SELECT c.sub_id, c.relay, c.grp, 'priv-b', s.created_at
+            FROM checkpoints c JOIN subscriptions s ON s.id = c.sub_id
+            WHERE c.conn = 'priv'
+            ON CONFLICT(sub_id, relay, grp, conn) DO NOTHING;
+          INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+            SELECT sub_id, relay, grp, 'priv-u', checkpoint FROM checkpoints WHERE conn = 'priv'
+            ON CONFLICT(sub_id, relay, grp, conn)
+            DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint);
+          DELETE FROM checkpoints WHERE conn = 'priv';
+        `);
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
@@ -434,10 +454,17 @@ export class Store {
     );
   }
 
+  /**
+   * Records an evaluated id. Nothing is written for a subscription that no longer exists: a
+   * commit that waited (on the read policy, say) must not restore state a deletion removed.
+   */
   markSeen(subId: string, eventId: string, now: number): void {
     this.db
-      .prepare("INSERT OR IGNORE INTO seen (sub_id, event_id, seen_at) VALUES (?,?,?)")
-      .run(subId, eventId, now);
+      .prepare(
+        `INSERT OR IGNORE INTO seen (sub_id, event_id, seen_at)
+         SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)`,
+      )
+      .run(subId, eventId, now, subId);
   }
 
   pruneSeen(before: number): void {
@@ -484,13 +511,15 @@ export class Store {
     return this.db.prepare("SELECT * FROM checkpoints").all() as unknown as CheckpointRow[];
   }
 
+  /** Records the latest uncovered window; same guard as `markSeen`. */
   setGap(subId: string, from: number, until: number): void {
     this.db
       .prepare(
-        `INSERT INTO gaps (sub_id, from_ts, until_ts) VALUES (?,?,?)
+        `INSERT INTO gaps (sub_id, from_ts, until_ts)
+         SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
          ON CONFLICT(sub_id) DO UPDATE SET from_ts = excluded.from_ts, until_ts = excluded.until_ts`,
       )
-      .run(subId, from, until);
+      .run(subId, from, until, subId);
   }
 
   getGap(subId: string): { from: number; until: number } | null {

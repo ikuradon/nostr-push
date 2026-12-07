@@ -480,6 +480,49 @@ describe("review round 1: intake", () => {
     );
     expect(store.queueDepth()).toBe(0);
   });
+
+  it("writes nothing for a subscription deleted while its read decision was pending", async () => {
+    let resolve: (d: "allow" | "deny") => void = () => {};
+    const decide = () =>
+      new Promise<"allow" | "deny">((r) => {
+        resolve = r;
+      });
+    const { store, ctx } = setup();
+    const pending = new Intake({
+      store,
+      config,
+      policy: functionPolicy((who) => (who === "anonymous" ? "deny" : decide()), 10000),
+      anonymousLookup: async () => false,
+      metrics: new Metrics(),
+      logger: createLogger({ sink: () => {} }),
+      onQueued: () => {},
+      now: () => NOW,
+    });
+    const tick = () => new Promise((r) => setTimeout(r, 20));
+
+    // Denied after the deletion: the seen id must not come back.
+    const denied = ev(TEST_SECRET_KEYS.bob, 1, [["p", A]], NOW, "denied");
+    let run = pending.process(ctx({ conn: "priv" }), denied);
+    await tick();
+    store.deleteSubscription("sub-1");
+    resolve("deny");
+    expect(await run).toBe("denied");
+    expect(store.isSeen("sub-1", denied.id)).toBe(false);
+
+    // Allowed but stale in a catch-up after the deletion: no seen id and no gap row either.
+    store.insertSubscription(subRow());
+    const old = ev(TEST_SECRET_KEYS.bob, 1, [["p", A]], NOW - 7200, "old");
+    run = pending.process(
+      ctx({ conn: "priv", phase: "catchup", checkpoint: NOW, primary: false }),
+      old,
+    );
+    await tick();
+    store.deleteSubscription("sub-1");
+    resolve("allow");
+    expect(await run).toBe("stale");
+    expect(store.isSeen("sub-1", old.id)).toBe(false);
+    expect(store.getGap("sub-1")).toBeNull();
+  });
 });
 
 describe("review round 1: sender", () => {

@@ -89,6 +89,10 @@ export class TestRelay {
   rejectAuth = false;
   /** Serve nothing to unauthenticated clients: every REQ gets `CLOSED auth-required:`. */
   authRequiredForAll = false;
+  /** With `authRequiredForAll`: repeat the socket's challenge with every refused REQ (khatru). */
+  challengePerReq = false;
+  /** AUTH events received so far. */
+  auths = 0;
   /** Never send an AUTH challenge and serve every event to everyone (an open relay). */
   noChallenge = false;
   /** Send challenges but never answer an AUTH event (the challenge stays outstanding). */
@@ -231,6 +235,9 @@ export class TestRelay {
           ws.send(
             JSON.stringify(["CLOSED", subId, "auth-required: this relay serves members only"]),
           );
+          if (this.challengePerReq) {
+            ws.send(JSON.stringify(["AUTH", c.challenge]));
+          }
           return;
         }
         if (this.misrouteLookups && subId.startsWith("lk:")) {
@@ -275,6 +282,7 @@ export class TestRelay {
       } else if (type === "CLOSE") {
         c.subs.delete(rest[0] as string);
       } else if (type === "AUTH") {
+        this.auths++;
         if (this.ignoreAuth) {
           return;
         }

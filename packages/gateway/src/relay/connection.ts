@@ -8,7 +8,10 @@
  * the AUTH's `OK` settles it. After a successful AUTH the owner re-sends its REQs (rx-nostr
  * re-sends those that were `CLOSED` with `auth-required:`; the watcher re-sends all
  * privileged REQs, since a relay may also filter silently). While a challenge is pending,
- * nothing the socket returned counts as authenticated (`authPending`).
+ * nothing the socket returned counts as authenticated (`authPending`). A challenge string
+ * already answered on the socket is not answered again: relays such as khatru repeat the
+ * same challenge with every REQ they refuse with `auth-required:`, and N refused REQs must
+ * not cost N signatures and N re-send rounds.
  *
  * Network policy (as for push endpoints): `wss:` only, and the socket connects to an address
  * resolved and checked against the private ranges. `allowPrivate` is the operator's explicit
@@ -62,6 +65,9 @@ export const checkRelayUrl = (url: string, allowPrivate: boolean): URL => {
   return u;
 };
 
+/** Challenge strings remembered per socket (repeats of these are not answered again). */
+const MAX_ANSWERED = 16;
+
 export type ConnState = "disconnected" | "connecting" | "open" | "authenticated" | "auth-failed";
 
 export class RelayConnection {
@@ -91,6 +97,8 @@ export class RelayConnection {
   #stopped = false;
   #timer: NodeJS.Timeout | undefined;
   #authEventId: string | undefined;
+  /** Challenge strings answered on the current socket. */
+  #answered = new Set<string>();
   #ready = false;
 
   constructor(opts: ConnectionOptions, handlers: ConnectionHandlers) {
@@ -188,6 +196,7 @@ export class RelayConnection {
       this.authEpoch = 0;
       this.authMessage = null;
       this.#authEventId = undefined;
+      this.#answered.clear();
       this.#handlers.onOpen();
       // As in rx-nostr, REQs are not held back waiting for a challenge.
       this.#ready = true;
@@ -285,6 +294,16 @@ export class RelayConnection {
       // Anonymous connection: never answer AUTH.
       return;
     }
+    if (this.#answered.has(challenge)) {
+      // A repeat of a challenge already answered (pending, accepted or refused): its OK
+      // settles it, and an accepted AUTH still stands.
+      return;
+    }
+    if (this.#answered.size >= MAX_ANSWERED) {
+      // Bounded: a relay that keeps changing its challenge gets the oldest ones answered again.
+      this.#answered.delete(this.#answered.values().next().value as string);
+    }
+    this.#answered.add(challenge);
     this.challenged = true;
     this.authPending = true;
     this.authEpoch++;

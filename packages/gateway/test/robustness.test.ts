@@ -3,6 +3,7 @@
  * AUTH-gated relays across restarts, per-connection checkpoints, anonymous lookups bound to
  * the anonymous socket.
  */
+import { DatabaseSync } from "node:sqlite";
 import { CATEGORY_KINDS, finalizeEvent, generateSecretKey, unixNow } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -375,6 +376,9 @@ describe("review round 4: AUTH at any time (as in rx-nostr)", () => {
     await waitFor(() => cp(sub.id, "dm", "priv") !== undefined, 8000, "verified checkpoint");
     // Nothing verified before the AUTH; the boundary is kept as first recorded.
     expect(early).toBeUndefined();
+    // Gift wraps withheld since the boundary cannot be told from older ones: a DM gap.
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    expect((diag.body?.gap as { from: number } | null)?.from).toBe(cp(sub.id, "dm", "priv-b"));
     expect(boundary).toBeDefined();
     expect(cp(sub.id, "public", "priv-b")).toBe(boundary);
   });
@@ -489,5 +493,186 @@ describe("review round 4: AUTH at any time (as in rx-nostr)", () => {
     await waitFor(() => attempts() >= 1, 8000, "first retry");
     await sleep(3500);
     expect(attempts()).toBeLessThanOrEqual(2);
+  });
+});
+
+describe("late AUTH edges (issues #5, #6)", () => {
+  const wrap = (content: string) =>
+    finalizeEvent(
+      { kind: 1059, created_at: unixNow(), tags: [["p", A]], content },
+      generateSecretKey(),
+    );
+  const cp = (subId: string, group: "public" | "dm", conn: "priv" | "priv-u" | "priv-b") =>
+    h.gateway.store.getCheckpoint(subId, h.relay.url, group, conn);
+  const diagnostics = async (sub: { id: string; token: string }) => {
+    const d = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    return d.body as {
+      gap: { from: number; until: number } | null;
+      readiness: Record<string, string>;
+      relays: { state: Record<string, string> }[];
+    };
+  };
+
+  it("a gift wrap withheld before a failed AUTH is reported as a DM gap after the later AUTH", async () => {
+    // Neither `priv` nor `priv-u` is ever written before the AUTH succeeds.
+    h.relay.rejectAuth = true;
+    await h.start({ timing: { marginSeconds: 1, probeIntervalSeconds: 3600 } });
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await waitFor(() => cp(sub.id, "dm", "priv-b"), 8000, "first baseline");
+    const boundary = cp(sub.id, "dm", "priv-b") as number;
+    await sleep(1500);
+    h.relay.publish(wrap("withheld"));
+    await sleep(1500);
+    expect(cp(sub.id, "dm", "priv-u")).toBeUndefined();
+    h.relay.rejectAuth = false;
+    h.relay.dropConnections();
+    await waitFor(() => cp(sub.id, "dm", "priv"), 10000, "verified checkpoint");
+    // The wrap cannot be told from older ones: no push, but the window is reported.
+    const d = await diagnostics(sub);
+    expect(d.gap?.from).toBe(boundary);
+    expect(d.readiness.dm).not.toBe("ok");
+  });
+
+  it("a gift wrap withheld after an unverified EOSE is a DM gap even within the margin", async () => {
+    // Default margin (an hour): the boundary is seconds old when the late AUTH replays it.
+    h.relay.challengeDelayMs = 2500;
+    await h.start({ timing: { probeIntervalSeconds: 3600 } });
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await waitFor(() => cp(sub.id, "dm", "priv-u"), 8000, "unverified EOSE");
+    const boundary = cp(sub.id, "dm", "priv-b") as number;
+    // Withheld from the unauthenticated socket.
+    const withheld = finalizeEvent(
+      { kind: 1059, created_at: unixNow() - 3600, tags: [["p", A]], content: "withheld" },
+      generateSecretKey(),
+    );
+    h.relay.publish(withheld);
+    await waitFor(() => cp(sub.id, "dm", "priv"), 10000, "verified checkpoint");
+    expect(pushes("phone").some((p) => p.id === withheld.id)).toBe(false);
+    const d = await diagnostics(sub);
+    expect(d.gap?.from).toBe(boundary);
+    expect(d.readiness.dm).not.toBe("ok");
+  });
+
+  it("the boundary replay keeps the margin for a restricted event dated just before it", async () => {
+    h.relay.challengeDelayMs = 60000;
+    const over = {
+      privilegedPublicKinds: [1],
+      timing: { marginSeconds: 5, probeIntervalSeconds: 3600 },
+    };
+    await h.start(over);
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await waitFor(() => h.gateway.health().ok, 8000, "unverified coverage");
+    await sleep(2100);
+    // A REQ added later gets a later boundary than the subscription's creation.
+    const patched = await h.nip98(alice, "PATCH", `/subscriptions/${sub.id}`, {
+      generation: sub.generation + 1,
+      preferences: { categories: ["dm", "mention"] },
+    });
+    expect(patched.status).toBe(200);
+    await waitFor(() => cp(sub.id, "public", "priv-b"), 8000, "public boundary");
+    const boundary = cp(sub.id, "public", "priv-b") as number;
+    // Dated just before the boundary, published during the late-AUTH window (not served to
+    // the unauthenticated socket).
+    const restricted = reply(boundary - 1, "members only", [["acl", A]]);
+    h.relay.publish(restricted);
+    h.relay.challengeDelayMs = 0;
+    h.relay.dropConnections();
+    await waitFor(
+      () => pushes("phone").some((p) => p.id === restricted.id),
+      10000,
+      "restricted event within the margin replayed",
+    );
+  });
+
+  it("a challenge repeated with every refused REQ (khatru) is answered once", async () => {
+    h.relay.authRequiredForAll = true;
+    h.relay.challengePerReq = true;
+    const kinds = [...new Set([...CATEGORY_KINDS.reply, ...CATEGORY_KINDS.mention])];
+    await h.start({ privilegedPublicKinds: kinds, timing: { probeIntervalSeconds: 3600 } });
+    for (const name of ["a", "b", "c"]) {
+      const dev = await h.push.device(name);
+      await h.subscribe(alice, dev, { preferences: { categories: ["reply", "mention", "dm"] } });
+    }
+    await h.ready();
+    // Reconnect: six privileged REQs go out before the AUTH and are all refused.
+    h.relay.auths = 0;
+    h.relay.dropConnections();
+    await waitFor(() => h.relay.auths > 0, 8000, "AUTH after reconnect");
+    await h.ready();
+    await sleep(300);
+    expect(h.relay.auths).toBe(1);
+  });
+
+  it("a DM delivered before a failed re-challenge does not hide auth-required", async () => {
+    await h.start({ timing: { probeIntervalSeconds: 3600 } });
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await h.ready();
+    const live = wrap("before");
+    h.relay.publish(live);
+    await waitFor(() => pushes("phone").some((p) => p.id === live.id), 8000, "live dm");
+    h.relay.rejectAuth = true;
+    h.relay.rechallenge();
+    await waitFor(() => h.gateway.watchers[0]?.priv.state === "auth-failed", 8000, "AUTH refused");
+    expect((await diagnostics(sub)).relays[0]?.state.dm).toBe("auth-required");
+  });
+
+  it("cursor lag on a challenging relay ignores newer unverified coverage", async () => {
+    const over = { timing: { probeIntervalSeconds: 3600 } };
+    await h.start(over);
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await h.ready();
+    const verified = cp(sub.id, "dm", "priv") as number;
+    expect(verified).toBeDefined();
+    await h.gateway.stop();
+    await sleep(3100);
+    // The next socket reaches EOSE unchallenged (newer unverified coverage), then challenges
+    // and never gets an answer: the authenticated replay would start from `priv`.
+    h.relay.challengeDelayMs = 60000;
+    await h.start(over);
+    await waitFor(() => cp(sub.id, "dm", "priv-u"), 8000, "unverified EOSE");
+    h.relay.ignoreAuth = true;
+    h.relay.rechallenge();
+    await waitFor(() => h.gateway.watchers[0]?.priv.challenged, 8000, "challenged");
+    const lag = Number(
+      /^nostr_push_cursor_lag_seconds (\d+)$/m.exec(h.gateway.metricsText())?.[1] ?? "-1",
+    );
+    expect(lag).toBeGreaterThanOrEqual(3);
+  });
+
+  it("an upgraded legacy privileged checkpoint is not trusted as verified", async () => {
+    const over = {
+      privilegedPublicKinds: [1],
+      timing: { marginSeconds: 1, probeIntervalSeconds: 3600 },
+    };
+    await h.start(over);
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["mention"] } });
+    await h.ready();
+    const created = h.gateway.store.getSubscription(sub.id)?.created_at as number;
+    await h.gateway.stop();
+    // A restricted mention the relay withheld from an unchallenged socket, under a legacy
+    // `priv` row (schema 2) claiming coverage well past it.
+    const restricted = reply(created + 1, "members only", [["acl", A]]);
+    h.relay.store(restricted);
+    await sleep(3100);
+    const db = new DatabaseSync(h.dbPath);
+    db.prepare("DELETE FROM checkpoints WHERE sub_id = ? AND conn LIKE 'priv%'").run(sub.id);
+    db.prepare(
+      "INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint) VALUES (?, ?, 'public', 'priv', ?)",
+    ).run(sub.id, h.relay.url, unixNow());
+    db.exec("PRAGMA user_version = 2");
+    db.close();
+    await h.start(over);
+    await waitFor(
+      () => pushes("phone").some((p) => p.id === restricted.id),
+      10000,
+      "restricted event replayed from the conservative boundary",
+    );
+    expect(cp(sub.id, "public", "priv-b")).toBe(created);
   });
 });

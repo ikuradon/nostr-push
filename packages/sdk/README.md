@@ -29,6 +29,15 @@ shape, recomputed id, filter, then the signature), so a library's own verificati
 `builtinFetcher()` is a plain-WebSocket one (REQ / EOSE / CLOSE, a bounded number of sockets,
 no NIP-42 AUTH: a relay that requires it is skipped).
 
+Relay URL forms: an event counts as coming from an approved relay only when the URL the
+fetcher reports is that relay (after the SDK's normalisation). `builtinFetcher` and
+`ndkFetcher` report the URL they were asked for (NDK connects to its own form, e.g. with a `/`
+added after a path, and the adapter maps that one subscription's relay back to the asked URL).
+rx-nostr and nostr-tools report their own normal form: an approved relay that they rewrite
+(both: a path ending in `/`, an unsorted query; nostr-tools also `//` in a path) is never
+matched, so its events are not accepted (fail-closed). Approve such relays in
+the form the library uses, or use the built-in fetcher.
+
 **Signature verification** is injectable (`Verifier = (event) => boolean | Promise<boolean>`;
 anything but `true`, a throw or a rejection means invalid). `verifyEvent` from
 `@nostr-push/sdk/verify` is the built-in one; pass your library's to avoid bundling a second
@@ -166,10 +175,14 @@ if (!result.ok) showError(result.reason, result.action);
   its bundle:
 
   ```ts
-  import { createNostrPush } from "@nostr-push/sdk/manager"; // built-in verifier
+  // Built-in verifier:
+  import { createNostrPush } from "@nostr-push/sdk/manager";
   const push = createNostrPush({ gateway });
+  ```
 
-  import { createNostrPush } from "@nostr-push/sdk/manager/core"; // your library's
+  ```ts
+  // Your library's verifier:
+  import { createNostrPush } from "@nostr-push/sdk/manager/core";
   import { verifyEvent } from "nostr-tools/pure";
   const push = createNostrPush({ gateway, verifier: verifyEvent });
   ```
@@ -186,23 +199,35 @@ push.onNotificationClick((click) => {
 - **Cold** (the app was opened by the click, `#nostr-push-tap=<id>`): `start()` removes the
   fragment first (`clearTapFragment`, default `history.replaceState`), then takes the stored
   tap. With a router that must be ready first, set `listen: { coldTap: false }` and call
-  `push.handleColdTap()`. **Warm** (an open window): the Service Worker's click message.
-- Clicks wait for the first handler (at most 32) and are delivered once. The SDK never
+  `push.handleColdTap()` after `start()`. **Warm** (an open window): the Service Worker's click
+  message (forwarded with `handleMessage` also after `start()`). Before `start()` (or
+  `setGateway`) no gateway is loaded, so the default relay sources have no lookup relays and an
+  event click ends as `noRelays`.
+- Clicks wait for the first handler (at most 32) and are delivered once, to the handlers
+  registered at that time; `forActiveAccount` is computed at delivery. After `dispose()`
+  nothing is fetched or delivered, and a cold tap not yet taken is left in place. The SDK never
   navigates.
 - Only an `event` click of a public category is fetched; test, wake, activation, DM and other
   clicks are delivered as they are. It waits for its account (`tapTimeouts.account`, default
   10 s; else `failure: "otherAccount"`), then fetches by id from the **approved relays** only:
   `relays` when the app gives it (an array or `(account) => relays`; authoritative, also when
-  `[]`), otherwise the account's NIP-65 read relays (newest verified `kind:10002`, looked up on
-  them and the gateway's `fallback_relays`, cached 24 h), its `extra` relays at the gateway
-  and, when its `attached` source is on, the gateway's attached relays whose NIP-11 document
-  names this gateway as `push_gateway`. Never the payload's relay hint; fallback relays are
+  `[]`), otherwise the account's NIP-65 read relays, its `extra` relays at the gateway and,
+  when its `attached` source is on, the gateway's attached relays whose NIP-11 document names
+  this gateway as `push_gateway`. The NIP-65 list is the newest verified `kind:10002` found on
+  the confirmed attached relays and the gateway's `fallback_relays` within
+  `tapTimeouts.relays`; it is cached for 24 h, and the cached list (even an expired one) is
+  used when a lookup finds nothing newer. Never the payload's relay hint; fallback relays are
   never approved.
 - `click.verified` (`{ event, relay }`) and `click.target` are set only after every check and
   `checkTappedEvent`. On `noRelays`, `notFound` or `invalid` the manager also emits `sync`
   for the account (refresh its notifications). `fetcher` replaces the built-in WebSocket
-  fetcher (`ndkFetcher`, `nostrToolsFetcher`, `rxNostrFetcher`); `tapTimeouts.relays` and
-  `.fetch` (default 8 s each) bound the rest.
+  fetcher (`ndkFetcher`, `nostrToolsFetcher`, `rxNostrFetcher`; see "Relay URL forms"
+  above); `tapTimeouts.relays` and `.fetch` (default 8 s each) bound the rest, and the
+  built-in fetcher gives each relay at most half of `.fetch`, so silent relays cannot hold
+  back the others.
+- `withClient`'s `commit({ applied })`: pass the gateway's `Settings` (with `relays`) to keep
+  the relay sources current; without `relays` the stored ones are kept for the same
+  subscription.
 
 Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 

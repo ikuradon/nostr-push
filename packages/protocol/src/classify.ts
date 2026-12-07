@@ -1,0 +1,119 @@
+/**
+ * Category classification (NIP-WP "Preferences") with the reference reply-versus-mention
+ * rule of GUIDE §1.3. The NIP leaves reply/mention to each gateway; clients check only the
+ * kind class (`reply` and `mention` count as one class).
+ */
+import { CATEGORY_KINDS, type Category, KIND, PREVIEW_MAX_CODE_POINTS } from "./constants.ts";
+import type { NostrEvent } from "./event.ts";
+
+type TaggedEvent = Pick<NostrEvent, "pubkey" | "kind" | "tags">;
+
+const pTags = (e: TaggedEvent, name = "p"): string[] =>
+  e.tags.filter((t) => t[0] === name && typeof t[1] === "string").map((t) => t[1] as string);
+
+/** Parent reference and author hint of a kind:1 per NIP-10 (GUIDE §1.3 step 1). */
+const kind1Parent = (e: TaggedEvent): { hint: string | undefined } | undefined => {
+  const es = e.tags.filter((t) => t[0] === "e" && typeof t[1] === "string");
+  if (es.length === 0) {
+    return undefined;
+  }
+  const marked = (m: string) => es.find((t) => t[3] === m);
+  const parent =
+    marked("reply") ?? marked("root") ?? (es.every((t) => !t[3]) ? es[es.length - 1] : undefined);
+  if (!parent) {
+    return undefined;
+  }
+  return { hint: parent[4] || undefined };
+};
+
+/** Parent reference of a kind:1111 per NIP-22: lowercase `e`, else lowercase `a`. */
+const kind1111Parent = (e: TaggedEvent): { hint: string | undefined } | undefined => {
+  const eTag = e.tags.find((t) => t[0] === "e" && typeof t[1] === "string");
+  if (eTag) {
+    return { hint: eTag[3] || undefined };
+  }
+  const aTag = e.tags.find((t) => t[0] === "a" && typeof t[1] === "string");
+  if (aTag) {
+    const pk = (aTag[1] as string).split(":")[1];
+    return { hint: pk || undefined };
+  }
+  return undefined;
+};
+
+const replyOrMention = (
+  e: TaggedEvent,
+  recipient: string,
+  parent: { hint: string | undefined } | undefined,
+): "reply" | "mention" => {
+  if (!parent) {
+    return "mention";
+  }
+  if (parent.hint !== undefined) {
+    return parent.hint === recipient ? "reply" : "mention";
+  }
+  const ps = new Set(pTags(e));
+  return ps.size === 1 && ps.has(recipient) ? "reply" : "mention";
+};
+
+/**
+ * The category an event has for `recipient`, or `undefined` if it is no candidate.
+ * Events authored by the recipient never notify. Zap receipts are returned as `zap`
+ * candidates; full NIP-57 validation is the caller's job.
+ */
+export const classifyEvent = (e: TaggedEvent, recipient: string): Category | undefined => {
+  if (e.pubkey === recipient) {
+    return undefined;
+  }
+  const ps = pTags(e);
+  if (!ps.includes(recipient)) {
+    return undefined;
+  }
+  switch (e.kind) {
+    case KIND.sealedGiftWrap:
+    case KIND.dm:
+      return "dm";
+    case KIND.repost:
+    case KIND.genericRepost:
+      return "repost";
+    case KIND.reaction:
+      return ps[ps.length - 1] === recipient ? "reaction" : undefined;
+    case KIND.zapReceipt:
+      return "zap";
+    case KIND.longForm:
+      return "mention";
+    case KIND.note:
+      return replyOrMention(e, recipient, kind1Parent(e));
+    case KIND.comment:
+      return replyOrMention(e, recipient, kind1111Parent(e));
+    default:
+      return undefined;
+  }
+};
+
+/** Client-side check after fetching: does `kind` belong to `category` (reply ≡ mention)? */
+export const kindMatchesCategory = (kind: number, category: string): boolean => {
+  if (category === "reply" || category === "mention") {
+    return CATEGORY_KINDS.reply.includes(kind) || CATEGORY_KINDS.mention.includes(kind);
+  }
+  const kinds = (CATEGORY_KINDS as Record<string, readonly number[] | undefined>)[category];
+  return kinds?.includes(kind) ?? false;
+};
+
+const PREVIEW_KINDS: readonly number[] = [KIND.note, KIND.comment, KIND.longForm];
+
+/**
+ * Plain-text preview (at most 280 code points) for notes without `content-warning`, else
+ * `undefined`. Callers must also check anonymous readability and NIP-70.
+ */
+export const previewText = (
+  e: Pick<NostrEvent, "kind" | "tags" | "content">,
+): string | undefined => {
+  if (!PREVIEW_KINDS.includes(e.kind) || e.tags.some((t) => t[0] === "content-warning")) {
+    return undefined;
+  }
+  const cps = [...e.content.trim()];
+  if (cps.length === 0) {
+    return undefined;
+  }
+  return cps.slice(0, PREVIEW_MAX_CODE_POINTS).join("");
+};

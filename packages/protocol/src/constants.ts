@@ -1,0 +1,142 @@
+/** Wire version implemented by this package. */
+export const WIRE_VERSION = "1";
+
+export const WELL_KNOWN_PATH = "/.well-known/nostr-push.json";
+export const BRIDGE_WELL_KNOWN_PATH = "/.well-known/nostr-push-bridge.json";
+
+export const KIND = {
+  metadata: 0,
+  note: 1,
+  contacts: 3,
+  dm: 4,
+  repost: 6,
+  reaction: 7,
+  genericRepost: 16,
+  sealedGiftWrap: 1059,
+  comment: 1111,
+  zapReceipt: 9735,
+  muteList: 10000,
+  relayList: 10002,
+  dmRelayList: 10050,
+  httpAuth: 27235,
+  clientAuth: 22242,
+  longForm: 30023,
+  nip9aSubscription: 30390,
+} as const;
+
+export const CATEGORIES = ["dm", "reply", "mention", "repost", "reaction", "zap"] as const;
+export type Category = (typeof CATEGORIES)[number];
+
+/** Payload-only category value (exempt from the advertised vocabulary). */
+export const TEST_CATEGORY = "test";
+
+export const FROM_VALUES = ["all", "follows", "none"] as const;
+/** `followers` is reserved by the NIP. */
+export type FromValue = (typeof FROM_VALUES)[number] | "followers";
+
+export const MUTE_TYPES = ["pubkeys", "words", "threads"] as const;
+export type MuteType = (typeof MUTE_TYPES)[number];
+
+export const SOURCES = [
+  "attached",
+  "nip65_read",
+  "dm_relays",
+  "extra",
+  "fallback",
+  "nip9a",
+] as const;
+export type SourceName = (typeof SOURCES)[number];
+
+export const FILTER_GROUPS = ["public", "dm"] as const;
+export type FilterGroup = (typeof FILTER_GROUPS)[number];
+
+/** Kinds per category (NIP-WP "Preferences"). */
+export const CATEGORY_KINDS: Record<Category, readonly number[]> = {
+  dm: [KIND.sealedGiftWrap, KIND.dm],
+  reply: [KIND.note, KIND.comment],
+  mention: [KIND.note, KIND.comment, KIND.longForm],
+  repost: [KIND.repost, KIND.genericRepost],
+  reaction: [KIND.reaction],
+  zap: [KIND.zapReceipt],
+};
+
+export const DM_KINDS: readonly number[] = CATEGORY_KINDS.dm;
+export const PUBLIC_KINDS: readonly number[] = [
+  KIND.note,
+  KIND.comment,
+  KIND.repost,
+  KIND.genericRepost,
+  KIND.reaction,
+  KIND.longForm,
+];
+
+export const groupOfCategory = (c: Category): FilterGroup => (c === "dm" ? "dm" : "public");
+
+/** List kinds accepted in `lists` (kind 0 only for zaps). */
+export const LIST_KINDS: readonly number[] = [
+  KIND.contacts,
+  KIND.muteList,
+  KIND.relayList,
+  KIND.dmRelayList,
+  KIND.metadata,
+];
+
+export const SUBSCRIPTION_STATUSES = ["active", "pending_activation", "gone"] as const;
+export type SubscriptionStatus = (typeof SUBSCRIPTION_STATUSES)[number];
+
+export const RELAY_STATES = [
+  "disconnected",
+  "caught-up",
+  "quiet",
+  "unverified",
+  "auth-required",
+  "not-covered",
+  "callback-pending",
+  "callback-verified",
+  "callback-degraded",
+] as const;
+export type RelayState = (typeof RELAY_STATES)[number];
+
+export const READINESS_VALUES = ["ok", "degraded", "none", "off"] as const;
+export type Readiness = (typeof READINESS_VALUES)[number];
+
+export const ERROR_CODES = [
+  "bad_request",
+  "preference",
+  "too_many",
+  "vapid_key",
+  "auth",
+  "invalid_token",
+  "origin_change_requires_nip98",
+  "payment",
+  "closed",
+  "not_found",
+  "generation",
+  "gone",
+  "endpoint_exists",
+  "too_large",
+  "endpoint",
+  "relay",
+  "bridge_proof",
+  "limit",
+  "rate",
+  "bridge_unavailable",
+] as const;
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+/** NIP-98 additions (NIP-WP "Registration API"). */
+export const NIP98_MAX_SKEW_SECONDS = 300;
+/** Minimum entropy of the NIP-98 `d` tag. */
+export const NIP98_MIN_D_BITS = 64;
+
+/** RECOMMENDED payload budget and minimum body limit. */
+export const RECOMMENDED_MAX_PAYLOAD_BYTES = 2400;
+export const MIN_MAX_BODY_BYTES = 524288;
+export const PREVIEW_MAX_CODE_POINTS = 280;
+
+/** CORS headers every response carries. */
+export const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Expose-Headers": "Retry-After",
+} as const;
+export const CORS_ALLOW_HEADERS = "Authorization, Content-Type";

@@ -1,0 +1,40 @@
+{
+  "name": "@nostr-push/protocol",
+  "version": "0.1.0",
+  "description": "Wire types, validators and crypto helpers for NIP-WP (Nostr Web Push Gateway), wire version 1",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "@nostr-push/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./webpush": {
+      "@nostr-push/source": "./src/webpush/index.ts",
+      "types": "./dist/webpush/index.d.ts",
+      "default": "./dist/webpush/index.js"
+    },
+    "./fixtures": {
+      "@nostr-push/source": "./src/fixtures/index.ts",
+      "types": "./dist/fixtures/index.d.ts",
+      "default": "./dist/fixtures/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.5.0"
+  },
+  "devDependencies": {
+    "ajv": "^8.20.0"
+  }
+}

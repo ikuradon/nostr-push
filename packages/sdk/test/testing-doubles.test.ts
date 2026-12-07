@@ -183,6 +183,17 @@ describe("createFakeGateway", () => {
     expect(() => gateway.expire(a.settings.id)).toThrow("no subscription");
   });
 
+  it("renew stores the expires_at it returns", async () => {
+    const gateway = createFakeGateway();
+    const c = client(gateway);
+    const a = await c.create({ subscription: subscription("a") });
+    const before = gateway.subs.get(a.settings.id)?.settings.expires_at;
+    gateway.now += 100;
+    const returned = await c.renew(a.settings.id);
+    expect(returned).not.toBe(before);
+    expect(gateway.subs.get(a.settings.id)?.settings.expires_at).toBe(returned);
+  });
+
   it("failNext takes the request in the failure itself (a string path matches exactly)", async () => {
     const gateway = createFakeGateway();
     const c = client(gateway);

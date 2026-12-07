@@ -33,10 +33,21 @@ Relay URL forms: an event counts as coming from an approved relay only when the 
 fetcher reports is that relay (after the SDK's normalisation). `builtinFetcher` and
 `ndkFetcher` report the URL they were asked for (NDK connects to its own form, e.g. with a `/`
 added after a path, and the adapter maps that one subscription's relay back to the asked URL).
-rx-nostr and nostr-tools report their own normal form: an approved relay that they rewrite
-(both: a path ending in `/`, an unsorted query; nostr-tools also `//` in a path) is never
-matched, so its events are not accepted (fail-closed). Approve such relays in
-the form the library uses, or use the built-in fetcher.
+`nostrToolsFetcher` also reports the asked URL (nostr-tools connects to its own spelling, e.g.
+without a trailing `/` after a path, a sorted query or one `/` for `//`). rx-nostr reports its
+own normal form: an approved relay that it rewrites (a path ending in `/`, an unsorted query)
+is never matched, so its events are not accepted (fail-closed). With `rxNostrFetcher`, approve
+such relays in the form rx-nostr uses, or use the built-in fetcher.
+
+Library versions: the peer ranges are wider than some adapters need. The fetchers need newer
+versions, and on an older one they find nothing (fail-closed; no event is accepted unverified):
+
+| Adapter | Needs | Older versions |
+| --- | --- | --- |
+| `ndkFetcher` | NDK ≥ 2.17.1 | up to 2.15 a subscription ignores `relayUrls` and `onEvent`: the REQ goes to the app's other relays, never to the approved one, and nothing is returned; 2.16 drops the genuine copy after a forged one |
+| `ndkSigner` (`nip44`) | NDK ≥ 2.10.1 | 2.10.0's `encrypt` has no scheme argument and encrypts with NIP-04 |
+| `rxNostrFetcher` | rx-nostr ≥ 3.4.0 | before 3.4 `use()` has no `on: { relays }` (its default relays are queried) |
+| `nostrToolsFetcher` | nostr-tools ≥ 2.12.0 | `subscribeEose` is missing before 2.12 (the query throws and ends) |
 
 **Signature verification** is injectable (`Verifier = (event) => boolean | Promise<boolean>`;
 anything but `true`, a throw or a rejection means invalid). `verifyEvent` from
@@ -225,9 +236,10 @@ push.onNotificationClick((click) => {
   above); `tapTimeouts.relays` and `.fetch` (default 8 s each) bound the rest, and the
   built-in fetcher gives each relay at most half of `.fetch`, so silent relays cannot hold
   back the others.
-- `withClient`'s `commit({ applied })`: pass the gateway's `Settings` (with `relays`) to keep
-  the relay sources current; without `relays` the stored ones are kept for the same
-  subscription.
+- `withClient`'s `commit({ applied })`: to keep the relay sources current, add the `relays`
+  of the gateway's `Settings` to `applied` (the `PushSettings` to store), e.g.
+  `commit({ applied: { ...applied, relays: settings.relays } })`; without `relays` the stored
+  ones are kept for the same subscription.
 
 Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 

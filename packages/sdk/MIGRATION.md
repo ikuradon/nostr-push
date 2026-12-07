@@ -99,3 +99,10 @@ README), `@nostr-push/sdk/nostr-login` (`trackNostrLogin`). New in the main entr
 `builtinFetcher`, `queryVerified`, `verifyFetched`, `normalizeRelays`, `nip65ReadRelays`,
 `nip11Url`, `confirmAttachedRelays`, `nip11Fetch`), and `ndkFetcher`, `nostrToolsFetcher`,
 `rxNostrFetcher` in the adapter entries.
+
+The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7`,
+`rx-nostr >= 3`). The new fetchers need newer versions, and on older ones they find nothing
+(fail-closed): `ndkFetcher` NDK >= 2.17.1 (earlier versions ignore `relayUrls`/`onEvent` and
+query other relays), `rxNostrFetcher` rx-nostr >= 3.4.0 (`use(req, { on: { relays } })`),
+`nostrToolsFetcher` nostr-tools >= 2.12.0 (`subscribeEose`). `ndkSigner`'s `nip44` needs
+NDK >= 2.10.1. See the README's "Library versions".

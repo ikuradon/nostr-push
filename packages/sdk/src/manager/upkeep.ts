@@ -11,7 +11,13 @@ import { classifyError, type FailOutcome, fail, type Outcome, ok } from "../outc
 import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../push.ts";
 import { retryRetiredDeletes } from "../switch.ts";
 import type { Ctx } from "./context.ts";
-import { adoptCreate, ensureGateway, gatewayInUseOutcome, notEnabled } from "./lifecycle.ts";
+import {
+  adoptCreate,
+  ensureGateway,
+  gatewayInUseOutcome,
+  notEnabled,
+  unsubscribeIfUnused,
+} from "./lifecycle.ts";
 import { withTimeout } from "./platform.ts";
 import {
   appliedOf,
@@ -60,6 +66,12 @@ export const upkeep = (ctx: Ctx): Promise<string[]> =>
     const s = await ctx.read();
     const verdicts = new Map<string, Verdict>();
     const resub = new Map<string, string>();
+    let finished = false;
+    try {
+      finished = await finishDisables(ctx, s);
+    } catch {
+      // Retried on the next trigger.
+    }
     try {
       await checkAccounts(ctx, s, verdicts, resub);
     } catch {
@@ -67,6 +79,9 @@ export const upkeep = (ctx: Ctx): Promise<string[]> =>
     }
     try {
       await retryRetiredDeletes(ctx.store(), ctx.platform.fetch);
+      if (finished) {
+        await unsubscribeIfUnused(ctx);
+      }
     } catch {
       // Retried on the next trigger.
     }
@@ -93,6 +108,32 @@ export const upkeep = (ctx: Ctx): Promise<string[]> =>
     }
     return flagged;
   });
+
+/**
+ * A disable whose intent was written but whose cleanup never ran (the page went away while
+ * it waited for the lock): retires the account's live records. Returns whether any was.
+ */
+const finishDisables = async (ctx: Ctx, s: ManagerState): Promise<boolean> => {
+  const off = new Set(
+    Object.entries(s.accounts)
+      .filter(([, a]) => !a.enabled && a.epoch > 0)
+      .map(([pubkey]) => pubkey),
+  );
+  if (off.size === 0) {
+    return false;
+  }
+  const store = ctx.store();
+  let retired = false;
+  for (const r of await store.listRecords()) {
+    if (off.has(r.to) && !r.retired) {
+      await store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
+        cur && !cur.retired ? { ...cur, retired: true } : undefined,
+      );
+      retired = true;
+    }
+  }
+  return retired;
+};
 
 const checkAccounts = async (
   ctx: Ctx,

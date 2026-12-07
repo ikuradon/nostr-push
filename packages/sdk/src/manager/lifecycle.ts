@@ -286,13 +286,15 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   } catch (e) {
     return subscribeFailure(e);
   }
+  // Under the lock, so it never drops a subscription another enable's create is using.
   const undo = async () => {
     await unsubscribeIfUnused(ctx, pm);
   };
+  const undoLocked = () => ctx.lock(undo);
   const signer = ctx.opSigner(account);
   const bound = ctx.boundSigner(account);
   if (!signer || !bound) {
-    await undo();
+    await undoLocked();
     return fail("signerUnavailable");
   }
   if (!ctx.verified(account)) {
@@ -301,7 +303,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       await bound.getPublicKey();
       ctx.markVerified(account);
     } catch (e) {
-      await undo();
+      await undoLocked();
       return classifyError(e);
     }
   }
@@ -593,6 +595,9 @@ export const disable = async (
   ctx: Ctx,
   account: string,
 ): Promise<Outcome<{ pendingDeletes: number }>> => {
+  // Bootstraps first: the intent must not be the first value under the key (it would hide
+  // every other account's registrations).
+  await ctx.read();
   const now = ctx.now();
   await ctx.update((s) => {
     const a = s.accounts[account];

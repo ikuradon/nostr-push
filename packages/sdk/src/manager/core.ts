@@ -209,6 +209,10 @@ export class Manager implements NostrPush, Ctx {
     if (!update) {
       throw new TypeError("the manager needs a RecordStore with updateValue");
     }
+    if (!this.#persisted) {
+      // Never the first value under the key: bootstrap from the routing records first.
+      await this.read();
+    }
     const res = await update<ManagerState>(STATE_KEY, (cur) =>
       fn(cur === undefined ? (this.#persisted ?? emptyState()) : normalize(cur)),
     );

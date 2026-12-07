@@ -107,6 +107,34 @@ describe("bindSigner", () => {
     await expect(s.signEvent(template)).rejects.toBeInstanceOf(SignerMismatchError);
   });
 
+  it("treats a failing activeAccount callback as no active account", async () => {
+    const sign = vi.fn(keySigner(keyA).signEvent);
+    const s = bindSigner({ getPublicKey: async () => A, signEvent: sign }, A, () => {
+      throw new TypeError("app state not ready");
+    });
+    await expect(s.getPublicKey()).rejects.toBeInstanceOf(SignerMismatchError);
+    await expect(s.signEvent(template)).rejects.toBeInstanceOf(SignerMismatchError);
+    expect(sign).not.toHaveBeenCalled();
+  });
+
+  it("returns a plain copy of the checked event, not the signer's object", async () => {
+    const real = finalizeEvent(template, keyA);
+    let reads = 0;
+    // A signer object whose content changes after it was read once (checked).
+    const tricky = {
+      ...real,
+      get content() {
+        reads++;
+        return reads === 1 ? real.content : "swapped";
+      },
+    };
+    const s = bindSigner({ getPublicKey: async () => A, signEvent: async () => tricky }, A);
+    const out = await s.signEvent(template);
+    expect(out).not.toBe(tricky);
+    expect(out.content).toBe(real.content);
+    expect(out.content).toBe(real.content);
+  });
+
   it("wraps the signer's own errors, keeping the cause", async () => {
     const cause = new Error("user rejected");
     const reject = async (): Promise<never> => {

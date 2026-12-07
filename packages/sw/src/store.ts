@@ -136,6 +136,13 @@ const recordKey = (gateway: string, sub: string, to: string): string => `${gatew
 
 const clone = <T>(v: T): T => (v === undefined ? v : (JSON.parse(JSON.stringify(v)) as T));
 
+/** `updateValue`'s `fn` must be synchronous: a thenable would be stored as `{}`. */
+const assertNotThenable = (next: unknown): void => {
+  if (typeof (next as { then?: unknown } | null)?.then === "function") {
+    throw new TypeError("updateValue: fn must return a value synchronously, not a promise");
+  }
+};
+
 export class MemoryRecordStore implements RecordStore {
   readonly #records = new Map<string, RoutingRecord>();
   readonly #values = new Map<string, unknown>();
@@ -190,6 +197,7 @@ export class MemoryRecordStore implements RecordStore {
   ): Promise<ValueUpdateResult<T>> {
     const cur = this.#values.get(key) as T | undefined;
     const next = fn(clone(cur));
+    assertNotThenable(next);
     if (next === undefined) {
       return { written: false, value: clone(cur) };
     }
@@ -337,6 +345,7 @@ export class IndexedDbRecordStore implements RecordStore {
       const cur = get.result as T | undefined;
       try {
         const next = fn(clone(cur));
+        assertNotThenable(next);
         if (next === undefined) {
           result = { written: false, value: cur };
           return;

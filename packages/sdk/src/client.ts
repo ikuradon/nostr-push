@@ -1023,8 +1023,19 @@ export class NostrPushClient {
       await this.#backfill(records[0] as RoutingRecord, opts.subscription, opts.vapidPublicKey);
     }
     for (const snapshot of records) {
-      // A re-create earlier in this loop may have retired or deleted this record.
-      const r = await this.store.getRecord(snapshot.gateway, snapshot.sub, snapshot.to);
+      // A re-create earlier in this loop may have retired or deleted this record. A failed read
+      // is this record's failure; the others are still reconciled.
+      let r: RoutingRecord | undefined;
+      try {
+        r = await this.store.getRecord(snapshot.gateway, snapshot.sub, snapshot.to);
+      } catch (e) {
+        fail(
+          snapshot.sub,
+          snapshot.endpointNeedsUpdate && opts.subscription ? "repair" : "renew",
+          e,
+        );
+        continue;
+      }
       if (!r || r.retired) {
         continue;
       }

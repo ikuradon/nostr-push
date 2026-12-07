@@ -1,5 +1,5 @@
 /** Signers bound to one account, for operations that must not act for any other. */
-import { type Nip07Signer, verifyEvent } from "@nostr-push/protocol";
+import { type Nip07Signer, type NostrEvent, verifyEvent } from "@nostr-push/protocol";
 import { NeedsSignerError, SignerMismatchError, SignerUnavailableError } from "./errors.ts";
 
 /**
@@ -32,6 +32,16 @@ const fromSigner = async <T>(call: () => Promise<T>): Promise<T> => {
   }
 };
 
+const plainEvent = (e: NostrEvent): NostrEvent => ({
+  id: e.id,
+  pubkey: e.pubkey,
+  created_at: e.created_at,
+  kind: e.kind,
+  tags: Array.isArray(e.tags) ? e.tags.map((t) => (Array.isArray(t) ? [...t] : t)) : e.tags,
+  content: e.content,
+  sig: e.sig,
+});
+
 /**
  * `signer` bound to `account`: `getPublicKey` must answer `account`, and every signed event
  * must be a valid event (id and signature) of `account`, else `SignerMismatchError`. With
@@ -48,7 +58,12 @@ export const bindSigner = (
     if (!activeAccount) {
       return;
     }
-    const active = activeAccount();
+    let active: string | null | undefined;
+    try {
+      active = activeAccount();
+    } catch {
+      active = undefined; // an app callback that fails knows no active account
+    }
     if (active !== account) {
       throw new SignerMismatchError(account, active ?? "");
     }
@@ -65,8 +80,10 @@ export const bindSigner = (
     },
     signEvent: async (template) => {
       checkActive();
-      const event = await fromSigner(() => signer.signEvent(template));
+      const signed = await fromSigner(() => signer.signEvent(template));
       checkActive();
+      // Verify and return a plain copy: the signer's object could change after the check.
+      const event = signed ? plainEvent(signed) : undefined;
       if (event?.pubkey !== account || !verifyEvent(event)) {
         throw new SignerMismatchError(account, event?.pubkey ?? "");
       }

@@ -105,9 +105,10 @@ README), `@nostr-push/sdk/nostr-login` (`trackNostrLogin`). New in the main entr
 The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7`,
 `rx-nostr >= 3`). The new fetchers need newer versions; on older ones they find nothing, or a
 forged copy can hide the event (fail-closed), and no version sends a REQ to a relay other than
-the approved ones: `ndkFetcher` NDK >= 2.17.1 (up to 2.13 nothing is sent, 2.14-2.15 return
+the approved ones: `ndkFetcher` NDK >= 2.17.1 (up to 2.13.0 nothing is sent, 2.13.1-2.15 return
 nothing, 2.16 drops the genuine copy after a forged one), `rxNostrFetcher` rx-nostr >= 3.4.0
-(`use(req, { on: { relays } })`; before it the approved relays are asked but nothing is found),
+(`use(req, { on: { relays } })`; before it the approved relays are asked, and 3.0.0-3.3.0 find
+nothing while 3.3.1-3.3.4 may),
 `nostrToolsFetcher` nostr-tools >= 2.12.0 (`subscribeEose`). `ndkSigner`'s `nip44` needs
 NDK >= 2.10.1. See the README's "Library versions". A fetcher skips an approved relay whose
 URL its library would rewrite into another endpoint (README "Relay URL forms").

@@ -58,7 +58,8 @@ const rxNostrUrl = (url: string): string => {
  * such a relay is skipped (nothing is sent to it). The relays are given both as
  * `on: { relays }` (rx-nostr >= 3.4) and as the older `relays` option (3.0 to 3.3), so no
  * version queries the app's default relays. Needs rx-nostr >= 3.4.0: older versions ask the
- * approved relays but the query ends before their events arrive (nothing is found).
+ * approved relays, but 3.0.0 to 3.3.0 end the query before their events arrive (nothing is
+ * found) and 3.3.1 to 3.3.4 may return them.
  */
 export const rxNostrFetcher = (rxNostr: RxNostr | (() => RxNostr | undefined)): EventFetcher => ({
   query: (filter, relays, { signal }) =>

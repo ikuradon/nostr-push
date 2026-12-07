@@ -61,14 +61,14 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * under NIP-WP); a relay that NDK's form changes is skipped (nothing is sent to it). Each event
  * is reported with the URL NDK gives for the relay it came from. A subscription is created
  * unstarted and started only if it targets exactly the asked relay, so no REQ goes anywhere
- * else: up to NDK 2.13 (which ignores `relayUrls`) nothing is sent at all. Two NDK features
+ * else: up to NDK 2.13.0 (which ignores `relayUrls`) nothing is sent at all. Two NDK features
  * that would send these filters to other relays are off for these subscriptions: the pool
  * monitor (it subscribes open subscriptions to relays that connect later, whatever their relay
  * set) and the outbox model's lookup of the filter's authors on the outbox relays. Both are NDK
  * internals (`startPoolMonitor`, `outboxTracker`); with an NDK that lacks either one nothing is
  * sent.
  *
- * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). 2.14 and 2.15 ask the
+ * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). 2.13.1 to 2.15 ask the
  * approved relay but return nothing; 2.16 lets a forged first copy hide the genuine one. All
  * fail closed (nothing is accepted unverified), but taps end as not found.
  */

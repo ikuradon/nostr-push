@@ -329,7 +329,11 @@ export interface NostrPush {
   /** Sync notifications for an account: wake pushes and failed tap checks. */
   on(event: "sync", handler: (e: { account: string }) => void): () => void;
 
-  /** Escape hatch: `fn` runs under the lock with the active account's bound client. */
+  /**
+   * Escape hatch: `fn` runs under the lock with the active account's bound client. Once the
+   * account changes, every request of that client is refused (`accountMismatch`), bearer ones
+   * (`suppress`, `updateLists`, `test`, ...) included.
+   */
   withClient<T>(
     fn: (client: NostrPushClient, ctx: LowLevelContext) => Promise<T>,
   ): Promise<Outcome<T>>;

@@ -51,9 +51,9 @@ than the approved ones:
 
 | Adapter | Needs | Older versions |
 | --- | --- | --- |
-| `ndkFetcher` | NDK ≥ 2.17.1 | up to 2.13 `relayUrls` is ignored: the subscription is never started (nothing sent); 2.14 and 2.15 ask the approved relay but return nothing; 2.16 drops the genuine copy after a forged one |
+| `ndkFetcher` | NDK ≥ 2.17.1 | up to 2.13.0 `relayUrls` is ignored: the subscription is never started (nothing sent); 2.13.1 to 2.15 ask the approved relay but return nothing; 2.16 drops the genuine copy after a forged one |
 | `ndkSigner` (`nip44`) | NDK ≥ 2.10.1 | 2.10.0's `encrypt` has no scheme argument and encrypts with NIP-04 |
-| `rxNostrFetcher` | rx-nostr ≥ 3.4.0 | before 3.4 `use()` has no `on: { relays }`; the older `relays` option is passed too, so the approved relays are asked, but the query ends before their events arrive |
+| `rxNostrFetcher` | rx-nostr ≥ 3.4.0 | before 3.4 `use()` has no `on: { relays }`; the older `relays` option is passed too, so the approved relays are asked: 3.0.0 to 3.3.0 end the query before their events arrive (nothing found); 3.3.1 to 3.3.4 may return them |
 | `nostrToolsFetcher` | nostr-tools ≥ 2.12.0 | `subscribeEose` is missing before 2.12: nothing is sent |
 
 `ndkFetcher` also keeps two NDK features out of its subscriptions, on every version: the pool
@@ -167,7 +167,8 @@ if (!result.ok) showError(result.reason, result.action);
   `"dm"` in `categories`, a store without `updateValue`, use after `dispose()`). `enable`,
   `disable`, `setCategories`, `setDm`, `refresh`, `repair`, `sendTest`, `updateLists`,
   `setGateway` (the "Load" button; `refused`/`gatewayInUse` while another gateway has live
-  registrations) and `withClient(fn)` (the bound `NostrPushClient` under the lock).
+  registrations) and `withClient(fn)` (the bound `NostrPushClient` under the lock; once the
+  account changes, every request of that client is refused, bearer ones included).
 - **Turning off** is always `disable()`. Do not delete the current subscription through
   `withClient`: the account stays `on` in the manager's state, so `repair()` (and
   `upkeep.autoRepair`) re-creates it. `disable()` also finishes later if the page closes
@@ -178,10 +179,13 @@ if (!result.ok) showError(result.reason, result.action);
   `repair()`; `refresh()` and `autoRepair` never apply it.
 - **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
-  `signTimeoutMs` (`signerUnavailable`). Background work (`start`, visibility and online
-  triggers, Service Worker messages) never calls the signer: a step that needs it sets
-  `attention: "repair"`. `presence` tells whether the signer can sign without UI; with
-  `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it is `silent`.
+  `signTimeoutMs` (`signerUnavailable`). After an account change every further request of that
+  operation is refused (`accountMismatch`), bearer ones included (for example the follow-ups of
+  a create, or `suppress`, `updateLists` and `test` in `withClient`). Background work
+  (`start`, visibility and online triggers, Service Worker messages) never calls the signer: a
+  step that needs it sets `attention: "repair"`. `presence` tells whether the signer can sign
+  without UI; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it
+  is `silent`.
 - **DM** is never a category: show `DM_CONSENT_STATEMENTS`, then pass
   `push.createDmConsent()` to `enable({ dm })` or `setDm`. A token from before an account
   switch or a disable is refused (`cancelled`, `staleConsent`).

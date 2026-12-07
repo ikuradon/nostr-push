@@ -708,11 +708,9 @@ export class RelayWatcher {
       }
       for (const m of this.#live(w)) {
         if (m.eoseReceived && !m.eose) {
-          void this.#chain(m.subId, () => {
-            if (this.#reqs.get(m.key) === m) {
-              gapIfCovered(m);
-            }
-          });
+          // Decided after the queued commit, even if the member was re-planned since: its
+          // checkpoint advanced past what the relay may have dropped.
+          void this.#chain(m.subId, () => gapIfCovered(m));
         } else {
           gapIfCovered(m);
         }

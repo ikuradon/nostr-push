@@ -112,6 +112,21 @@ describe("built-in fetcher", () => {
     expect(got).toEqual([{ event: note, relay: R1 }]);
   });
 
+  it("messages for another sub id are ignored: neither their events nor their EOSE", async () => {
+    const other = sign("for another subscription");
+    const net = new FakeRelays().set(R1, {
+      frames: [
+        ["EVENT", "other-sub", other],
+        ["EOSE", "other-sub"],
+        ["CLOSED", "other-sub", "error: nope"],
+      ],
+      events: [note],
+    });
+    const f = builtinFetcher({ webSocket: net.open });
+    const got = await collect(f.query({}, [R1], { signal: new AbortController().signal }));
+    expect(got).toEqual([{ event: note, relay: R1 }]);
+  });
+
   it("binary frames are ignored", async () => {
     const net = new FakeRelays().set(R1, { silent: true });
     const f = builtinFetcher({ webSocket: net.open, timeoutMs: 50 });

@@ -10,6 +10,7 @@ import {
   type NDKSigner,
   type NDKSubscriptionCacheUsage,
   NDKUser,
+  normalizeRelayUrl,
 } from "@nostr-dev-kit/ndk";
 import {
   type EventTemplate,
@@ -51,6 +52,11 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * itself. An event without a relay (from NDK's cache) is never passed on: its source cannot be
  * told. NDK connects relays only once its pool is active (`ndk.connect()`). These are the
  * app's connections, so its NIP-42 AUTH policy applies.
+ *
+ * NDK rewrites relay URLs (it adds a trailing `/`, e.g. `wss://r.example/nostr` becomes
+ * `wss://r.example/nostr/`). An event is reported with the URL the SDK asked for when it came
+ * from the relay of that subscription (exclusive to it) in NDK's form of that URL; any other
+ * relay is reported as NDK names it, so it is not approved.
  */
 export const ndkFetcher = (ndk: NDK): EventFetcher => ({
   query: (filter, relays, { signal }) =>
@@ -59,12 +65,21 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
       if (open === 0) {
         end();
       }
-      const take = (e: NDKEvent | object, relay: NDKRelay | undefined, cached?: boolean) => {
-        if (relay?.url && !cached) {
-          push({ event: "rawEvent" in e ? e.rawEvent() : e, relay: relay.url });
-        }
-      };
       const subs = relays.map((relay) => {
+        let ndkUrl: string | undefined;
+        try {
+          ndkUrl = normalizeRelayUrl(relay);
+        } catch {
+          // Reported as NDK names it.
+        }
+        const take = (e: NDKEvent | object, from: NDKRelay | undefined, cached?: boolean) => {
+          if (from?.url && !cached) {
+            push({
+              event: "rawEvent" in e ? e.rawEvent() : e,
+              relay: from.url === ndkUrl ? relay : from.url,
+            });
+          }
+        };
         let closed = false;
         const done = () => {
           if (!closed) {

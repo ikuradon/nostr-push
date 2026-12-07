@@ -108,7 +108,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe.each(libs)("$name fetcher", ({ make, closeAfterEose }) => {
+describe.each(libs)("$name fetcher", ({ name, make, closeAfterEose }) => {
   it("reports the real source relay and queries only the relays asked", async () => {
     const net = new FakeRelays()
       .set(R1, { events: [] })
@@ -144,18 +144,23 @@ describe.each(libs)("$name fetcher", ({ make, closeAfterEose }) => {
   });
 
   it("a copy with a bad signature arriving first does not hide the genuine one", async () => {
-    const badSig = { ...note, sig: "00".repeat(64) };
+    // A note no other test uses: a library's global signature cache knows nothing of it.
+    const own = finalizeEvent(
+      { kind: 1, created_at: 1_764_719_991, tags: [], content: `bad sig first: ${name}` },
+      TEST_SECRET_KEYS.author,
+    );
+    const badSig = { ...own, sig: "00".repeat(64) };
     const net = new FakeRelays()
       .set(R1, { events: [badSig] })
-      .set(R2, { events: [note], delayMs: 50 });
+      .set(R2, { events: [own], delayMs: 50 });
     const { fetcher, dispose } = await make(net);
     try {
-      const out = await queryVerified(fetcher, { ids: [note.id] }, [R1, R2], {
+      const out = await queryVerified(fetcher, { ids: [own.id] }, [R1, R2], {
         verify: verifyEvent,
         timeoutMs: 3000,
         first: true,
       });
-      expect(out).toEqual([{ event: note, relay: R2 }]);
+      expect(out).toEqual([{ event: own, relay: R2 }]);
     } finally {
       dispose?.();
     }
@@ -216,5 +221,24 @@ describe("rx-nostr fetcher", () => {
         [R1],
       ),
     ).toEqual([]);
+  });
+});
+
+describe("NDK fetcher: relay URLs NDK rewrites", () => {
+  it("an approved relay with a path (NDK adds '/') is reported as asked and accepted", async () => {
+    const PATH = "wss://relay.example/nostr";
+    // A server that answers on both spellings, as most do.
+    const net = new FakeRelays().set(PATH, { events: [note] }).set(`${PATH}/`, { events: [note] });
+    vi.stubGlobal("WebSocket", net.WebSocket);
+    const ndk = new NDK({ enableOutboxModel: false });
+    await ndk.connect(10);
+    expect(await collect(ndkFetcher(ndk), [PATH])).toEqual([{ event: note, relay: PATH }]);
+    expect(net.opened).toEqual([`${PATH}/`]);
+    const out = await queryVerified(ndkFetcher(ndk), { ids: [note.id] }, [PATH], {
+      verify: verifyEvent,
+      timeoutMs: 3000,
+      first: true,
+    });
+    expect(out.map((v) => v.relay)).toEqual([PATH]);
   });
 });

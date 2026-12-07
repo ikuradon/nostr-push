@@ -21,6 +21,7 @@ import {
 import { feed } from "../feed.ts";
 import type { EventFetcher, FetchCandidate } from "../relays.ts";
 
+/** Any NDK signer as a NIP-07-shaped one. `nip44` needs NDK >= 2.10.1 (2.10.0 encrypts with NIP-04). */
 export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
   getPublicKey: async () => (await signer.user()).pubkey,
   signEvent: async (t: EventTemplate): Promise<NostrEvent> => {
@@ -52,6 +53,11 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * itself. An event without a relay (from NDK's cache) is never passed on: its source cannot be
  * told. NDK connects relays only once its pool is active (`ndk.connect()`). These are the
  * app's connections, so its NIP-42 AUTH policy applies.
+ *
+ * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). Up to 2.15 a subscription
+ * ignores `relayUrls` and `onEvent`: the REQ goes to the app's other relays, never to the
+ * approved one, and nothing comes back; 2.16 lets a forged first copy hide the genuine one.
+ * Both fail closed (nothing is accepted unverified), but every tap ends as not found.
  *
  * NDK rewrites relay URLs (it adds a trailing `/`, e.g. `wss://r.example/nostr` becomes
  * `wss://r.example/nostr/`). An event is reported with the URL the SDK asked for when it came

@@ -28,7 +28,9 @@ export const nostrToolsSigner = (secretKey: Uint8Array): Nip07Signer => ({
  * Fetches with a nostr-tools pool: one `subscribeEose` per relay, so the source relay of every
  * event is known (a pool-wide subscription deduplicates across relays and hides it). Without
  * `pool`, a `SimplePool` is made per query and its relays are closed afterwards. The SDK
- * verifies every event itself. With the app's pool, its `automaticallyAuth` applies.
+ * verifies every event itself. With the app's pool, its `automaticallyAuth` applies. Events
+ * are reported with the asked URL (each subscription has one relay). Needs nostr-tools
+ * >= 2.12.0 (`subscribeEose`; before it the query throws and ends with nothing).
  */
 export const nostrToolsFetcher = (pool?: AbstractSimplePool): EventFetcher => ({
   query: (filter, relays, { signal }) =>

@@ -242,3 +242,26 @@ describe("NDK fetcher: relay URLs NDK rewrites", () => {
     expect(out.map((v) => v.relay)).toEqual([PATH]);
   });
 });
+
+describe("NDK fetcher: attribution", () => {
+  it("an event from another relay than the subscription's keeps NDK's name (not approved)", async () => {
+    type Opts = {
+      onEvent: (e: object, r: { url: string } | undefined) => void;
+      onEose: () => void;
+    };
+    // A stand-in NDK whose subscription reports an event from a relay it was not asked for.
+    const fake = {
+      subscribe: (_f: unknown, o: Opts) => {
+        queueMicrotask(() => {
+          o.onEvent(note, { url: "wss://other.example/" });
+          o.onEvent(note, { url: "wss://relay.one.example/" });
+          o.onEvent(note, undefined);
+          o.onEose();
+        });
+        return { stop: () => {} };
+      },
+    };
+    const got = await collect(ndkFetcher(fake as never), [R1]);
+    expect(got.map((c) => c.relay)).toEqual(["wss://other.example/", R1]);
+  });
+});

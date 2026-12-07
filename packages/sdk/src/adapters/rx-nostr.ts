@@ -23,7 +23,10 @@ export const rxNostrSigner = (signer: EventSigner): Nip07Signer => ({
  * relays the SDK asked, yielding each packet with `packet.from`; unsubscribes (CLOSE) on abort.
  * `rxNostr` may be a getter for apps that create it lazily (cold taps); `undefined` yields
  * nothing. The SDK verifies every event itself. These are the app's connections, so the app's
- * NIP-42 AUTH policy applies (e.g. `authenticator`).
+ * NIP-42 AUTH policy applies (e.g. `authenticator`). Needs rx-nostr >= 3.4.0 (`on: { relays }`;
+ * before it the app's default relays would be queried, so nothing is found). rx-nostr reports
+ * relays in its own form: an approved relay it rewrites (a path ending in `/`, an unsorted
+ * query) is never matched (fail-closed).
  */
 export const rxNostrFetcher = (rxNostr: RxNostr | (() => RxNostr | undefined)): EventFetcher => ({
   query: (filter, relays, { signal }) =>

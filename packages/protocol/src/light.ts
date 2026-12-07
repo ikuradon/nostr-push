@@ -4,6 +4,7 @@
  */
 export * from "./constants.ts";
 export * from "./encoding.ts";
+export * from "./nip9a.ts";
 export * from "./origins.ts";
 export * from "./payload.ts";
 export * from "./relay-url.ts";

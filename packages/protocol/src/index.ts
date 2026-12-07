@@ -4,6 +4,7 @@ export * from "./constants.ts";
 export * from "./encoding.ts";
 export * from "./event.ts";
 export * from "./hash.ts";
+export * from "./nip9a.ts";
 export * from "./nip98.ts";
 export * from "./origins.ts";
 export * from "./payload.ts";

@@ -165,3 +165,44 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     gateway already marked the subscription `gone`. The NIP's revive paths (`PUT /endpoint`
     or a re-create) both need a fresh `bridge_proof`; nothing in the NIP lets a bridge tell
     the gateway that a handle works again, so recovery is a client action per account.
+
+## NIP-9A alignment (PR #2194 at `8034a82`)
+
+NIP-9A is an open draft; its text and number may still change. These are the places where
+NIP-WP or the reference code goes beyond, or reads into, that revision.
+
+28. **Discovery.** The only signal is the string `"9a"` in NIP-11 `supported_nips` (`supports9a`).
+    The earlier NIP-WP field `"nip9a": true` is gone and is not read; the negative vector in
+    `nip11Vectors` keeps it that way. The registration-API names `nip9a` (source name,
+    `relays.nip9a[]`, `accepts_nip9a`) are NIP-WP's own wire names, unrelated to the NIP-11
+    signal or to the upstream dispute over the number `9a`; they stay for wire version 1.
+29. **No retry after `200`.** NIP-9A says nothing about retries. NIP-WP's "the relay MUST NOT
+    retry" a `200`-acknowledged delivery, and "other statuses are temporary", are NIP-WP
+    additions; a relay that follows only NIP-9A may still retry, so callback events are deduped
+    by id like watched events (GUIDE §1.5).
+30. **`404` and `gone`.** NIP-9A: a relay SHOULD delete the subscription on `404`. NIP-WP adds
+    that `200` acknowledges deliveries for a `gone` subscription (dropped by the gateway).
+31. **Challenge.** NIP-9A requires only a random `challenge` query parameter and a `2xx` whose
+    body is exactly the challenge. Length, alphabet, encoding and how it is appended to a
+    callback that already has a query are not fixed. NIP-WP therefore requires callback URLs
+    with no query and no fragment, reserves the parameter name, and fixes RFC 3986 decoding
+    (`+` is not a space). A gateway may refuse a challenge with a non-2xx, which fails
+    verification. The reference bound (`MAX_CHALLENGE_BYTES` = 4096, raised from 1024) and the
+    `400` for an empty challenge are local policy (`localChallengeVectors`); `callbackVectors`
+    and `challengeVectors` are proposed interop vectors, not upstream ones. Relays on a revision
+    before `8034a82` advertise `9a` but never fetch a challenge, so they stay `callback-pending`
+    and count as not covered even while delivering.
+32. **`kind:30390` confidentiality.** NIP-9A states "Relays MUST serve `kind 30390` events only to
+    their author." It does not say how a relay authenticates the author (NIP-42 is the obvious
+    reading), and the rule was challenged in upstream review. Clients cannot test a relay's
+    conformance, so NIP-WP keeps its client-side restriction (publish only to relays advertising
+    `"9a"`, one relay per event) and treats the callback URL as a secret.
+33. **Relay URL in callbacks.** NIP-9A defines no normalisation for the payload `relay` field.
+    The gateway (callback ingest, stage 2) compares it with the callback's relay after
+    normalising both (NIP-WP "Relay URLs"); relays are not required to send that exact form.
+34. **Fields not relied on.** NIP-WP makes `include_event` a SHOULD (a MUST only for DM or
+    AUTH-gated filters); the reference client will always send it once it publishes
+    `kind:30390` (stage 2), and a missing `event` falls back to refetch or `callback-degraded`.
+    NIP-9A has no expiry and asks clients to re-sync periodically (relays may also drop
+    subscriptions at their discretion); the planned weekly re-send is a reference default, not
+    a rule.

@@ -7,7 +7,8 @@ import { getEventListeners } from "node:events";
 import { fillRelays, finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { MESSAGE_CLICK } from "@nostr-push/sw/messages";
-import { MemoryRecordStore, tapKey } from "@nostr-push/sw/store";
+import { IndexedDbRecordStore, MemoryRecordStore, tapKey } from "@nostr-push/sw/store";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { TAP_FRAGMENT_PARAM } from "../src/index.ts";
 import type {
@@ -20,6 +21,9 @@ import { nip65Key } from "../src/manager/relay-source.ts";
 import { FakeRelays } from "../src/testing/fake-relays.ts";
 import { createTestPush, FakeGateway, fakeSigner, type TestPush } from "../src/testing/index.ts";
 import { verifyEvent } from "../src/verify.ts";
+
+// listValues (tap pruning) uses the global IDBKeyRange.
+(globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
 const ORIGIN = "https://push.example.com";
 const ATT = "wss://attached.example/";
@@ -512,6 +516,43 @@ describe("cold taps", () => {
     expect(late).toEqual([]);
     w.t.push.dispose();
   });
+
+  it.each([
+    ["memory store", () => new MemoryRecordStore()],
+    [
+      "IndexedDB",
+      () =>
+        new IndexedDbRecordStore({ indexedDB: new IDBFactory() }) as unknown as MemoryRecordStore,
+    ],
+  ])(
+    "gate G5 (%s): two tabs on the same cold tap deliver one click with a target",
+    async (_n, make) => {
+      const shared = make();
+      const net = standard();
+      const a = world(net, { href: coldHref, store: shared });
+      const b = world(net, { href: coldHref, store: shared });
+      await store(a);
+      await Promise.all([ready(a), ready(b)]);
+      await until(() => a.clicks.length + b.clicks.length >= 2);
+      await settle(50);
+      const clicks = [...a.clicks, ...b.clicks];
+      expect(clicks).toHaveLength(2);
+      expect(clicks.filter((c) => c.target)).toEqual([
+        expect.objectContaining({ source: "cold", target: { id: reply.id, relation: "self" } }),
+      ]);
+      expect(clicks.filter((c) => !c.target)).toEqual([
+        {
+          source: "cold",
+          account: null,
+          forActiveAccount: false,
+          type: "generic",
+          failure: "noRecord",
+        },
+      ]);
+      a.t.push.dispose();
+      b.t.push.dispose();
+    },
+  );
 
   it("the default clear uses history.replaceState", async () => {
     const w = world(standard(), { href: coldHref });

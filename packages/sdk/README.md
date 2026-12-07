@@ -100,8 +100,9 @@ What the client implements:
   approvedRelays})` before any in-app use (with `verify` in the options it uses that verifier
   and returns a promise; `tapTarget(event, category)` gives the event to open). Warm taps arrive as a `nostr-push:click` message
   with the full routing; the worker has already deleted the tap record, so do not call
-  `takeNotificationTap` for them. `tapKey`, `TAP_TTL_SECONDS` and `NotificationRouting` are
-  exported.
+  `takeNotificationTap` for them. With a store that has `updateValue` (both shipped stores)
+  `takeNotificationTap` claims the record atomically, so when several tabs take the same tap
+  only one gets it. `tapKey`, `TAP_TTL_SECONDS` and `NotificationRouting` are exported.
 - `create` stores the selected gateway before sending, so an activation push that beats the
   create response is kept and posted once the response arrives.
 - Routing records `(gateway api, sub, to) → token, retired` in a `RecordStore`

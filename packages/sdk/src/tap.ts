@@ -31,14 +31,31 @@ export const tapIdFromHash = (hash: string): string | undefined => {
   return id && /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : undefined;
 };
 
-/** Returns and removes the stored routing for a tap; prunes expired tap records. */
+/**
+ * Returns and removes the stored routing for a tap; prunes expired tap records. With
+ * `store.updateValue` the record is claimed atomically first, so of several pages (tabs)
+ * taking the same tap at once only one gets it; the others get `undefined`.
+ */
 export const takeNotificationTap = async (
   store: RecordStore,
   id: string,
   now: number = Math.floor(Date.now() / 1000),
 ): Promise<StoredTap | undefined> => {
-  const tap = await store.getValue<StoredTap>(tapKey(id));
-  await store.deleteValue(tapKey(id));
+  const key = tapKey(id);
+  let tap: (StoredTap & { claimed?: true }) | undefined;
+  if (store.updateValue) {
+    // Only the caller whose update wrote the claim gets the record.
+    const claim = await store.updateValue<StoredTap & { claimed?: true }>(key, (cur) => {
+      tap = cur;
+      return cur && !cur.claimed ? { ...cur, claimed: true } : undefined;
+    });
+    if (!claim.written) {
+      tap = undefined;
+    }
+  } else {
+    tap = await store.getValue<StoredTap>(key);
+  }
+  await store.deleteValue(key);
   for (const { key, value } of await store.listValues<StoredTap>("tap\n")) {
     if (now - value.shownAt > TAP_TTL_SECONDS) {
       await store.deleteValue(key);

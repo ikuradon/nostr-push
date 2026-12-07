@@ -5,7 +5,7 @@
  * gate. Control, test, wake and DM clicks are never fetched.
  */
 import { isLowerHex } from "@nostr-push/protocol";
-import { type NotificationRouting, tapKey } from "@nostr-push/sw/store";
+import { type NotificationRouting, TAP_TTL_SECONDS, tapKey } from "@nostr-push/sw/store";
 import { queryVerified } from "../relays.ts";
 import {
   checkTappedEventWith,
@@ -138,11 +138,12 @@ export const coldTap = async (
   if (ctx.signal.aborted) {
     return undefined;
   }
-  let stored: unknown;
+  const now = Math.floor(ctx.now() / 1000);
+  let stored: StoredTap | undefined;
   let tap: StoredTap | undefined;
   try {
     stored = await ctx.store().getValue(tapKey(id));
-    tap = await takeNotificationTap(ctx.store(), id, Math.floor(ctx.now() / 1000));
+    tap = await takeNotificationTap(ctx.store(), id, now);
   } catch {
     // Unreadable: no record.
   }
@@ -154,7 +155,8 @@ export const coldTap = async (
           account: null,
           forActiveAccount: false,
           type: "generic",
-          failure: stored ? "expired" : "noRecord",
+          // A record another tab took meanwhile is no record here.
+          failure: stored && now - stored.shownAt > TAP_TTL_SECONDS ? "expired" : "noRecord",
         }),
   };
 };

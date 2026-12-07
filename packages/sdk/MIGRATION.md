@@ -58,7 +58,9 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   normalised; invalid base64url now throws before the request.
 - **Warm notification taps delete the stored tap record.** The `nostr-push:click` message
   carries the full routing; do not call `takeNotificationTap` for warm clicks (it returns
-  `undefined`). Cold taps (`#nostr-push-tap=<id>`) are unchanged.
+  `undefined`). Cold taps (`#nostr-push-tap=<id>`): with a store that has `updateValue`,
+  `takeNotificationTap` claims the record atomically, so of several tabs taking the same tap
+  only one gets it (the others get `undefined`).
 
 ## Type changes
 

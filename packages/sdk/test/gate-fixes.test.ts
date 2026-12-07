@@ -3,11 +3,20 @@
  * unit-level tests are next to the code they cover.
  */
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
-import { MemoryRecordStore } from "@nostr-push/sw/store";
+import {
+  IndexedDbRecordStore,
+  MemoryRecordStore,
+  type RecordStore,
+  tapKey,
+} from "@nostr-push/sw/store";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
-import { SignerMismatchError } from "../src/index.ts";
+import { SignerMismatchError, takeNotificationTap } from "../src/index.ts";
 import { createTestPush, FakeGateway, fakeSigner } from "../src/testing/index.ts";
 import { verifyEvent } from "../src/verify.ts";
+
+// listValues (tap pruning) uses the global IDBKeyRange.
+(globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
 const ME = TEST_PUBKEYS.recipient;
 const OTHER = TEST_PUBKEYS.author;
@@ -102,5 +111,59 @@ describe("gate G3: the account changes while a NIP-98 request is prepared", () =
     await expect(client.list()).rejects.toBeInstanceOf(SignerMismatchError);
     expect(gateway.seen.length).toBe(before);
     t.push.dispose();
+  });
+});
+
+describe("gate G5: a stored tap is taken once across tabs", () => {
+  const ID = "Tap_id-0123456789abcd";
+  const NOW = 1_764_720_000;
+  const record = { v: 1, to: ME, sub: "s", id: "ab".repeat(32), kind: 1, shownAt: NOW - 5 };
+  /** Two tabs: their own store objects (IndexedDB: own connections) on one database. */
+  const shared: [string, () => [RecordStore, RecordStore]][] = [
+    [
+      "memory store",
+      () => {
+        const s = new MemoryRecordStore();
+        return [s, s];
+      },
+    ],
+    [
+      "IndexedDB (two connections)",
+      () => {
+        const indexedDB = new IDBFactory();
+        return [new IndexedDbRecordStore({ indexedDB }), new IndexedDbRecordStore({ indexedDB })];
+      },
+    ],
+  ];
+
+  it.each(shared)("%s: two concurrent takes, exactly one gets the record", async (_n, make) => {
+    for (let round = 0; round < 5; round++) {
+      const [a, b] = make();
+      await a.setValue(tapKey(ID), record);
+      const got = await Promise.all([
+        takeNotificationTap(a, ID, NOW),
+        takeNotificationTap(b, ID, NOW),
+      ]);
+      expect(got.filter((t) => t !== undefined)).toEqual([record]);
+      expect(await a.getValue(tapKey(ID))).toBeUndefined();
+    }
+  });
+
+  it("a store without updateValue keeps reading then deleting", async () => {
+    const mem = new MemoryRecordStore();
+    const plain: RecordStore = {
+      getRecord: (...a) => mem.getRecord(...a),
+      putRecord: (r) => mem.putRecord(r),
+      updateRecord: (...a) => mem.updateRecord(...a),
+      deleteRecord: (...a) => mem.deleteRecord(...a),
+      listRecords: () => mem.listRecords(),
+      getValue: (k) => mem.getValue(k),
+      setValue: (k, v) => mem.setValue(k, v),
+      deleteValue: (k) => mem.deleteValue(k),
+      listValues: (p) => mem.listValues(p),
+    };
+    await plain.setValue(tapKey(ID), record);
+    expect(await takeNotificationTap(plain, ID, NOW)).toEqual(record);
+    expect(await takeNotificationTap(plain, ID, NOW)).toBeUndefined();
   });
 });

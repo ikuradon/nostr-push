@@ -534,6 +534,27 @@ describe("late AUTH edges (issues #5, #6)", () => {
     expect(d.readiness.dm).not.toBe("ok");
   });
 
+  it("a gift wrap withheld after an unverified EOSE is a DM gap even within the margin", async () => {
+    // Default margin (an hour): the boundary is seconds old when the late AUTH replays it.
+    h.relay.challengeDelayMs = 2500;
+    await h.start({ timing: { probeIntervalSeconds: 3600 } });
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await waitFor(() => cp(sub.id, "dm", "priv-u"), 8000, "unverified EOSE");
+    const boundary = cp(sub.id, "dm", "priv-b") as number;
+    // Withheld from the unauthenticated socket.
+    const withheld = finalizeEvent(
+      { kind: 1059, created_at: unixNow() - 3600, tags: [["p", A]], content: "withheld" },
+      generateSecretKey(),
+    );
+    h.relay.publish(withheld);
+    await waitFor(() => cp(sub.id, "dm", "priv"), 10000, "verified checkpoint");
+    expect(pushes("phone").some((p) => p.id === withheld.id)).toBe(false);
+    const d = await diagnostics(sub);
+    expect(d.gap?.from).toBe(boundary);
+    expect(d.readiness.dm).not.toBe("ok");
+  });
+
   it("the boundary replay keeps the margin for a restricted event dated just before it", async () => {
     h.relay.challengeDelayMs = 60000;
     const over = {

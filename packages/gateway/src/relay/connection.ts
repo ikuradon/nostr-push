@@ -65,6 +65,9 @@ export const checkRelayUrl = (url: string, allowPrivate: boolean): URL => {
   return u;
 };
 
+/** Challenge strings remembered per socket (repeats of these are not answered again). */
+const MAX_ANSWERED = 16;
+
 export type ConnState = "disconnected" | "connecting" | "open" | "authenticated" | "auth-failed";
 
 export class RelayConnection {
@@ -295,6 +298,10 @@ export class RelayConnection {
       // A repeat of a challenge already answered (pending, accepted or refused): its OK
       // settles it, and an accepted AUTH still stands.
       return;
+    }
+    if (this.#answered.size >= MAX_ANSWERED) {
+      // Bounded: a relay that keeps changing its challenge gets the oldest ones answered again.
+      this.#answered.delete(this.#answered.values().next().value as string);
     }
     this.#answered.add(challenge);
     this.challenged = true;

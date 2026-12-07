@@ -410,6 +410,8 @@ export class RelayWatcher {
     const trust = conn === "anon" ? "auth" : this.#privTrust();
     let cp: number | undefined;
     let boundary: number | undefined;
+    /** Unverified coverage was claimed since the boundary (an EOSE before the challenge). */
+    let claimed = false;
     if (conn === "anon") {
       cp = store.getCheckpoint(sub.id, this.url, group, "anon");
     } else {
@@ -423,6 +425,7 @@ export class RelayWatcher {
           : verified;
       if (cp === undefined) {
         boundary = store.getCheckpoint(sub.id, this.url, group, "priv-b");
+        claimed = trust === "auth" && unverified !== undefined;
       }
     }
     // An optional REQ (the anonymous public REQ when the privileged one covers every public
@@ -460,11 +463,13 @@ export class RelayWatcher {
         since = floor;
       }
     }
-    if (boundary !== undefined && group === "dm" && boundary < now - M) {
+    if (boundary !== undefined && group === "dm" && (claimed || boundary < now - M)) {
       // Gift wraps the relay withheld since the boundary (a challenge that came late, failed
       // or was never answered, or a REQ that never reached EOSE) cannot be told from older
-      // ones (their dates are randomised): the window is not covered, whatever the socket's
-      // standing and whether or not an EOSE committed before the challenge.
+      // ones (their dates are randomised): the window is not covered. Reported when the
+      // boundary is older than the margin, whatever the socket's standing and whether or not
+      // an EOSE committed before the challenge, and at any age once unverified coverage was
+      // claimed since it (the relay answered without the events it withheld).
       store.setGap(sub.id, boundary, now);
     }
     const key = this.#reqId(group, conn, sub.id);

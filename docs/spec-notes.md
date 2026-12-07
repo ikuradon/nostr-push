@@ -85,20 +85,23 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     notified, earlier ones (and every gift wrap, whose date is randomised) are baseline; a DM
     replay from a baseline older than the margin reports the window since it as a `gap`,
     whatever the socket's standing and whether or not an EOSE committed before the
-    challenge. A challenge string already answered on the socket is not answered again
-    (khatru repeats it with every REQ it refuses), and a challenge clears what the DM REQ
-    had delivered, so a failed re-challenge reports `auth-required`. Schema 3 moves every
-    earlier privileged checkpoint to the unverified role (its socket's standing is unknown)
-    and gives it a baseline at the subscription's creation, so an authenticated replay
-    starts there (clamped to the seen retention and reported as a `gap`). A DM replay from a
-    baseline less than the margin old reports no `gap`, so a gift wrap withheld in that
-    window is lost silently; the margin bounds what any baseline marks seen. No value is
-    ever rolled back, so a late challenge, a reconnect before it, or a deletion cannot lose
-    or restore anything; no checkpoint, seen id or gap is written for a subscription that
-    no longer exists (a read decision that resolves after a deletion restores nothing). The
-    cursor-lag metric uses the point each REQ would resume from (on a relay that has
-    challenged, the verified checkpoint or else the baseline). A relay that challenges
-    and never answers the AUTH leaves the privileged REQs `subscribed` (not caught up) until
+    challenge, and so does an authenticated DM replay of any age once unverified coverage
+    was claimed since the baseline. A challenge string already answered on the socket (the
+    last 16) is not answered again (khatru repeats it with every REQ it refuses), and a
+    challenge clears what the DM REQ had delivered, so a failed re-challenge reports
+    `auth-required`. Schema 3 moves every earlier privileged checkpoint to the unverified role
+    (its socket's standing is unknown) and gives it a baseline at the subscription's
+    creation, so an authenticated replay starts there (clamped to the seen retention and
+    reported as a `gap`). A DM replay from a baseline less than the margin old with no
+    unverified coverage claimed meanwhile (the first REQ never reached EOSE before the
+    challenge) reports no `gap`, so a gift wrap withheld in that window is lost silently;
+    the margin bounds what any baseline marks seen. No value is ever rolled back, so a late
+    challenge, a reconnect before it, or a deletion cannot lose or restore anything; no
+    checkpoint, seen id or gap is written for a subscription that no longer exists (a read
+    decision that resolves after a deletion restores nothing). The cursor-lag metric uses
+    the point each REQ would resume from (on a relay that has challenged, the verified
+    checkpoint or else the baseline). A relay that challenges and never answers the AUTH
+    leaves the privileged REQs `subscribed` (not caught up) until
     the socket reconnects. Advancement is
     decided when the commit runs: work queued for a REQ that was closed or replaced
     meanwhile does not move its checkpoint, and a privileged REQ whose EOSE did not count is

@@ -67,6 +67,8 @@ import {
 const TWO_DAYS = 2 * 86400;
 /** NIP-11 is fetched again on a reconnect when older than this (seconds). */
 const RELAY_INFO_MAX_AGE = 3600;
+/** Merged wires kept for a late truncation cap while NIP-11 is outstanding (a bound). */
+const MAX_CAP_EVIDENCE = 4096;
 
 type Role = "anon" | "priv";
 const ROLES: readonly Role[] = ["anon", "priv"];
@@ -127,6 +129,8 @@ interface ReqState {
    * `#advanceRole`): only then does it count as caught up and its checkpoint move.
    */
   covered: boolean;
+  /** This attempt's EOSE advanced its checkpoint (what a cap learned later may have cut). */
+  advanced: boolean;
   /**
    * The subscription's coverage needs this REQ (as `#compute`'s check when it was sent): not
    * the anonymous public REQ when the privileged one covers every public kind. Only a needed
@@ -298,6 +302,12 @@ export class RelayWatcher {
   #nip11: LimitValues | undefined;
   #nip11At = 0;
   #nip11Fetching = false;
+  /**
+   * Merged wires that reached EOSE while a relay-information request was outstanding: their
+   * result counts and members are kept, even once retired, until the request settles, so a
+   * truncation cap it declares is checked against them (`#lateCap`).
+   */
+  #capEvidence: Wire[] = [];
   #probeTimer: NodeJS.Timeout | undefined;
   #probes: Probe[] = [];
   #seq = 0;
@@ -550,6 +560,10 @@ export class RelayWatcher {
         this.#pending[c].delete(key);
       }
     }
+    // Late-cap evidence concerns present subscriptions only.
+    this.#capEvidence = this.#capEvidence.filter((w) =>
+      w.members.some((m) => this.#subs.has(m.subId)),
+    );
     // A wire left with no live member is closed at once.
     for (const w of touched) {
       if (w.open && this.#live(w).length === 0) {
@@ -662,6 +676,7 @@ export class RelayWatcher {
       )
       .finally(() => {
         this.#nip11Fetching = false;
+        this.#capEvidence = [];
       });
   }
 
@@ -694,31 +709,41 @@ export class RelayWatcher {
   }
 
   /**
-   * A truncation cap learned after merged wires reached EOSE: their checkpoints moved (or
-   * move once the queued EOSE commit runs) and cannot be undone, so the needed members'
-   * catch-up windows are reported as gaps (an optional REQ's misses are no gap). A member
-   * whose EOSE commit is still queued is decided on its own chain, after that commit.
+   * A truncation cap learned after merged wires reached EOSE: the checkpoints their EOSE
+   * advanced (or advances once the queued commit runs) cannot be undone, so each such needed
+   * member's catch-up window is reported as a gap. Open wires are checked, and so are wires
+   * retired since their EOSE while the relay information was outstanding (`#capEvidence`).
+   * Every attempt the wire carried counts, current or not; a deleted subscription gets none.
    */
   #lateCap(conn: Role, cap: number): void {
-    const gapIfCovered = (m: ReqState) => {
-      if (m.covered && m.needed && m.reqPhase === "catchup" && m.frozen !== undefined) {
+    const gapIfAdvanced = (m: ReqState) => {
+      if (
+        m.advanced &&
+        m.needed &&
+        m.reqPhase === "catchup" &&
+        m.frozen !== undefined &&
+        this.#subs.has(m.subId)
+      ) {
         this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
       }
     };
-    for (const w of this.#openWires(conn)) {
+    const wires = new Set([
+      ...this.#openWires(conn),
+      ...this.#capEvidence.filter((w) => w.conn === conn),
+    ]);
+    for (const w of wires) {
       if (!w.eose || wireUnits(this.#unitFilters(w)) < 2) {
         continue;
       }
       if (w.total < cap && !w.counts.some((n) => n >= cap)) {
         continue;
       }
-      for (const m of this.#live(w)) {
+      for (const m of w.members) {
         if (m.eoseReceived && !m.eose) {
-          // Decided after the queued commit, even if the member was re-planned since: its
-          // checkpoint advanced past what the relay may have dropped.
-          void this.#chain(m.subId, () => gapIfCovered(m));
+          // Decided after the queued commit, even if the member was re-planned since.
+          void this.#chain(m.subId, () => gapIfAdvanced(m));
         } else {
-          gapIfCovered(m);
+          gapIfAdvanced(m);
         }
       }
     }
@@ -1218,6 +1243,7 @@ export class RelayWatcher {
       delivered: p.delivered,
       failed: m ? m.failed : false,
       covered: false,
+      advanced: false,
       needed: this.required(p.sub).some((n) => n.group === p.group && n.conn === wire.conn),
       closed: null,
     };
@@ -1478,6 +1504,13 @@ export class RelayWatcher {
     w.eose = true;
     w.settled = true;
     const live = this.#live(w);
+    if (
+      this.#nip11Fetching &&
+      wireUnits(this.#unitFilters(w)) >= 2 &&
+      this.#capEvidence.length < MAX_CAP_EVIDENCE
+    ) {
+      this.#capEvidence.push(w);
+    }
     const cap = this.#limits(conn).truncationCap;
     if (w.total >= cap || w.counts.some((n) => n >= cap)) {
       // Units: the separate per-subscription REQs the wire merges (kinds, pubkey).
@@ -1526,6 +1559,7 @@ export class RelayWatcher {
       if (role) {
         this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, role, r.sentAt);
         r.covered = true;
+        r.advanced = true;
         this.#closedRetries.delete(r.key);
         this.#noAnswer.delete(r.key);
       }

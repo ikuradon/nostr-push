@@ -1468,6 +1468,44 @@ describe("gate round", () => {
   const truncated = (kind: string) =>
     h.gateway.metrics.get("nostr_push_req_truncated_total", { relay: h.relay.url, kind });
 
+  it("G1: a merged replay retired before a late NIP-11 cap still reports the survivor's window", async () => {
+    await h.start();
+    const [a, b] = users(2) as [{ sk: Uint8Array; pk: string }, { sk: Uint8Array; pk: string }];
+    const subA = await h.subscribe(a.sk, await h.push.device("a"), {
+      preferences: { categories: ["mention"] },
+    });
+    const subB = await h.subscribe(b.sk, await h.push.device("b"), {
+      preferences: { categories: ["mention"] },
+    });
+    await h.ready();
+    const frozen = cp(subA.id, "public", "anon") as number;
+    await h.gateway.stop();
+    for (const u of [a, b]) {
+      for (const k of [0, 1]) {
+        h.relay.store(mentionOf([u.pk], unixNow(), `missed ${k}`));
+      }
+    }
+    await sleep(1100);
+    // The relay serves 3 of the 4 results and declares that cap only later.
+    h.relay.maxLimit = 3;
+    h.relay.nip11 = { limitation: { max_limit: 3 } };
+    h.relay.nip11DelayMs = 3000;
+    await h.start();
+    await h.ready();
+    const sent = h.relay.reqs.length;
+    // B is deleted after the merged EOSE: A's wire is rebuilt (retired) before NIP-11 arrives.
+    expect((await h.bearer(subB.token, "DELETE", `/subscriptions/${subB.id}`)).status).toBe(204);
+    await waitFor(
+      () => wireReqs(h.relay, a.pk, "public", "anon", sent).length > 0,
+      5000,
+      "A's wire rebuilt",
+    );
+    expect(gap(subA.id)).toBeNull();
+    await waitFor(() => gap(subA.id) !== null, 8000, "late gap for the survivor");
+    expect(gap(subA.id)?.from).toBe(frozen);
+    expect(gap(subB.id)).toBeNull();
+  }, 20000);
+
   describe("G2: an optional anonymous REQ's truncation writes no gap", () => {
     /**
      * Two subscriptions whose public kinds the privileged REQ covers entirely, two events each

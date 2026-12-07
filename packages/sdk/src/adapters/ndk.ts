@@ -64,7 +64,9 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * else: up to NDK 2.13 (which ignores `relayUrls`) nothing is sent at all. Two NDK features
  * that would send these filters to other relays are off for these subscriptions: the pool
  * monitor (it subscribes open subscriptions to relays that connect later, whatever their relay
- * set) and the outbox model's lookup of the filter's authors on the outbox relays.
+ * set) and the outbox model's lookup of the filter's authors on the outbox relays. Both are NDK
+ * internals (`startPoolMonitor`, `outboxTracker`); with an NDK that lacks either one nothing is
+ * sent.
  *
  * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). 2.14 and 2.15 ask the
  * approved relay but return nothing; 2.16 lets a forged first copy hide the genuine one. All
@@ -105,8 +107,13 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         };
         // NDK's outbox model looks up the relay lists of a filter's authors on its outbox relays
         // (a REQ with the account's pubkey to relays that are not approved). Off for this call:
-        // `subscribe` is synchronous, so nothing else of the app runs meanwhile.
+        // `subscribe` is synchronous, so nothing else of the app runs meanwhile. An NDK without
+        // this property (a renamed internal) is not asked: it could not be switched off.
         const app = ndk as unknown as { outboxTracker?: unknown };
+        if (!("outboxTracker" in app)) {
+          done();
+          return undefined;
+        }
         const tracker = app.outboxTracker;
         app.outboxTracker = undefined;
         let sub: NDKSubscription;
@@ -134,15 +141,22 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         } finally {
           app.outboxTracker = tracker;
         }
+        // NDK's pool monitor would add every relay that connects to the pool later on to this
+        // subscription (it ignores the relay set), sending it the REQ: it is never started. A
+        // subscription without it (a renamed internal) is not started either.
+        const monitored = sub as unknown as { startPoolMonitor?: unknown };
         const targets = (sub.relaySet as { relayUrls?: unknown } | undefined)?.relayUrls;
-        if (!Array.isArray(targets) || targets.length !== 1 || targets[0] !== ndkUrl) {
+        if (
+          typeof monitored.startPoolMonitor !== "function" ||
+          !Array.isArray(targets) ||
+          targets.length !== 1 ||
+          targets[0] !== ndkUrl
+        ) {
           sub.stop();
           done();
           return undefined;
         }
-        // NDK's pool monitor would add every relay that connects to the pool later on to this
-        // subscription (it ignores the relay set), sending it the REQ: it is never started.
-        (sub as unknown as { startPoolMonitor: () => void }).startPoolMonitor = () => {};
+        monitored.startPoolMonitor = () => {};
         sub.start();
         return sub;
       });

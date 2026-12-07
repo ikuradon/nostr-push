@@ -322,8 +322,10 @@ describe("NDK fetcher: attribution", () => {
     };
     // A stand-in NDK whose subscription reports an event from a relay it was not asked for.
     const fake = {
+      outboxTracker: undefined,
       subscribe: (_f: unknown, o: Opts) => ({
         relaySet: { relayUrls: [R1] },
+        startPoolMonitor: () => {},
         start: () =>
           queueMicrotask(() => {
             o.onEvent(note, { url: "wss://other.example/" });
@@ -346,6 +348,7 @@ describe("gate G2: a library version that cannot target the asked relay sends no
     let stopped = 0;
     // As NDK <= 2.13: subscribe(filters, opts, relaySet, autoStart), opts.relayUrls ignored.
     const old = {
+      outboxTracker: undefined,
       subscribe: (...args: unknown[]) => {
         calls.push(args);
         if (args[3] !== false) {
@@ -353,6 +356,7 @@ describe("gate G2: a library version that cannot target the asked relay sends no
         }
         return {
           relaySet: args[2],
+          startPoolMonitor: () => {},
           start: () => {
             started++;
           },
@@ -375,8 +379,10 @@ describe("gate G2: a library version that cannot target the asked relay sends no
   it("NDK: a relay set with other relays than the asked one is not started", async () => {
     let started = 0;
     const odd = {
+      outboxTracker: undefined,
       subscribe: () => ({
         relaySet: { relayUrls: [R1, "wss://app-default.example/"] },
+        startPoolMonitor: () => {},
         start: () => {
           started++;
         },
@@ -418,6 +424,65 @@ describe("gate G2: a library version that cannot target the asked relay sends no
     expect(await collect(rxNostrFetcher(rx as never), [R1, "wss://relay.example/a"])).toEqual([]);
     const targets = ["wss://relay.one.example", "wss://relay.example/a"];
     expect(options).toEqual([{ on: { relays: targets }, relays: targets }]);
+  });
+});
+
+describe("gate G2: an NDK whose internals the fetcher switches off are missing sends nothing", () => {
+  // A stand-in NDK whose subscription would deliver the note from the asked relay once started.
+  const stand = (withTracker: boolean, withMonitor: boolean) => {
+    const log = { subscribed: 0, started: 0, stopped: 0 };
+    const ndk = {
+      ...(withTracker ? { outboxTracker: undefined } : {}),
+      subscribe: (
+        _f: unknown,
+        o: { onEvent: (e: object, r: { url: string }) => void; onEose: () => void },
+      ) => {
+        log.subscribed++;
+        return {
+          relaySet: { relayUrls: [R1] },
+          ...(withMonitor ? { startPoolMonitor: () => {} } : {}),
+          start: () => {
+            log.started++;
+            queueMicrotask(() => {
+              o.onEvent(note, { url: R1 });
+              o.onEose();
+            });
+          },
+          stop: () => {
+            log.stopped++;
+          },
+        };
+      },
+    };
+    return { ndk: ndk as never, log };
+  };
+
+  it("control: with both internals the asked relay is queried", async () => {
+    const { ndk, log } = stand(true, true);
+    expect(await collect(ndkFetcher(ndk), [R1])).toEqual([{ event: note, relay: R1 }]);
+    expect(log.started).toBe(1);
+  });
+
+  it("no outboxTracker (renamed outbox model): nothing is subscribed", async () => {
+    const { ndk, log } = stand(false, true);
+    expect(await collect(ndkFetcher(ndk), [R1, R2])).toEqual([]);
+    expect(log).toEqual({ subscribed: 0, started: 0, stopped: 0 });
+  });
+
+  it("no startPoolMonitor (renamed pool monitor): the subscription is stopped, never started", async () => {
+    const { ndk, log } = stand(true, false);
+    expect(await collect(ndkFetcher(ndk), [R1])).toEqual([]);
+    expect(log).toEqual({ subscribed: 1, started: 0, stopped: 1 });
+  });
+
+  it("the real NDK has both internals", () => {
+    const ndk = new NDK({ enableOutboxModel: false });
+    expect("outboxTracker" in ndk).toBe(true);
+    const sub = ndk.subscribe({ ids: [note.id] }, { relayUrls: [R1] }, false, false);
+    expect(typeof (sub as unknown as { startPoolMonitor?: unknown }).startPoolMonitor).toBe(
+      "function",
+    );
+    sub.stop();
   });
 });
 

@@ -3,6 +3,9 @@
  * the payload budget, TTL/Urgency per category, deadline-bounded retries, `404/410 → gone`
  * (only for the current endpoint revision), `413 → one wake-only retry`, `429` backoff per
  * push-service host, never `gone` on `401/403` from a bridge.
+ *
+ * Concurrency: a pool of independent sends (each completes on its own) with a cap per push
+ * host, so one slow or tarpitting host cannot stall deliveries to the others.
  */
 import { base64urlDecode, matchPushOrigin, utf8Encode, wakePayload } from "@nostr-push/protocol";
 import { encryptAes128gcm, paddedLength, vapidAuthorization } from "@nostr-push/protocol/webpush";
@@ -43,19 +46,22 @@ export interface SenderDeps {
 }
 
 const MAX_AUTH_FAILURES = 3;
-const CONCURRENCY = 8;
+const DEFAULT_CONCURRENCY = 32;
+const DEFAULT_PER_HOST = 4;
 
 export class Sender {
   readonly #d: SenderDeps;
-  readonly #inFlight = new Set<number>();
+  readonly #inFlight = new Map<number, { host: string; done: Promise<void> }>();
   readonly #hostBackoff = new Map<string, number>();
+  readonly #concurrency: number;
+  readonly #perHost: number;
   #timer: NodeJS.Timeout | undefined;
-  #running = false;
   #stopped = true;
-  #tickPromise: Promise<void> = Promise.resolve();
 
-  constructor(deps: SenderDeps) {
+  constructor(deps: SenderDeps & { concurrency?: number; perHost?: number }) {
     this.#d = deps;
+    this.#concurrency = deps.concurrency ?? DEFAULT_CONCURRENCY;
+    this.#perHost = deps.perHost ?? DEFAULT_PER_HOST;
   }
 
   start(): void {
@@ -66,58 +72,77 @@ export class Sender {
   async stop(): Promise<void> {
     this.#stopped = true;
     clearTimeout(this.#timer);
-    await this.#tickPromise;
+    await Promise.allSettled([...this.#inFlight.values()].map((f) => f.done));
   }
 
   /** Wake the loop (a push was queued). */
   kick(): void {
-    if (!this.#stopped && !this.#running) {
+    if (!this.#stopped) {
       this.#schedule(0);
     }
   }
 
+  /** Sends in flight per host (tests, metrics). */
+  inFlightHosts(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const f of this.#inFlight.values()) {
+      out.set(f.host, (out.get(f.host) ?? 0) + 1);
+    }
+    return out;
+  }
+
   #schedule(ms: number): void {
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => {
-      this.#tickPromise = this.#tick();
-    }, ms);
+    this.#timer = setTimeout(() => this.#pump(), ms);
     this.#timer.unref();
   }
 
-  async #tick(): Promise<void> {
-    if (this.#stopped || this.#running) {
+  /** Starts as many due sends as the global and per-host caps allow; never waits on them. */
+  #pump(): void {
+    if (this.#stopped) {
       return;
     }
-    this.#running = true;
     try {
-      for (;;) {
-        const due = this.#d.store.dueQueue(this.#d.now(), CONCURRENCY, [...this.#inFlight]);
-        if (due.length === 0 || this.#stopped) {
-          break;
+      const { store } = this.#d;
+      const perHost = this.inFlightHosts();
+      let free = this.#concurrency - this.#inFlight.size;
+      if (free > 0) {
+        const due = store.dueQueue(this.#d.now(), free * 4 + this.#perHost, [
+          ...this.#inFlight.keys(),
+        ]);
+        for (const q of due) {
+          if (free <= 0) {
+            break;
+          }
+          const sub = store.getSubscription(q.sub_id);
+          const host = sub ? endpointHost(sub.endpoint) : "";
+          const n = perHost.get(host) ?? 0;
+          if (sub && n >= this.#perHost) {
+            continue;
+          }
+          perHost.set(host, n + 1);
+          free--;
+          const done = this.#sendOne(q).finally(() => {
+            this.#inFlight.delete(q.id);
+            this.kick();
+          });
+          this.#inFlight.set(q.id, { host, done });
         }
-        await Promise.all(due.map((q) => this.#sendOne(q)));
       }
     } catch (e) {
       this.#d.logger.error("sender loop failed", { error: e });
-    } finally {
-      this.#running = false;
-      if (!this.#stopped) {
-        this.#schedule(this.#d.config.timing.senderPollMs);
-      }
     }
+    this.#schedule(this.#d.config.timing.senderPollMs);
   }
 
   /** Builds the plaintext for a queued push (wake-only when over budget or after 413). */
   #plaintext(q: QueueRow, sub: SubscriptionRow): string | undefined {
     const { store, config } = this.#d;
     if (q.kind === "coalesced") {
-      const storm = store.getStorm(sub.id);
-      const count = storm?.suppressed ?? 0;
-      if (count === 0) {
-        return undefined;
-      }
-      store.putStorm(sub.id, { ...(storm ?? { window_start: 0, sent: 0 }), suppressed: 0 });
-      return JSON.stringify(wakePayload(sub.pubkey, sub.id, count));
+      // The count moves into the queue row once; retries and restarts send the same wake.
+      return store.buildCoalesced(q.id, sub.id, (count) =>
+        JSON.stringify(wakePayload(sub.pubkey, sub.id, count)),
+      );
     }
     const payload = q.payload ?? JSON.stringify(wakePayload(sub.pubkey, sub.id));
     if (q.wake_retry || utf8Encode(payload).length + 1 > config.limits.max_payload_bytes) {
@@ -128,7 +153,6 @@ export class Sender {
 
   async #sendOne(q: QueueRow): Promise<void> {
     const { store, config, metrics, logger } = this.#d;
-    this.#inFlight.add(q.id);
     try {
       const now = this.#d.now();
       const sub = store.getSubscription(q.sub_id);
@@ -190,8 +214,6 @@ export class Sender {
     } catch (e) {
       logger.error("push send error", { sub: q.sub_id, error: e });
       this.#retry(q, this.#d.now(), undefined, "error");
-    } finally {
-      this.#inFlight.delete(q.id);
     }
   }
 

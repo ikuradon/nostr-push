@@ -14,7 +14,10 @@ export interface Request {
   /** Full public URL including query (for NIP-98 `u`). */
   url: string;
   headers: http.IncomingHttpHeaders;
+  /** Body decoded as strict UTF-8 (invalid UTF-8 is refused with 400). */
   body: string | undefined;
+  /** The exact body bytes (NIP-98 `payload` is their hash). */
+  rawBody: Uint8Array | undefined;
   params: Record<string, string>;
   ip: string;
 }
@@ -60,9 +63,13 @@ export class Router {
       const m = route.pattern.exec(path);
       if (m) {
         const params: Record<string, string> = {};
-        route.keys.forEach((k, i) => {
-          params[k] = decodeURIComponent(m[i + 1] as string);
-        });
+        for (const [i, k] of route.keys.entries()) {
+          try {
+            params[k] = decodeURIComponent(m[i + 1] as string);
+          } catch {
+            throw new ApiError(400, "bad_request", "malformed path");
+          }
+        }
         return { route, params };
       }
     }
@@ -76,9 +83,39 @@ export interface ServerOptions {
   origin: string;
   maxBodyBytes: number;
   logger: Logger;
-  /** Requests per minute per IP. */
+  /** Requests per minute per client (IPv4 address or IPv6 /64). */
   rateLimitPerMinute?: number;
+  /** Take the client address from the last `X-Forwarded-For` hop (behind a proxy). */
+  trustProxy?: boolean;
 }
+
+const MAX_BUCKETS = 10000;
+
+/** Expands an IPv6 address to 8 hextets. */
+const expand6 = (ip: string): string[] | undefined => {
+  const [head, tail] = ip.split("::") as [string, string | undefined];
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  if (ip.includes("::")) {
+    return [...h, ...Array(8 - h.length - t.length).fill("0"), ...t];
+  }
+  return h.length === 8 ? h : undefined;
+};
+
+/** Rate-limit key: IPv4 (also IPv4-mapped) as is, IPv6 by its /64. */
+export const clientKey = (ip: string): string => {
+  const v4 = /^(?:::ffff:)?(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (v4) {
+    return v4[1] as string;
+  }
+  const parts = ip.includes(":") ? expand6(ip.split("%")[0] as string) : undefined;
+  return parts
+    ? `${parts
+        .slice(0, 4)
+        .map((p) => p.toLowerCase().replace(/^0+(?=.)/, ""))
+        .join(":")}::/64`
+    : ip;
+};
 
 const baseHeaders = (): Record<string, string> => ({ ...CORS_HEADERS });
 
@@ -103,16 +140,20 @@ export const errorResponse = (e: ApiError): Response => ({
 });
 
 export const createServer = (opts: ServerOptions): http.Server => {
+  // Insertion order doubles as LRU order: a touched bucket moves to the end.
   const buckets = new Map<string, { tokens: number; at: number }>();
   const limit = opts.rateLimitPerMinute ?? 600;
   const allow = (ip: string): boolean => {
+    const key = clientKey(ip);
     const now = Date.now();
-    const b = buckets.get(ip) ?? { tokens: limit, at: now };
+    const b = buckets.get(key) ?? { tokens: limit, at: now };
     b.tokens = Math.min(limit, b.tokens + ((now - b.at) / 60000) * limit);
     b.at = now;
-    buckets.set(ip, b);
-    if (buckets.size > 10000) {
-      buckets.clear();
+    buckets.delete(key);
+    buckets.set(key, b);
+    while (buckets.size > MAX_BUCKETS) {
+      const oldest = buckets.keys().next().value as string;
+      buckets.delete(oldest);
     }
     if (b.tokens < 1) {
       return false;
@@ -149,7 +190,12 @@ export const createServer = (opts: ServerOptions): http.Server => {
           headers: { Allow: [...m.route.methods.keys(), "OPTIONS"].join(", ") },
         };
       }
-      const ip = req.socket.remoteAddress ?? "";
+      const forwarded = req.headers["x-forwarded-for"];
+      const hops = (Array.isArray(forwarded) ? forwarded.join(",") : (forwarded ?? ""))
+        .split(",")
+        .map((h) => h.trim())
+        .filter(Boolean);
+      const ip = (opts.trustProxy ? hops.at(-1) : undefined) ?? req.socket.remoteAddress ?? "";
       if (!allow(ip)) {
         throw new ApiError(429, "rate", "rate limited", {}, 60);
       }
@@ -167,13 +213,22 @@ export const createServer = (opts: ServerOptions): http.Server => {
         }
         chunks.push(c);
       }
-      const body = size > 0 ? Buffer.concat(chunks).toString("utf8") : undefined;
+      const rawBody = size > 0 ? new Uint8Array(Buffer.concat(chunks)) : undefined;
+      let body: string | undefined;
+      if (rawBody) {
+        try {
+          body = new TextDecoder("utf-8", { fatal: true }).decode(rawBody);
+        } catch {
+          throw new ApiError(400, "bad_request", "body is not valid UTF-8");
+        }
+      }
       return handler({
         method,
         path,
         url: `${opts.origin}${rawUrl}`,
         headers: req.headers,
         body,
+        rawBody,
         params: m.params,
         ip,
       });

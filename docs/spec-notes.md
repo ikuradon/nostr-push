@@ -64,15 +64,36 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     the limit applies.
 16. **Checkpoints with two connections.** The freshness checkpoint is kept per (subscription,
     relay, filter group, connection), because the privileged and anonymous REQs on one relay
-    reach EOSE independently. The NIP speaks of one checkpoint per relay.
+    reach EOSE independently. The NIP speaks of one checkpoint per relay. A privileged
+    checkpoint advances only while that connection is authenticated: before AUTH, a relay may
+    answer a privileged REQ with an empty or partial result, and advancing on it would lose
+    the restricted events after a restart.
 17. **`gap`.** Reported when a catch-up window was clamped to the retention bound, or when an
     event was dropped as stale after a disconnection. The NIP defines `gap` as "the latest
     window the gateway could not cover" and makes `readiness` `ok` require `gap: null`, but
     does not say when a gap stops counting. The gateway keeps the latest gap, so readiness
     stays `degraded` after one; an expiry rule (for example clearing it after R) should be
-    specified.
+    specified. A subscription created more than M before its first REQ (a renewal, revive or
+    restart) also starts with a baseline gap, because its baseline marks events seen that
+    were never evaluated.
 18. **`missing_lists` in relay-attached mode.** Reported only for lists the stored
     preferences need (`kind:3` for `follows`, `kind:10000` for `public_mute_list`), whatever
     the relay set; the gateway does not fetch lists itself in stage 1. Per the NIP's
     parenthetical ("a subscription with no external sources needs no lists") these do not
     affect `readiness`, although `follows` filtering without `kind:3` drops every sender.
+19. **`PUT /endpoint` after asynchronous checks.** The bridge-key fetch for a `bridge_proof`
+    may take seconds. The gateway rechecks the request against the live row inside the
+    commit transaction (bearer token or NIP-98 pubkey, expiry, same-origin rule for bearer,
+    `endpoint_exists`) and answers as if the request had arrived then: `401 invalid_token`
+    after a token rotation, `401 origin_change_requires_nip98` when a signed move changed
+    the origin. The NIP does not describe concurrent replacements; no new error code is used.
+20. **Read policy failures.** The NIP's hook answers `allow | deny`. The gateway also has an
+    internal `error` (timeout, crash, plugin unavailable): it denies the event now but does
+    not mark it seen, so a later copy is evaluated again. A definite `deny` is final.
+21. **Relay connection policy.** Attached relays must be `wss:` and must not resolve to a
+    private, loopback, link-local or reserved address (checked at connect time on the
+    resolved address, redirects refused). `ALLOW_PRIVATE_RELAYS=1` is the explicit operator
+    exception for development; the NIP leaves relay addressing to the operator.
+22. **kind:4 and mutes.** `dm` takes no sender filter, but a pubkey mute (public mute list or
+    `mutes.pubkeys`) still drops a legacy kind:4 DM, whose author is visible. Gift wraps
+    (kind:1059) cannot be muted by sender because the sender is hidden.

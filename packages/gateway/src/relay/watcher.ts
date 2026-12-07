@@ -2,8 +2,10 @@
  * Watches one attached relay for every active subscription (GUIDE §1.1, §1.4, §2.1):
  * a privileged connection authenticated (NIP-42) as the gateway key for restricted kinds
  * and configured mixed-ACL kinds, and an anonymous connection for public kinds. One REQ per
- * (subscription, filter group, connection); baseline, frozen-checkpoint catch-up, live
- * events, liveness probes, and per-group diagnostic states.
+ * (subscription, filter group, connection), each with its own durable checkpoint; baseline,
+ * frozen-checkpoint catch-up, live events, liveness probes with deadlines (a probe that gets
+ * no EOSE in time forces a reconnect), and per-group diagnostic states computed from every
+ * REQ the group needs.
  */
 import {
   CATEGORY_KINDS,
@@ -23,12 +25,16 @@ import { type Filter, RelayConnection } from "./connection.ts";
 
 const TWO_DAYS = 2 * 86400;
 
+type Role = "anon" | "priv";
+
 interface ReqState {
   reqId: string;
   subId: string;
   group: FilterGroup;
-  conn: "anon" | "priv";
-  primary: boolean;
+  conn: Role;
+  kinds: number[];
+  /** Connection generation the REQ was sent on. */
+  gen: number;
   phase: Phase;
   frozen: number | undefined;
   sentAt: number;
@@ -41,12 +47,29 @@ interface ReqState {
   failed: boolean;
   closed: string | null;
   timer: NodeJS.Timeout | undefined;
+  retryTimer: NodeJS.Timeout | undefined;
 }
 
 interface Lookup {
   id: string;
+  /** Generation of the anonymous socket the lookup was sent on. */
+  gen: number;
   resolve: (found: boolean) => void;
   timer: NodeJS.Timeout;
+}
+
+interface Probe {
+  id: string;
+  conn: Role;
+  gen: number;
+  sentAt: number;
+}
+
+/** The REQs a subscription needs on one relay (anon public, priv mixed-ACL public, priv dm). */
+export interface RequiredReq {
+  group: FilterGroup;
+  conn: Role;
+  kinds: number[];
 }
 
 export interface GroupState {
@@ -93,10 +116,13 @@ export class RelayWatcher {
   readonly #reqs = new Map<string, ReqState>();
   readonly #chains = new Map<string, Promise<unknown>>();
   readonly #lookups = new Map<string, Lookup>();
+  /** Consecutive non-auth CLOSED answers per REQ id (retry backoff). */
+  readonly #closedRetries = new Map<string, number>();
   #probeTimer: NodeJS.Timeout | undefined;
-  #probe: { id: string; conn: "anon" | "priv"; sentAt: number }[] = [];
+  #probes: Probe[] = [];
   #seq = 0;
-  lastProbeOk: Record<"anon" | "priv", number> = { anon: 0, priv: 0 };
+  /** Gateway clock of the last sign of life per connection (ready, or a probe's EOSE). */
+  readonly liveAt: Record<Role, number> = { anon: 0, priv: 0 };
   #stopped = false;
 
   constructor(url: string, deps: WatcherDeps) {
@@ -104,12 +130,13 @@ export class RelayWatcher {
     this.#d = deps;
     const signAuth = (t: Parameters<typeof finalizeEvent>[0]) =>
       finalizeEvent(t, deps.config.secretKey);
+    const allowPrivate = deps.config.allowPrivateRelays;
     this.anon = new RelayConnection(
-      { url, logger: deps.logger, label: "anon" },
+      { url, logger: deps.logger, label: "anon", allowPrivate },
       this.#handlers("anon"),
     );
     this.priv = new RelayConnection(
-      { url, logger: deps.logger, label: "priv", signAuth },
+      { url, logger: deps.logger, label: "priv", signAuth, allowPrivate },
       this.#handlers("priv"),
     );
   }
@@ -129,27 +156,42 @@ export class RelayWatcher {
     clearInterval(this.#probeTimer);
     for (const r of this.#reqs.values()) {
       clearTimeout(r.timer);
+      clearTimeout(r.retryTimer);
     }
-    for (const l of this.#lookups.values()) {
-      clearTimeout(l.timer);
-      l.resolve(false);
-    }
-    this.#lookups.clear();
+    this.#resolveLookups();
     this.anon.stop();
     this.priv.stop();
     await Promise.allSettled([...this.#chains.values()]);
   }
 
-  #conn(c: "anon" | "priv"): RelayConnection {
+  #conn(c: Role): RelayConnection {
     return c === "anon" ? this.anon : this.priv;
   }
 
-  #handlers(c: "anon" | "priv") {
+  /**
+   * Whether REQs on this connection may advance their checkpoints now. A privileged REQ that
+   * is not authenticated sees only what anyone sees: its EOSE proves nothing about restricted
+   * events, so its checkpoint stays where it is.
+   */
+  #mayAdvance(c: Role): boolean {
+    return c === "anon" || this.priv.state === "authenticated";
+  }
+
+  #resolveLookups(): void {
+    for (const l of this.#lookups.values()) {
+      clearTimeout(l.timer);
+      l.resolve(false);
+    }
+    this.#lookups.clear();
+  }
+
+  #handlers(c: Role) {
     return {
       onOpen: () => {
         this.#d.logger.info("relay connected", { relay: this.url, conn: c });
       },
       onReady: () => {
+        this.liveAt[c] = this.#d.now();
         for (const sub of this.#subs.values()) {
           this.#subscribe(sub, c);
         }
@@ -165,8 +207,13 @@ export class RelayWatcher {
         for (const [id, r] of this.#reqs) {
           if (r.conn === c) {
             clearTimeout(r.timer);
+            clearTimeout(r.retryTimer);
             this.#reqs.delete(id);
           }
+        }
+        this.#probes = this.#probes.filter((p) => p.conn !== c);
+        if (c === "anon") {
+          this.#resolveLookups();
         }
       },
     };
@@ -187,13 +234,22 @@ export class RelayWatcher {
     }
   }
 
+  /** Replaces the stored row (lease, token, endpoint) without touching the REQs. */
+  refreshSubscription(sub: SubscriptionRow): void {
+    if (this.#subs.has(sub.id)) {
+      this.#subs.set(sub.id, sub);
+    }
+  }
+
   removeSubscription(subId: string): void {
     this.#subs.delete(subId);
     for (const [id, r] of this.#reqs) {
       if (r.subId === subId) {
         clearTimeout(r.timer);
+        clearTimeout(r.retryTimer);
         this.#conn(r.conn).close(id);
         this.#reqs.delete(id);
+        this.#closedRetries.delete(id);
       }
     }
   }
@@ -202,53 +258,67 @@ export class RelayWatcher {
     return this.#subs.has(subId);
   }
 
-  #reqId(group: FilterGroup, conn: "anon" | "priv", subId: string): string {
+  #reqId(group: FilterGroup, conn: Role, subId: string): string {
     return `${group === "dm" ? "d" : "p"}${conn === "anon" ? "a" : "p"}:${subId}`;
   }
 
-  #subscribe(sub: SubscriptionRow, conn: "anon" | "priv"): void {
+  /** The REQs a subscription needs here, and which of them its groups' coverage needs. */
+  required(sub: SubscriptionRow): RequiredReq[] {
     const groups = groupsOf(sub);
+    const out: RequiredReq[] = [];
     const pub = groups.get("public");
-    if (conn === "anon" && pub) {
-      this.#req(sub, "public", "anon", true, pub);
-    }
-    if (conn === "priv") {
-      const mixed = pub?.filter((k) => this.#d.config.privilegedPublicKinds.includes(k)) ?? [];
-      if (mixed.length > 0) {
-        this.#req(sub, "public", "priv", false, mixed);
+    if (pub) {
+      const mixed = pub.filter((k) => this.#d.config.privilegedPublicKinds.includes(k));
+      // The anonymous REQ is needed unless the privileged one covers every public kind.
+      if (mixed.length < pub.length) {
+        out.push({ group: "public", conn: "anon", kinds: pub });
       }
-      const dm = groups.get("dm");
-      if (dm) {
-        this.#req(sub, "dm", "priv", true, dm);
+      if (mixed.length > 0) {
+        out.push({ group: "public", conn: "priv", kinds: mixed });
+      }
+    }
+    const dm = groups.get("dm");
+    if (dm) {
+      out.push({ group: "dm", conn: "priv", kinds: dm });
+    }
+    return out;
+  }
+
+  #subscribe(sub: SubscriptionRow, conn: Role): void {
+    const pub = groupsOf(sub).get("public");
+    // Public kinds are always also asked anonymously (readability is then known at once).
+    if (conn === "anon" && pub) {
+      this.#req(sub, "public", "anon", pub);
+    }
+    for (const r of this.required(sub)) {
+      if (r.conn === conn && !(r.conn === "anon" && r.group === "public")) {
+        this.#req(sub, r.group, r.conn, r.kinds);
       }
     }
   }
 
-  #req(
-    sub: SubscriptionRow,
-    group: FilterGroup,
-    conn: "anon" | "priv",
-    primary: boolean,
-    kinds: number[],
-  ): void {
+  #req(sub: SubscriptionRow, group: FilterGroup, conn: Role, kinds: number[]): void {
     const { store, config } = this.#d;
     const now = this.#d.now();
     const M = config.timing.marginSeconds;
     const R = config.timing.seenRetentionSeconds;
-    const cp = store.getCheckpoint(sub.id, this.url, group);
+    const cp = store.getCheckpoint(sub.id, this.url, group, conn);
     let phase: Phase;
     let since: number;
     if (cp === undefined) {
       phase = "baseline";
       since = group === "dm" ? now - TWO_DAYS - M : now;
+      if (sub.created_at < now - M) {
+        // An older subscription without a checkpoint on this REQ (its first REQ never
+        // reached EOSE, or the REQ is new): events before now are not covered.
+        store.setGap(sub.id, Math.max(sub.created_at, now - R), now);
+      }
     } else {
       phase = "catchup";
       since = group === "dm" ? cp - TWO_DAYS - M : cp - M;
       const floor = now - R + M;
       if (since < floor) {
-        if (primary) {
-          store.setGap(sub.id, since, floor);
-        }
+        store.setGap(sub.id, since, floor);
         since = floor;
       }
     }
@@ -256,13 +326,16 @@ export class RelayWatcher {
     const prev = this.#reqs.get(reqId);
     if (prev) {
       clearTimeout(prev.timer);
+      clearTimeout(prev.retryTimer);
     }
+    const c = this.#conn(conn);
     const state: ReqState = {
       reqId,
       subId: sub.id,
       group,
       conn,
-      primary,
+      kinds,
+      gen: c.generation,
       phase,
       frozen: cp,
       sentAt: now,
@@ -272,22 +345,31 @@ export class RelayWatcher {
       failed: false,
       closed: null,
       timer: undefined,
+      retryTimer: undefined,
     };
     this.#reqs.set(reqId, state);
     const filter: Filter = { kinds, "#p": [sub.pubkey], since };
-    this.#conn(conn).req(reqId, [filter]);
+    c.req(reqId, [filter]);
     // A REQ with neither EOSE nor CLOSED in time has failed: retry it.
     state.timer = setTimeout(() => {
-      const cur = this.#reqs.get(reqId);
-      if (cur === state && !state.eose && state.closed === null && !this.#stopped) {
+      if (this.#reqs.get(reqId) === state && !state.eose && state.closed === null) {
         this.#d.metrics.inc("nostr_push_req_timeouts_total", { relay: this.url });
-        const s = this.#subs.get(sub.id);
-        if (s) {
-          this.#req(s, group, conn, primary, kinds);
-        }
+        this.#retryReq(state);
       }
     }, config.timing.reqTimeoutSeconds * 1000);
     state.timer.unref();
+  }
+
+  /** Re-sends a REQ (catch-up from its own checkpoint) if it is still current. */
+  #retryReq(r: ReqState): void {
+    if (this.#stopped || this.#reqs.get(r.reqId) !== r) {
+      return;
+    }
+    const sub = this.#subs.get(r.subId);
+    const c = this.#conn(r.conn);
+    if (sub && c.ready && c.generation === r.gen) {
+      this.#req(sub, r.group, r.conn, r.kinds);
+    }
   }
 
   /** Serialises work per subscription so commits happen in arrival order. */
@@ -305,10 +387,17 @@ export class RelayWatcher {
     return next;
   }
 
-  #onEvent(conn: "anon" | "priv", reqId: string, raw: unknown): void {
-    const lookup = this.#lookups.get(reqId);
-    if (lookup) {
-      if ((raw as { id?: unknown })?.id === lookup.id && verifyEvent(raw)) {
+  #onEvent(conn: Role, reqId: string, raw: unknown): void {
+    if (reqId.startsWith("lk:")) {
+      // Anonymous-read lookups count only on the anonymous socket they were sent on.
+      const lookup = this.#lookups.get(reqId);
+      if (
+        conn === "anon" &&
+        lookup &&
+        lookup.gen === this.anon.generation &&
+        (raw as { id?: unknown })?.id === lookup.id &&
+        verifyEvent(raw)
+      ) {
         clearTimeout(lookup.timer);
         this.#lookups.delete(reqId);
         this.anon.close(reqId);
@@ -317,7 +406,7 @@ export class RelayWatcher {
       return;
     }
     const r = this.#reqs.get(reqId);
-    if (!r || r.conn !== conn) {
+    if (!r || r.conn !== conn || r.gen !== this.#conn(conn).generation) {
       return;
     }
     const sub = this.#subs.get(r.subId);
@@ -336,16 +425,17 @@ export class RelayWatcher {
     // Phase as of arrival: events before EOSE belong to the replay.
     const phase: Phase = r.eoseReceived ? "live" : r.phase;
     void this.#chain(sub.id, async () => {
-      if (!this.#subs.has(sub.id) || this.#stopped) {
+      const current = this.#subs.get(sub.id);
+      if (!current || this.#stopped) {
         return;
       }
       const ctx = {
-        sub,
+        sub: current,
         relay: this.url,
         group: r.group,
         conn,
         // After a failed commit the checkpoint stays frozen.
-        primary: r.primary && !r.failed,
+        primary: !r.failed && this.#mayAdvance(conn),
         phase,
         checkpoint: r.frozen,
         receivedAt,
@@ -353,33 +443,59 @@ export class RelayWatcher {
       try {
         await this.#d.intake.process(ctx, event);
       } catch (e) {
-        // Keep the checkpoint frozen so a restart replays this event.
-        r.failed = true;
+        // Keep the checkpoint frozen and replay from it shortly.
+        if (!r.failed) {
+          r.failed = true;
+          r.retryTimer = setTimeout(
+            () => this.#retryReq(r),
+            this.#d.config.timing.reqTimeoutSeconds * 1000,
+          );
+          r.retryTimer.unref();
+        }
         throw e;
       }
     });
   }
 
-  #onEose(conn: "anon" | "priv", reqId: string): void {
-    const lookup = this.#lookups.get(reqId);
-    if (lookup) {
-      clearTimeout(lookup.timer);
-      this.#lookups.delete(reqId);
-      this.anon.close(reqId);
-      lookup.resolve(false);
+  #onEose(conn: Role, reqId: string): void {
+    if (reqId.startsWith("lk:")) {
+      const lookup = this.#lookups.get(reqId);
+      if (conn === "anon" && lookup && lookup.gen === this.anon.generation) {
+        clearTimeout(lookup.timer);
+        this.#lookups.delete(reqId);
+        this.anon.close(reqId);
+        lookup.resolve(false);
+      }
       return;
     }
-    const probe = this.#probe.find((p) => p.id === reqId && p.conn === conn);
+    const c = this.#conn(conn);
+    const probe = this.#probes.find((p) => p.id === reqId && p.conn === conn);
     if (probe) {
-      this.#probe = this.#probe.filter((p) => p !== probe);
-      this.#conn(conn).close(reqId);
-      this.lastProbeOk[conn] = this.#d.now();
-      // Quiet but healthy: advance live checkpoints to the probe's send time.
+      this.#probes = this.#probes.filter((p) => p !== probe);
+      c.close(reqId);
+      if (probe.gen !== c.generation) {
+        return;
+      }
+      this.liveAt[conn] = Math.max(this.liveAt[conn], this.#d.now());
+      // Quiet but healthy: advance the checkpoints of this connection's live, caught-up,
+      // unfailed REQs (sent on this socket before the probe) to the probe's send time.
       for (const r of this.#reqs.values()) {
-        if (r.conn === conn && r.primary && r.eose && !r.failed) {
+        if (
+          r.conn === conn &&
+          r.gen === probe.gen &&
+          r.eose &&
+          !r.failed &&
+          r.closed === null &&
+          r.sentAt <= probe.sentAt
+        ) {
           void this.#chain(r.subId, () => {
-            if (this.#subs.has(r.subId)) {
-              this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, probe.sentAt);
+            if (
+              this.#reqs.get(r.reqId) === r &&
+              !r.failed &&
+              this.#mayAdvance(conn) &&
+              this.#subs.has(r.subId)
+            ) {
+              this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, probe.sentAt);
             }
           });
         }
@@ -387,30 +503,33 @@ export class RelayWatcher {
       return;
     }
     const r = this.#reqs.get(reqId);
-    if (!r || r.conn !== conn) {
+    if (!r || r.conn !== conn || r.gen !== c.generation) {
       return;
     }
     clearTimeout(r.timer);
     r.eoseReceived = true;
+    this.#closedRetries.delete(reqId);
     void this.#chain(r.subId, () => {
       if (this.#reqs.get(reqId) !== r) {
         return;
       }
       // The checkpoint advances only after all preceding results have committed.
-      if (r.primary && !r.failed && this.#subs.has(r.subId)) {
-        this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.sentAt);
+      if (!r.failed && this.#mayAdvance(conn) && this.#subs.has(r.subId)) {
+        this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, r.sentAt);
       }
       r.eose = true;
       r.phase = "live";
     });
   }
 
-  #onClosed(conn: "anon" | "priv", reqId: string, message: string): void {
-    const lookup = this.#lookups.get(reqId);
-    if (lookup) {
-      clearTimeout(lookup.timer);
-      this.#lookups.delete(reqId);
-      lookup.resolve(false);
+  #onClosed(conn: Role, reqId: string, message: string): void {
+    if (reqId.startsWith("lk:")) {
+      const lookup = this.#lookups.get(reqId);
+      if (conn === "anon" && lookup) {
+        clearTimeout(lookup.timer);
+        this.#lookups.delete(reqId);
+        lookup.resolve(false);
+      }
       return;
     }
     const r = this.#reqs.get(reqId);
@@ -419,30 +538,58 @@ export class RelayWatcher {
     }
     clearTimeout(r.timer);
     r.closed = message || "closed";
+    const auth = message.startsWith("auth-required:");
     this.#d.metrics.inc("nostr_push_req_closed_total", {
       relay: this.url,
-      reason: message.startsWith("auth-required:") ? "auth-required" : "other",
+      reason: auth ? "auth-required" : "other",
     });
+    if (!auth) {
+      // rate-limited:, error:, … : retry with backoff (auth-required waits for a new AUTH).
+      const n = this.#closedRetries.get(reqId) ?? 0;
+      this.#closedRetries.set(reqId, n + 1);
+      const delay = Math.min(600, this.#d.config.timing.reqTimeoutSeconds * 2 ** n);
+      r.retryTimer = setTimeout(() => this.#retryReq(r), delay * 1000);
+      r.retryTimer.unref();
+    }
   }
 
   #sendProbes(): void {
+    const now = this.#d.now();
+    const deadline = this.#d.config.timing.reqTimeoutSeconds;
     for (const c of ["anon", "priv"] as const) {
       const conn = this.#conn(c);
-      if (!conn.ready) {
+      const pending = this.#probes.filter((p) => p.conn === c);
+      const overdue = pending.find((p) => p.gen === conn.generation && now - p.sentAt >= deadline);
+      if (overdue) {
+        // No EOSE in time: the socket is half-open or the relay stalled. Reconnect; the
+        // REQs then catch up from their checkpoints.
+        this.#d.metrics.inc("nostr_push_probe_timeouts_total", { relay: this.url, conn: c });
+        this.#d.logger.warn("relay probe timed out", { relay: this.url, conn: c });
+        this.#probes = this.#probes.filter((p) => p.conn !== c);
+        conn.reconnect();
+        continue;
+      }
+      if (!conn.ready || pending.some((p) => p.gen === conn.generation)) {
         continue;
       }
       const id = `probe:${++this.#seq}`;
-      const sentAt = this.#d.now();
-      this.#probe.push({ id, conn: c, sentAt });
+      this.#probes.push({ id, conn: c, gen: conn.generation, sentAt: now });
       conn.req(id, [{ kinds: [0], limit: 0 }]);
     }
-    // Forget probes that never answered.
-    this.#probe = this.#probe.slice(-4);
+  }
+
+  /** Whether a ready connection has shown no sign of life for longer than a probe cycle. */
+  stale(c: Role): boolean {
+    const t = this.#d.config.timing;
+    return (
+      this.liveAt[c] > 0 &&
+      this.#d.now() - this.liveAt[c] > t.probeIntervalSeconds + t.reqTimeoutSeconds + 1
+    );
   }
 
   /**
    * Anonymous read of one event id on the unauthenticated connection: confirms that the
-   * public may read it (GUIDE §1.6).
+   * public may read it (GUIDE §1.6). Only an answer on that same socket counts.
    */
   anonymousLookup(id: string): Promise<boolean> {
     if (!this.anon.ready) {
@@ -456,31 +603,35 @@ export class RelayWatcher {
         resolve(false);
       }, this.#d.config.timing.anonymousFetchTimeoutMs);
       timer.unref();
-      this.#lookups.set(reqId, { id, resolve, timer });
+      this.#lookups.set(reqId, { id, gen: this.anon.generation, resolve, timer });
       this.anon.req(reqId, [{ ids: [id], limit: 1 }]);
     });
   }
 
-  /** Diagnostic state per enabled group for one subscription. */
+  /** Diagnostic state per enabled group, from every REQ the group needs on this relay. */
   groupStates(sub: SubscriptionRow): Partial<Record<FilterGroup, GroupState>> {
-    const groups = groupsOf(sub);
     const out: Partial<Record<FilterGroup, GroupState>> = {};
-    if (groups.has("public")) {
-      out.public = this.#state(
-        this.#reqs.get(this.#reqId("public", "anon", sub.id)),
-        "anon",
-        "public",
+    for (const need of this.required(sub)) {
+      const s = this.#state(
+        this.#reqs.get(this.#reqId(need.group, need.conn, sub.id)),
+        need.conn,
+        need.group,
       );
-    }
-    if (groups.has("dm")) {
-      out.dm = this.#state(this.#reqs.get(this.#reqId("dm", "priv", sub.id)), "priv", "dm");
+      const cur = out[need.group];
+      // A group is covered only if every REQ it needs is; otherwise report the first gap.
+      if (!cur || covers(need.group, cur.state)) {
+        out[need.group] = s;
+      }
     }
     return out;
   }
 
-  #state(r: ReqState | undefined, c: "anon" | "priv", group: FilterGroup): GroupState {
+  #state(r: ReqState | undefined, c: Role, group: FilterGroup): GroupState {
     const conn = this.#conn(c);
-    if (conn.state === "disconnected" || conn.state === "connecting") {
+    if (conn.refused) {
+      return { state: "rejected", message: conn.refused };
+    }
+    if (conn.state === "disconnected" || conn.state === "connecting" || this.stale(c)) {
       return { state: "disconnected", message: null };
     }
     if (c === "priv" && conn.state === "auth-failed" && !r?.delivered) {
@@ -494,7 +645,7 @@ export class RelayWatcher {
         ? { state: "auth-required", message: r.closed }
         : { state: "rejected", message: r.closed };
     }
-    if (!r.eose) {
+    if (!r.eose || r.failed) {
       return { state: "subscribed", message: null };
     }
     if (group === "dm" && !r.delivered) {
@@ -505,27 +656,42 @@ export class RelayWatcher {
     return { state: "caught-up", message: null };
   }
 
-  /** Subscribed (connections ready, no rejected REQs) and caught up (every REQ at EOSE). */
-  health(): { subscribed: boolean; caughtUp: boolean; lastEventAt: number; pendingReqs: number } {
-    const reqs = [...this.#reqs.values()];
-    const expected = [...this.#subs.values()].reduce((n, s) => {
-      const g = groupsOf(s);
-      const mixed = (g.get("public") ?? []).some((k) =>
-        this.#d.config.privilegedPublicKinds.includes(k),
-      );
-      return n + (g.has("public") ? 1 : 0) + (g.has("dm") ? 1 : 0) + (mixed ? 1 : 0);
-    }, 0);
+  /**
+   * Subscribed: connections ready and live, every needed REQ open (no CLOSED). Caught up:
+   * additionally every needed REQ reached EOSE with all its events committed.
+   */
+  health(): {
+    subscribed: boolean;
+    caughtUp: boolean;
+    lastEventAt: number;
+    pendingReqs: number;
+    probeAge: Record<Role, number>;
+  } {
+    const needed: (ReqState | undefined)[] = [];
+    for (const sub of this.#subs.values()) {
+      for (const n of this.required(sub)) {
+        needed.push(this.#reqs.get(this.#reqId(n.group, n.conn, sub.id)));
+      }
+    }
+    const live = (c: Role) => this.#conn(c).ready && !this.stale(c);
     const subscribed =
-      this.anon.ready &&
-      this.priv.ready &&
+      live("anon") &&
+      live("priv") &&
       this.priv.state !== "auth-failed" &&
-      reqs.length >= expected &&
-      reqs.every((r) => r.closed === null);
+      needed.every((r) => r !== undefined && r.closed === null);
+    const now = this.#d.now();
     return {
       subscribed,
-      caughtUp: subscribed && reqs.every((r) => r.eose),
+      caughtUp: subscribed && needed.every((r) => r?.eose === true && !r.failed),
       lastEventAt: Math.max(this.anon.lastEventAt, this.priv.lastEventAt),
-      pendingReqs: reqs.filter((r) => !r.eose).length,
+      pendingReqs: [...this.#reqs.values()].filter((r) => !r.eose).length,
+      probeAge: {
+        anon: this.liveAt.anon > 0 ? now - this.liveAt.anon : -1,
+        priv: this.liveAt.priv > 0 ? now - this.liveAt.priv : -1,
+      },
     };
   }
 }
+
+const covers = (group: FilterGroup, state: string): boolean =>
+  state === "caught-up" || (group === "dm" && state === "quiet");

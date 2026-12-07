@@ -96,6 +96,7 @@ export class Gateway {
       metadata: () => this.metadata(),
       onChanged: (sub) => this.#forEachWatcher((w) => w.setSubscription(sub)),
       onRemoved: (id) => this.#forEachWatcher((w) => w.removeSubscription(id)),
+      onRefreshed: (sub) => this.#forEachWatcher((w) => w.refreshSubscription(sub)),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
       diagnostics: (sub) => this.diagnostics(sub),
       health: () => this.health(),
@@ -106,6 +107,7 @@ export class Gateway {
       origin: config.origin,
       maxBodyBytes: config.limits.max_body_bytes,
       logger: this.logger,
+      trustProxy: config.trustProxy,
     });
   }
 
@@ -283,14 +285,22 @@ export class Gateway {
     };
   }
 
-  /** Healthy when every attached relay is subscribed and caught up. */
+  /**
+   * Healthy when every attached relay is subscribed and caught up: both connections ready and
+   * answering liveness probes, every needed REQ open, at EOSE and fully committed.
+   */
   health(): { ok: boolean; detail: Record<string, unknown> } {
     const relays = this.watchers.map((w) => ({ url: w.url, ...w.health() }));
     const ok = relays.every((r) => r.subscribed && r.caughtUp);
     return {
       ok,
       detail: {
-        relays: relays.map(({ url, subscribed, caughtUp }) => ({ url, subscribed, caughtUp })),
+        relays: relays.map(({ url, subscribed, caughtUp, probeAge }) => ({
+          url,
+          subscribed,
+          caughtUp,
+          probeAgeSeconds: probeAge,
+        })),
       },
     };
   }
@@ -321,6 +331,14 @@ export class Gateway {
         labels: { relay: w.url },
         value: h.caughtUp ? 1 : 0,
       });
+      for (const c of ["anon", "priv"] as const) {
+        gauges.push({
+          name: "nostr_push_relay_probe_age_seconds",
+          labels: { relay: w.url, conn: c },
+          value: h.probeAge[c],
+          help: "Seconds since the connection last answered a liveness probe (-1: never)",
+        });
+      }
       gauges.push({
         name: "nostr_push_relay_pending_reqs",
         labels: { relay: w.url },

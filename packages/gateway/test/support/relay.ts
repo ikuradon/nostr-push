@@ -81,6 +81,16 @@ export class TestRelay {
   readonly privilegedReaders = new Set<string>();
   /** Received REQ log (for assertions). */
   readonly reqs: { authed: string | undefined; subId: string; filters: Filter[] }[] = [];
+  /** Stop answering anything while keeping sockets open (a half-open connection). */
+  silent = false;
+  /** Answer anonymous-read lookups (`lk:` REQs) on the authenticated sockets instead. */
+  misrouteLookups = false;
+  /** Refuse NIP-42 AUTH from everyone. */
+  rejectAuth = false;
+  /** Serve nothing to unauthenticated clients: every REQ gets `CLOSED auth-required:`. */
+  authRequiredForAll = false;
+  /** Connections accepted so far. */
+  connections = 0;
   #wss: WebSocketServer | undefined;
   #clients = new Set<Client>();
   port = 0;
@@ -105,6 +115,11 @@ export class TestRelay {
       this.#wss ? this.#wss.close(() => resolve()) : resolve(),
     );
     this.#wss = undefined;
+  }
+
+  /** Number of open connections. */
+  get openConnections(): number {
+    return this.#clients.size;
   }
 
   /** Drops every connection (clients reconnect). */
@@ -132,6 +147,7 @@ export class TestRelay {
       subs: new Map(),
     };
     this.#clients.add(c);
+    this.connections++;
     ws.on("close", () => this.#clients.delete(c));
     ws.send(JSON.stringify(["AUTH", c.challenge]));
     ws.on("message", (data) => {
@@ -142,12 +158,32 @@ export class TestRelay {
         return;
       }
       const [type, ...rest] = msg;
+      if (this.silent) {
+        return;
+      }
       if (type === "EVENT") {
         this.publish(rest[0] as NostrEvent, c);
       } else if (type === "REQ") {
         const subId = rest[0] as string;
         const filters = rest.slice(1) as Filter[];
         this.reqs.push({ authed: c.authed, subId, filters });
+        if (this.authRequiredForAll && c.authed === undefined) {
+          ws.send(
+            JSON.stringify(["CLOSED", subId, "auth-required: this relay serves members only"]),
+          );
+          return;
+        }
+        if (this.misrouteLookups && subId.startsWith("lk:")) {
+          for (const other of this.#clients) {
+            if (other !== c && other.authed !== undefined) {
+              for (const e of this.events.filter((x) => filters.some((f) => matches(f, x)))) {
+                other.ws.send(JSON.stringify(["EVENT", subId, e]));
+              }
+            }
+          }
+          ws.send(JSON.stringify(["EOSE", subId]));
+          return;
+        }
         c.subs.set(subId, filters);
         const out = this.events
           .filter((e) => filters.some((f) => matches(f, e)) && this.#mayRead(c, e))
@@ -162,6 +198,7 @@ export class TestRelay {
       } else if (type === "AUTH") {
         const e = rest[0] as NostrEvent;
         const ok =
+          !this.rejectAuth &&
           verifyEvent(e) &&
           e.kind === 22242 &&
           e.tags.some((t) => t[0] === "challenge" && t[1] === c.challenge);

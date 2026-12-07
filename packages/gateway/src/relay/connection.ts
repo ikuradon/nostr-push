@@ -1,9 +1,16 @@
 /**
  * One WebSocket connection to a relay (NIP-01), optionally authenticating with NIP-42 as
- * the gateway key. Reconnects with backoff. Uses the platform `WebSocket` (Node 22+).
+ * the gateway key. Reconnects with backoff.
+ *
+ * Network policy (as for push endpoints): `wss:` only, and the socket connects to an address
+ * resolved and checked against the private ranges. `allowPrivate` is the operator's explicit
+ * exception for a colocated relay (`ALLOW_PRIVATE_RELAYS=1`); it also permits `ws:`.
  */
+import { isIP } from "node:net";
 import { type EventTemplate, KIND, type NostrEvent, unixNow } from "@nostr-push/protocol";
+import WebSocket from "ws";
 import type { Logger } from "../log.ts";
+import { checkedLookup, isPrivateAddress } from "../net.ts";
 
 export type Filter = Record<string, unknown>;
 
@@ -26,7 +33,24 @@ export interface ConnectionOptions {
   label: "anon" | "priv";
   /** How long a privileged connection waits for an AUTH challenge before REQs (ms). */
   authWaitMs?: number;
+  /** Operator exception: allow `ws:` and private addresses (colocated relay). */
+  allowPrivate?: boolean;
 }
+
+export class RelayRefused extends Error {}
+
+/** Checks a relay URL against the connection policy (throws `RelayRefused`). */
+export const checkRelayUrl = (url: string, allowPrivate: boolean): URL => {
+  const u = new URL(url);
+  if (u.protocol !== "wss:" && !(allowPrivate && u.protocol === "ws:")) {
+    throw new RelayRefused("relay URL must be wss:");
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (!allowPrivate && isIP(host) && isPrivateAddress(host)) {
+    throw new RelayRefused("private relay address");
+  }
+  return u;
+};
 
 export type ConnState = "disconnected" | "connecting" | "open" | "authenticated" | "auth-failed";
 
@@ -37,6 +61,12 @@ export class RelayConnection {
   /** Gateway clock of the last message received. */
   lastMessageAt = 0;
   lastEventAt = 0;
+  /** Gateway clock when the connection last became ready. */
+  readyAt = 0;
+  /** Incremented on every (re)connect: state bound to an older socket is ignored. */
+  generation = 0;
+  /** Last policy refusal, if the relay URL or its address is not allowed. */
+  refused: string | null = null;
   authMessage: string | null = null;
   #ws: WebSocket | undefined;
   #handlers: ConnectionHandlers;
@@ -93,22 +123,48 @@ export class RelayConnection {
     this.send(["CLOSE", subId]);
   }
 
+  /** Drops the socket (for example after a missed liveness probe) and reconnects. */
+  reconnect(): void {
+    const ws = this.#ws;
+    if (!ws) {
+      return;
+    }
+    try {
+      ws.terminate();
+    } catch {
+      // onclose follows
+    }
+  }
+
   #connect(): void {
     if (this.#stopped) {
       return;
     }
     this.state = "connecting";
     this.#ready = false;
+    this.generation++;
+    const allowPrivate = this.#opts.allowPrivate === true;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(this.url);
-    } catch {
+      checkRelayUrl(this.url, allowPrivate);
+      ws = new WebSocket(this.url, {
+        lookup: checkedLookup(allowPrivate) as never,
+        handshakeTimeout: 10000,
+        followRedirects: false,
+        maxPayload: 4 * 1024 * 1024,
+      });
+    } catch (e) {
+      if (e instanceof RelayRefused) {
+        this.refused = e.message;
+        this.#opts.logger.warn("relay refused by policy", { relay: this.url, reason: e.message });
+      }
       this.#scheduleReconnect();
       return;
     }
     this.#ws = ws;
     ws.onopen = () => {
       this.#retry = 0;
+      this.refused = null;
       this.state = "open";
       this.#handlers.onOpen();
       if (this.#opts.signAuth) {
@@ -118,7 +174,7 @@ export class RelayConnection {
         this.#markReady();
       }
     };
-    ws.onmessage = (m) => this.#onMessage(typeof m.data === "string" ? m.data : "");
+    ws.onmessage = (m) => this.#onMessage(typeof m.data === "string" ? m.data : String(m.data));
     ws.onclose = () => {
       if (this.#ws !== ws) {
         return;
@@ -130,7 +186,10 @@ export class RelayConnection {
       this.#handlers.onDisconnect();
       this.#scheduleReconnect();
     };
-    ws.onerror = () => {
+    ws.onerror = (e) => {
+      if (/no public address/.test(String(e.message))) {
+        this.refused = "private relay address";
+      }
       // onclose follows
     };
   }
@@ -140,6 +199,7 @@ export class RelayConnection {
       return;
     }
     this.#ready = true;
+    this.readyAt = unixNow();
     this.#handlers.onReady();
   }
 

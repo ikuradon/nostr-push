@@ -24,27 +24,36 @@ node --env-file=.env packages/gateway/dist/main.js
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
   for mixed-ACL kinds) and one **anonymous** connection for public kinds. One REQ per
   (subscription, filter group, connection). An event is anonymously readable only if it came on
-  the anonymous connection or an anonymous read by id finds it; otherwise previews are omitted.
+  the anonymous connection or an anonymous read by id on the anonymous socket finds it;
+  otherwise previews are omitted. Relays must be `wss:` on public addresses (checked on the
+  resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
+  probes have a deadline; a missed one reconnects the socket (half-open detection).
 - **Read policy** (`src/read-policy.ts`): `may_read(recipient | anonymous, event)`. Default
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
-  timeouts deny.
+  timeouts deny without marking the event seen (a later copy is evaluated again).
 - **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, pubkey
   mutes (explicit and public `kind:10000`), suppress ids, freshness by gateway clock, and one
-  transaction for seen id + queued push + live checkpoint. Baseline on first REQ, frozen
+  transaction for seen id + queued push + live checkpoint, checked against the live lease
+  (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
+  privileged ones advance only while authenticated. Baseline on first REQ, frozen
   checkpoint during catch-up (a failed commit keeps it frozen), liveness probes advance quiet
   checkpoints, clamped catch-up windows are reported as `gap`.
 - **Delivery** (`src/delivery/sender.ts`): RFC 8291 `aes128gcm`, padding to 256-byte steps within
   `max_payload_bytes`, RFC 8292 VAPID, TTL/Urgency per category, deadline-bounded retries,
   `404/410 → gone` only for the current endpoint revision, `413 →` one wake-only retry, `429`
   backoff per push host, never `gone` on `401/403` from a proof-required bridge, storm
-  coalescing into one counted wake-only push.
+  coalescing into one counted wake-only push (the count is fixed in the queue row, so retries
+  and restarts keep it). Up to 32 sends in flight, at most 4 per push host, so a slow host
+  does not stall others.
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
-- **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed and caught
-  up; `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
-  REQs, cursor lag (oldest active checkpoint), queue depth and counters.
+- **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
+  up and recently probed (stale or refused connections fail it); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
+  REQs, cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth and
+  counters. Rate limits key IPv6 clients by /64; `TRUST_PROXY=1` takes the last
+  `X-Forwarded-For` hop.
 - **Logs** carry only whitelisted fields: no event content, previews, payloads, tokens or
-  endpoints; pubkeys as salted hashes.
+  endpoints; pubkeys as salted hashes (`LOG_SALT` is required).
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
   against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
   5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules.

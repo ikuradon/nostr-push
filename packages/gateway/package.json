@@ -23,10 +23,10 @@
     "vapid": "node --conditions=@nostr-push/source src/vapid-keys.ts"
   },
   "dependencies": {
-    "@nostr-push/protocol": "workspace:*"
+    "@nostr-push/protocol": "workspace:*",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@types/ws": "^8.18.2",
-    "ws": "^8.23.1"
+    "@types/ws": "^8.18.2"
   }
 }

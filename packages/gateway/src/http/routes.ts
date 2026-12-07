@@ -63,6 +63,8 @@ export interface ApiContext {
   onChanged(sub: SubscriptionRow): void;
   /** Subscription deleted: drop REQs. */
   onRemoved(id: string): void;
+  /** Lease, token or endpoint changed: refresh the watchers' copy without re-REQ. */
+  onRefreshed(sub: SubscriptionRow): void;
   /** Queue a control push (activation or test). */
   enqueueControl(sub: SubscriptionRow, payload: object): void;
   diagnostics(sub: SubscriptionRow): Diagnostics;
@@ -101,7 +103,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     const res = await verifyNip98(req.headers.authorization, {
       url: req.url,
       method: req.method,
-      body: req.body,
+      // The exact bytes received, never a re-encoding of the decoded text.
+      body: req.rawBody,
       now,
       checkAndRemember: (id) => store.checkAndRememberNip98(id, now + NIP98_REMEMBER_SECONDS),
     });
@@ -318,6 +321,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
       // Re-create: same id, new token, stored settings; only keys and VAPID key change.
       const keysChanged = existing.p256dh !== keys.p256dh || existing.auth !== keys.auth;
       const revived = existing.status === "gone";
+      // A subscription that went gone before it was activated is revived pending again.
+      const reactivate = revived && existing.activation_code !== null;
+      const status = revived ? (reactivate ? "pending_activation" : "active") : existing.status;
       store.updateSubscription(existing.id, {
         p256dh: keys.p256dh,
         auth: keys.auth,
@@ -325,16 +331,22 @@ export const buildRouter = (ctx: ApiContext): Router => {
         token_hash: hashToken(token),
         endpoint_rev: existing.endpoint_rev + (keysChanged || revived ? 1 : 0),
         auth_failures: 0,
-        ...(revived ? { status: "active" as const } : {}),
+        status,
       });
       const sub = store.getSubscription(existing.id) as SubscriptionRow;
-      if (revived) {
+      if (reactivate && sub.activation_code) {
+        ctx.enqueueControl(sub, activationPayload(sub.pubkey, sub.id, sub.activation_code));
+      } else if (revived) {
         ctx.onChanged(sub);
+      } else {
+        ctx.onRefreshed(sub);
       }
       return ok({ ...settingsOf(sub), token }, 200);
     }
     if (existing) {
+      // Expired but not yet collected by maintenance: the same cleanup as expiry.
       store.deleteSubscription(existing.id);
+      ctx.onRemoved(existing.id);
     }
     if (store.countCounted(pubkey) >= config.limits.max_subscriptions_per_pubkey) {
       throw new ApiError(429, "limit", "max_subscriptions_per_pubkey reached");
@@ -464,54 +476,75 @@ export const buildRouter = (ctx: ApiContext): Router => {
       expires_at: expiresAt,
       ...(expiresAt - ctx.now() > config.timing.expiringLeadSeconds ? { expiring_sent: 0 } : {}),
     });
+    ctx.onRefreshed(store.getSubscription(sub.id) as SubscriptionRow);
     return ok({ expires_at: expiresAt });
   });
 
   r.add("PUT", `${api}/subscriptions/:id/endpoint`, async (req) => {
     const token = bearerToken(req);
-    const sub = token !== undefined ? bearer(req) : await owned(req);
+    const snapshot = token !== undefined ? bearer(req) : await owned(req);
     const body = parse<ReplaceEndpointBody>(replaceEndpointSchema, req.body);
-    if (
-      token !== undefined &&
-      !sameEndpointOrigin(sub.endpoint, body.endpoint, config.pushOrigins ?? [])
-    ) {
+    try {
+      checkUrl(body.endpoint, { allowInsecure: config.allowInsecureEndpoints });
+    } catch (e) {
+      throw new ApiError(422, "endpoint", e instanceof EndpointRefused ? e.message : "refused");
+    }
+    const sameOrigin = (current: SubscriptionRow) =>
+      sameEndpointOrigin(current.endpoint, body.endpoint, config.pushOrigins ?? []);
+    if (token !== undefined && !sameOrigin(snapshot)) {
       throw new ApiError(401, "origin_change_requires_nip98", "origin change requires NIP-98");
     }
     const vapidKey = checkVapid(body.vapid_public_key);
     const keys = checkKeys(body.keys);
+    // May wait on a bridge key document fetch.
     const { activation } = await checkEndpoint(
       body.endpoint,
-      sub.pubkey,
+      snapshot.pubkey,
       vapidKey,
       keys.p256dh,
       body.bridge_proof,
     );
-    const other = store.findByEndpoint(sub.pubkey, body.endpoint);
-    if (other && other.id !== sub.id) {
-      throw new ApiError(409, "endpoint_exists", "endpoint already registered", { id: other.id });
-    }
-    const wasGone = sub.status === "gone";
-    const status = activation ? "pending_activation" : "active";
-    store.updateSubscription(sub.id, {
-      endpoint: body.endpoint,
-      p256dh: keys.p256dh,
-      auth: keys.auth,
-      vapid_key: vapidKey,
-      endpoint_rev: sub.endpoint_rev + 1,
-      status,
-      auth_failures: 0,
-      activation_code: activation ? randomId(96) : null,
+    // Commit against the live row, re-checking the authorisation as of now: the token may
+    // have been rotated, or another replacement (possibly a signed cross-origin move) may
+    // have committed while this request waited.
+    const { updated, was } = store.tx(() => {
+      const cur = store.getSubscription(snapshot.id);
+      if (!cur || cur.expires_at <= ctx.now() || cur.pubkey !== snapshot.pubkey) {
+        throw notFound();
+      }
+      if (token !== undefined) {
+        checkBearer(cur, token);
+        if (!sameOrigin(cur)) {
+          throw new ApiError(401, "origin_change_requires_nip98", "origin change requires NIP-98");
+        }
+      }
+      const other = store.findByEndpoint(cur.pubkey, body.endpoint);
+      if (other && other.id !== cur.id) {
+        throw new ApiError(409, "endpoint_exists", "endpoint already registered", { id: other.id });
+      }
+      store.updateSubscription(cur.id, {
+        endpoint: body.endpoint,
+        p256dh: keys.p256dh,
+        auth: keys.auth,
+        vapid_key: vapidKey,
+        endpoint_rev: cur.endpoint_rev + 1,
+        status: activation ? "pending_activation" : "active",
+        auth_failures: 0,
+        activation_code: activation ? randomId(96) : null,
+      });
+      return { updated: store.getSubscription(cur.id) as SubscriptionRow, was: cur };
     });
-    const updated = store.getSubscription(sub.id) as SubscriptionRow;
     if (activation && updated.activation_code) {
       ctx.onRemoved(updated.id);
       ctx.enqueueControl(
         updated,
         activationPayload(updated.pubkey, updated.id, updated.activation_code),
       );
-    } else if (wasGone || sub.status !== "active") {
+    } else if (was.status !== "active") {
       // Reviving resumes with catch-up from the kept checkpoints.
       ctx.onChanged(updated);
+    } else {
+      ctx.onRefreshed(updated);
     }
     return ok({ status: updated.status, expires_at: updated.expires_at });
   });

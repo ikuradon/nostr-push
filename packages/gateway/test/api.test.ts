@@ -410,3 +410,195 @@ describe("operations", () => {
     }
   });
 });
+
+describe("review round 1: API edge cases", () => {
+  it("re-creating an expired subscription before maintenance also stops its relay REQs", async () => {
+    allowPushOrigin();
+    const dev = await h.push.device("expiring-dev");
+    const first = await h.nip98(carol, "POST", "/subscriptions", {
+      endpoint: dev.endpoint,
+      keys: dev.keys,
+      vapid_public_key: h.vapid.publicKey,
+      expires_at: Math.floor(Date.now() / 1000) + 2,
+    });
+    const oldId = first.body?.id as string;
+    expect(h.gateway.watchers[0]?.hasSubscription(oldId)).toBe(true);
+    await new Promise((r) => setTimeout(r, 3100));
+    const again = await h.nip98(carol, "POST", "/subscriptions", {
+      endpoint: dev.endpoint,
+      keys: dev.keys,
+      vapid_public_key: h.vapid.publicKey,
+    });
+    expect(again.status).toBe(201);
+    expect(again.body?.id).not.toBe(oldId);
+    expect(h.gateway.watchers[0]?.hasSubscription(oldId)).toBe(false);
+    await h.bearer(again.body?.token as string, "DELETE", `/subscriptions/${again.body?.id}`);
+  });
+
+  it("revives a gone, never-activated subscription as pending_activation", async () => {
+    h.gateway.config.pushOrigins = undefined;
+    try {
+      const dev = await h.push.device("pending-dev");
+      const created = await h.nip98(carol, "POST", "/subscriptions", {
+        endpoint: dev.endpoint,
+        keys: dev.keys,
+        vapid_public_key: h.vapid.publicKey,
+      });
+      expect(created.body?.status).toBe("pending_activation");
+      const id = created.body?.id as string;
+      h.gateway.sender.markGone(h.gateway.store.getSubscription(id) as never);
+      const delivered = h.push.for("pending-dev").length;
+      const revived = await h.nip98(carol, "POST", "/subscriptions", {
+        endpoint: dev.endpoint,
+        keys: dev.keys,
+        vapid_public_key: h.vapid.publicKey,
+      });
+      expect(revived.status).toBe(200);
+      expect(revived.body?.status).toBe("pending_activation");
+      // A fresh activation push is sent; activation is not skipped.
+      const deadline = Date.now() + 5000;
+      while (h.push.for("pending-dev").length === delivered && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(h.push.for("pending-dev").at(-1)).toHaveProperty("activation");
+      await h.bearer(revived.body?.token as string, "DELETE", `/subscriptions/${id}`);
+    } finally {
+      allowPushOrigin();
+    }
+  });
+
+  it("answers 4xx, not 500, to malformed paths, bodies and endpoints", async () => {
+    allowPushOrigin();
+    const bad = await fetch(`http://127.0.0.1:${h.gateway.port}/v1/subscriptions/%E0%A4%A`, {
+      method: "DELETE",
+    });
+    expect(bad.status).toBe(400);
+    const invalidUtf8 = await fetch(`http://127.0.0.1:${h.gateway.port}/v1/subscriptions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: new Uint8Array([0x7b, 0x22, 0xff, 0x22, 0x7d]),
+    });
+    expect(invalidUtf8.status).toBe(400);
+    const dev = await h.push.device("url-dev");
+    const s = await h.subscribe(carol, dev);
+    const put = await h.bearer(s.token, "PUT", `/subscriptions/${s.id}/endpoint`, {
+      endpoint: "not a url",
+      keys: dev.keys,
+      vapid_public_key: h.vapid.publicKey,
+    });
+    expect(put.status).toBe(422);
+    expect(put.body?.error).toBe("endpoint");
+    await h.bearer(s.token, "DELETE", `/subscriptions/${s.id}`);
+  });
+});
+
+describe("PUT /endpoint re-checks authorisation at commit", () => {
+  const bridgeOrigin = "https://bridge.example.org";
+  const k1 = hexToBytes(BRIDGE_PROOF_VECTOR.bridgeSecretKey);
+  const k2 = TEST_SECRET_KEYS.carol;
+
+  const setup = async () => {
+    let calls = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let secondCall: () => void = () => {};
+    const secondCallSeen = new Promise<void>((r) => {
+      secondCall = r;
+    });
+    const h2 = await createHarness();
+    await h2.start(
+      { pushOrigins: [{ origin: bridgeOrigin, proof: true }, { origin: h2.push.origin }] },
+      {
+        bridgeKeys: async () => {
+          calls++;
+          if (calls === 1) {
+            return { pubkeys: [BRIDGE_PROOF_VECTOR.bridgePubkey] };
+          }
+          // A proof by the rotated-in key forces a refetch, which is held open.
+          secondCall();
+          await gate;
+          return { pubkeys: [BRIDGE_PROOF_VECTOR.bridgePubkey, TEST_PUBKEYS.carol] };
+        },
+      },
+    );
+    const dev = await h2.push.device("d");
+    const proofFor = (endpoint: string, sk: Uint8Array) =>
+      signBridgeProof(
+        {
+          endpoint,
+          vapidPublicKey: h2.vapid.publicKey,
+          recipient: TEST_PUBKEYS.alice,
+          p256dh: dev.keys.p256dh,
+          expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        },
+        sk,
+      );
+    const e1 = `${bridgeOrigin}/v1/apns/production/h-1`;
+    const created = await h2.nip98(alice, "POST", "/subscriptions", {
+      endpoint: e1,
+      keys: dev.keys,
+      vapid_public_key: h2.vapid.publicKey,
+      bridge_proof: proofFor(e1, k1),
+    });
+    expect(created.status).toBe(201);
+    const e2 = `${bridgeOrigin}/v1/apns/production/h-2`;
+    // Same origin, bearer: allowed, but waits on the key document.
+    const delayed = h2.bearer(
+      created.body?.token as string,
+      "PUT",
+      `/subscriptions/${created.body?.id}/endpoint`,
+      {
+        endpoint: e2,
+        keys: dev.keys,
+        vapid_public_key: h2.vapid.publicKey,
+        bridge_proof: proofFor(e2, k2),
+      },
+    );
+    await secondCallSeen;
+    return { h2, dev, created, delayed, release, e1 };
+  };
+
+  it("refuses a delayed bearer PUT after the token was rotated", async () => {
+    const { h2, created, delayed, release, e1 } = await setup();
+    try {
+      const rotated = await h2.bearer(
+        created.body?.token as string,
+        "POST",
+        `/subscriptions/${created.body?.id}/token`,
+      );
+      expect(rotated.status).toBe(200);
+      release();
+      const r = await delayed;
+      expect(r.status).toBe(401);
+      expect(r.body?.error).toBe("invalid_token");
+      expect(h2.gateway.store.getSubscription(created.body?.id as string)?.endpoint).toBe(e1);
+    } finally {
+      release();
+      await h2.close();
+    }
+  });
+
+  it("refuses a delayed bearer PUT after a signed cross-origin move", async () => {
+    const { h2, dev, created, delayed, release } = await setup();
+    try {
+      const moved = await h2.nip98(alice, "PUT", `/subscriptions/${created.body?.id}/endpoint`, {
+        endpoint: dev.endpoint,
+        keys: dev.keys,
+        vapid_public_key: h2.vapid.publicKey,
+      });
+      expect(moved.status).toBe(200);
+      release();
+      const r = await delayed;
+      expect(r.status).toBe(401);
+      expect(r.body?.error).toBe("origin_change_requires_nip98");
+      expect(h2.gateway.store.getSubscription(created.body?.id as string)?.endpoint).toBe(
+        dev.endpoint,
+      );
+    } finally {
+      release();
+      await h2.close();
+    }
+  });
+});

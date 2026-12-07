@@ -1,7 +1,8 @@
 /**
  * Read policy hook (GUIDE §2.1): `may_read(recipient | anonymous, event) → allow | deny`,
- * reproducing the attached relay's per-event policy. Missing, erroring, slow or
- * non-`allow` answers mean deny.
+ * reproducing the attached relay's per-event policy. Anything but `allow` denies. A failure
+ * to answer (timeout, crash) is reported as `error`: it denies now, but the event is not
+ * marked seen, so a later delivery of it is evaluated again.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -10,7 +11,7 @@ import type { MayReadMode } from "./config.ts";
 
 export const ANONYMOUS = "anonymous";
 export type Reader = string | typeof ANONYMOUS;
-export type Decision = "allow" | "deny";
+export type Decision = "allow" | "deny" | "error";
 
 export interface ReadPolicy {
   mayRead(who: Reader, event: NostrEvent): Promise<Decision>;
@@ -36,11 +37,11 @@ export const functionPolicy = (
     try {
       const r = await Promise.race([
         Promise.resolve(fn(who, event)),
-        new Promise<Decision>((resolve) => setTimeout(() => resolve("deny"), timeoutMs).unref()),
+        new Promise<Decision>((resolve) => setTimeout(() => resolve("error"), timeoutMs).unref()),
       ]);
-      return r === "allow" ? "allow" : "deny";
+      return r === "allow" || r === "error" ? r : "deny";
     } catch {
-      return "deny";
+      return "error";
     }
   },
   close: () => {},
@@ -72,7 +73,7 @@ export const commandPolicy = (command: string, timeoutMs = 1000): ReadPolicy => 
     c.on("exit", () => {
       child = undefined;
       for (const w of waiting.values()) {
-        w("deny");
+        w("error");
       }
       waiting.clear();
     });
@@ -88,7 +89,7 @@ export const commandPolicy = (command: string, timeoutMs = 1000): ReadPolicy => 
         const id = next++;
         const timer = setTimeout(() => {
           waiting.delete(id);
-          resolve("deny");
+          resolve("error");
         }, timeoutMs);
         timer.unref();
         waiting.set(id, (d) => {
@@ -100,7 +101,7 @@ export const commandPolicy = (command: string, timeoutMs = 1000): ReadPolicy => 
         } catch {
           waiting.delete(id);
           clearTimeout(timer);
-          resolve("deny");
+          resolve("error");
         }
       }),
     close: () => {

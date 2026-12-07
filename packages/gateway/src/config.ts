@@ -41,8 +41,13 @@ export interface GatewayConfig {
   logLevel: "debug" | "info" | "warn" | "error";
   /** Development and tests only: allow `http:` endpoints and private addresses. */
   allowInsecureEndpoints: boolean;
-  /** Development and tests only: allow private relay addresses. */
+  /**
+   * Operator exception for a colocated attached relay: allow `ws:` and private addresses for
+   * relay connections. Off by default (relays need `wss:` and a public address).
+   */
   allowPrivateRelays: boolean;
+  /** Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop. */
+  trustProxy: boolean;
   timing: GatewayTiming;
 }
 
@@ -162,6 +167,10 @@ export const makeConfig = (
   if (limits.max_body_bytes < 524288) {
     throw new Error("max_body_bytes should be at least 524288");
   }
+  // One aes128gcm record of rs 4096: padded plaintext + 16-byte tag must stay below rs.
+  if (limits.max_payload_bytes > 4079 || limits.max_payload_bytes < 256) {
+    throw new Error("max_payload_bytes must be between 256 and 4079");
+  }
   return {
     origin,
     apiPath: c.apiPath ?? "/v1",
@@ -184,8 +193,17 @@ export const makeConfig = (
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
     allowPrivateRelays: c.allowPrivateRelays ?? false,
+    trustProxy: c.trustProxy ?? false,
     timing,
   };
+};
+
+/** Pubkey hashes in logs are only as private as the salt: require a real one. */
+const logSalt = (v: string | undefined): string => {
+  if (!v || v.length < 16) {
+    throw new Error("LOG_SALT is required (at least 16 random characters)");
+  }
+  return v;
 };
 
 /** Reads the configuration from environment variables. */
@@ -220,9 +238,10 @@ export const loadConfig = (
     dbPath: env.DB_PATH ?? "nostr-push.sqlite",
     mayRead: parseMayRead(env.MAY_READ),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
-    logSalt: env.LOG_SALT ?? "",
+    logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",
     allowPrivateRelays: env.ALLOW_PRIVATE_RELAYS === "1",
+    trustProxy: env.TRUST_PROXY === "1",
   });
 };

@@ -32,7 +32,10 @@ export interface IntakeContext {
   relay: string;
   group: FilterGroup;
   conn: "anon" | "priv";
-  /** Whether this REQ owns the (sub, relay, group) checkpoint. */
+  /**
+   * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
+   * after a failed commit on the REQ, which keeps the checkpoint frozen.
+   */
   primary: boolean;
   phase: Phase;
   /** Frozen checkpoint T during catch-up. */
@@ -49,6 +52,7 @@ export type Outcome =
   | "muted"
   | "suppressed"
   | "stale"
+  | "expired"
   | "queued"
   | "coalesced";
 
@@ -99,7 +103,7 @@ export class Intake {
     store.tx(() => {
       store.markSeen(ctx.sub.id, eventId, ctx.receivedAt);
       if (ctx.phase === "live" && ctx.primary) {
-        store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, ctx.receivedAt);
+        store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, ctx.conn, ctx.receivedAt);
       }
     });
   }
@@ -136,7 +140,12 @@ export class Intake {
         }
       }
       if (!recipientMay) {
-        recipientMay = (await policy.mayRead(sub.pubkey, event)) === "allow";
+        const decision = await policy.mayRead(sub.pubkey, event);
+        if (decision === "error") {
+          // Transient: deny now without marking seen, so a later copy is evaluated again.
+          return "denied";
+        }
+        recipientMay = decision === "allow";
         anonymousReadable =
           recipientMay && !protectedEvent && (await policy.mayRead(ANONYMOUS, event)) === "allow";
       }
@@ -171,7 +180,7 @@ export class Intake {
           store.setGap(sub.id, Math.min(event.created_at, T - M), ctx.receivedAt);
         }
         if (ctx.phase === "live" && ctx.primary) {
-          store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.receivedAt);
+          store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.conn, ctx.receivedAt);
         }
       });
       return "stale";
@@ -217,8 +226,9 @@ export class Intake {
       return "suppressed";
     }
     if (category === "dm") {
-      // `dm` takes no sender filter; gift wraps hide the sender.
-      return undefined;
+      // `dm` takes no sender filter. A gift wrap hides its sender; a kind:4 DM shows it, so
+      // pubkey mutes (direct and public list) still apply there.
+      return event.kind === KIND.dm && this.#muted(sub, event) ? "muted" : undefined;
     }
     const from = fromFor(prefs, category);
     if (from === "none") {
@@ -258,16 +268,24 @@ export class Intake {
     eventId: string,
     category: Category,
     payload: EventPayload,
-  ): "queued" | "coalesced" {
+  ): "queued" | "coalesced" | "expired" {
     const { store, config } = this.#d;
-    const { sub } = ctx;
     const now = ctx.receivedAt;
     const { burstLimit, burstWindowSeconds } = config.timing;
     const cls = deliveryClass(category);
     return store.tx(() => {
+      // The lease, status and endpoint revision come from the live row, never from the
+      // watcher's snapshot: a renew, re-create or endpoint replacement may have changed them.
+      const sub = store.getSubscription(ctx.sub.id);
+      if (sub?.status !== "active" || sub.expires_at <= now) {
+        if (sub) {
+          store.markSeen(sub.id, eventId, now);
+        }
+        return "expired";
+      }
       store.markSeen(sub.id, eventId, now);
       if (ctx.phase === "live" && ctx.primary) {
-        store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, now);
+        store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.conn, now);
       }
       const storm = store.getStorm(sub.id);
       const inWindow = storm !== undefined && now < storm.window_start + burstWindowSeconds;

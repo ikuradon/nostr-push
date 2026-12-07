@@ -52,8 +52,12 @@ export interface CheckpointRow {
   sub_id: string;
   relay: string;
   grp: string;
+  /** Connection role that owns the checkpoint: `anon` or `priv`. */
+  conn: string;
   checkpoint: number;
 }
+
+export type ConnRole = "anon" | "priv";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -96,8 +100,9 @@ CREATE TABLE IF NOT EXISTS seen (
 );
 CREATE INDEX IF NOT EXISTS seen_at ON seen(seen_at);
 CREATE TABLE IF NOT EXISTS checkpoints (
-  sub_id TEXT NOT NULL, relay TEXT NOT NULL, grp TEXT NOT NULL, checkpoint INTEGER NOT NULL,
-  PRIMARY KEY (sub_id, relay, grp)
+  sub_id TEXT NOT NULL, relay TEXT NOT NULL, grp TEXT NOT NULL, conn TEXT NOT NULL,
+  checkpoint INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, relay, grp, conn)
 );
 CREATE TABLE IF NOT EXISTS gaps (
   sub_id TEXT PRIMARY KEY, from_ts INTEGER NOT NULL, until_ts INTEGER NOT NULL
@@ -358,21 +363,25 @@ export class Store {
     this.db.prepare("DELETE FROM seen WHERE seen_at < ?").run(before);
   }
 
-  getCheckpoint(subId: string, relay: string, grp: string): number | undefined {
+  /** Checkpoint of one REQ: (subscription, relay, filter group, connection role). */
+  getCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole): number | undefined {
     const r = this.db
-      .prepare("SELECT checkpoint FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ?")
-      .get(subId, relay, grp) as { checkpoint: number } | undefined;
+      .prepare(
+        "SELECT checkpoint FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ? AND conn = ?",
+      )
+      .get(subId, relay, grp, conn) as { checkpoint: number } | undefined;
     return r?.checkpoint;
   }
 
   /** Advances (never moves back) a checkpoint. */
-  advanceCheckpoint(subId: string, relay: string, grp: string, ts: number): void {
+  advanceCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
     this.db
       .prepare(
-        `INSERT INTO checkpoints (sub_id, relay, grp, checkpoint) VALUES (?,?,?,?)
-         ON CONFLICT(sub_id, relay, grp) DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
+        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint) VALUES (?,?,?,?,?)
+         ON CONFLICT(sub_id, relay, grp, conn)
+         DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
       )
-      .run(subId, relay, grp, ts);
+      .run(subId, relay, grp, conn, ts);
   }
 
   allCheckpoints(): CheckpointRow[] {
@@ -445,11 +454,46 @@ export class Store {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM queue").get() as { n: number }).n;
   }
 
+  /** An unbuilt coalesced wake is queued (its count is still accumulating in `storm`). */
   hasCoalesced(subId: string): boolean {
     return (
-      this.db.prepare("SELECT 1 FROM queue WHERE sub_id = ? AND kind = 'coalesced'").get(subId) !==
-      undefined
+      this.db
+        .prepare("SELECT 1 FROM queue WHERE sub_id = ? AND kind = 'coalesced' AND payload IS NULL")
+        .get(subId) !== undefined
     );
+  }
+
+  /**
+   * Moves the suppressed count into the queued wake atomically: the row keeps its payload
+   * (with `count`) through retries and restarts; later suppressions start a new row.
+   * Returns the payload, or `undefined` if there was nothing to send (row deleted).
+   */
+  buildCoalesced(
+    queueId: number,
+    subId: string,
+    build: (count: number) => string,
+  ): string | undefined {
+    return this.tx(() => {
+      const row = this.db.prepare("SELECT payload FROM queue WHERE id = ?").get(queueId) as
+        | { payload: string | null }
+        | undefined;
+      if (!row) {
+        return undefined;
+      }
+      if (row.payload !== null) {
+        return row.payload;
+      }
+      const storm = this.getStorm(subId);
+      const count = storm?.suppressed ?? 0;
+      if (count === 0) {
+        this.deleteQueue(queueId);
+        return undefined;
+      }
+      const payload = build(count);
+      this.db.prepare("UPDATE queue SET payload = ? WHERE id = ?").run(payload, queueId);
+      this.putStorm(subId, { ...(storm ?? { window_start: 0, sent: 0 }), suppressed: 0 });
+      return payload;
+    });
   }
 
   // --- storm ---------------------------------------------------------------------------

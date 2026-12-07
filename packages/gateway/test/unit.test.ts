@@ -11,14 +11,15 @@ import {
 import { sampleMetadata, TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { describe, expect, it } from "vitest";
-import { makeConfig } from "../src/config.ts";
+import { loadConfig, makeConfig } from "../src/config.ts";
 import { Store, type SubscriptionRow } from "../src/db.ts";
 import { Sender } from "../src/delivery/sender.ts";
+import { clientKey } from "../src/http/server.ts";
 import { Intake, type IntakeContext } from "../src/intake.ts";
 import { createLogger } from "../src/log.ts";
 import { Metrics } from "../src/metrics.ts";
 import { checkUrl, isPrivateAddress } from "../src/net.ts";
-import { commandPolicy, denyAll, pTagPolicy } from "../src/read-policy.ts";
+import { commandPolicy, denyAll, functionPolicy, pTagPolicy } from "../src/read-policy.ts";
 
 const NOW = 1_800_000_000;
 const A = TEST_PUBKEYS.alice;
@@ -105,7 +106,7 @@ describe("intake", () => {
     expect(await intake.process(ctx(), e)).toBe("queued");
     expect(await intake.process(ctx(), e)).toBe("duplicate");
     expect(store.queueDepth()).toBe(1);
-    expect(store.getCheckpoint("sub-1", "wss://relay.example.com/", "public")).toBe(NOW);
+    expect(store.getCheckpoint("sub-1", "wss://relay.example.com/", "public", "anon")).toBe(NOW);
   });
 
   it("marks baseline events seen without notifying", async () => {
@@ -369,6 +370,12 @@ describe("endpoint rules", () => {
       "::ffff:127.0.0.1",
       "0.0.0.0",
       "224.0.0.1",
+      "::7f00:1",
+      "100::1",
+      "2001::1",
+      "2001:db8::1",
+      "2002:7f00:1::",
+      "fec0::1",
     ]) {
       expect(isPrivateAddress(ip), ip).toBe(true);
     }
@@ -385,7 +392,7 @@ describe("endpoint rules", () => {
 });
 
 describe("read policy plugin", () => {
-  it("talks JSON lines and denies on errors", async () => {
+  it("talks JSON lines and reports failures as error (deny, not seen)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nostr-push-policy-"));
     const script = join(dir, "policy.mjs");
     writeFileSync(
@@ -404,8 +411,206 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     expect(await p.mayRead("anonymous", e)).toBe("deny");
     p.close();
     const missing = commandPolicy(join(dir, "does-not-exist"), 200);
-    expect(await missing.mayRead(A, e)).toBe("deny");
+    expect(await missing.mayRead(A, e)).toBe("error");
     missing.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("review round 1: intake", () => {
+  const intakeWith = (store: Store, policy: Parameters<typeof functionPolicy>[0]) =>
+    new Intake({
+      store,
+      config,
+      policy: functionPolicy(policy, 100),
+      anonymousLookup: async () => false,
+      metrics: new Metrics(),
+      logger: createLogger({ sink: () => {} }),
+      onQueued: () => {},
+      now: () => NOW,
+    });
+
+  it("applies pubkey mutes to kind-4 DMs", async () => {
+    const { intake, ctx } = setup(
+      subRow({
+        preferences: fillPreferences(
+          { categories: ["dm"], mutes: { pubkeys: [TEST_PUBKEYS.bob] } },
+          sampleMetadata.preferences,
+        ),
+      }),
+    );
+    const dm = ev(TEST_SECRET_KEYS.bob, 4, [["p", A]], NOW, "ciphertext?iv=x");
+    expect(await intake.process(ctx({ group: "dm", conn: "priv" }), dm)).toBe("muted");
+  });
+
+  it("does not mark an event seen when the read policy fails transiently", async () => {
+    const { store, ctx } = setup();
+    const restricted = ev(TEST_SECRET_KEYS.bob, 1, [["p", A]], NOW, "secret");
+    const failing = intakeWith(store, () => {
+      throw new Error("policy backend down");
+    });
+    expect(await failing.process(ctx({ conn: "priv" }), restricted)).toBe("denied");
+    expect(store.isSeen("sub-1", restricted.id)).toBe(false);
+    const slow = intakeWith(store, () => new Promise(() => {}));
+    expect(await slow.process(ctx({ conn: "priv" }), restricted)).toBe("denied");
+    expect(store.isSeen("sub-1", restricted.id)).toBe(false);
+    // Once the policy answers, the same event is evaluated again and delivered.
+    const ok = intakeWith(store, () => "allow");
+    expect(await ok.process(ctx({ conn: "priv" }), restricted)).toBe("queued");
+    // A definite deny is final.
+    const denied = ev(TEST_SECRET_KEYS.bob, 1, [["p", A]], NOW, "other");
+    expect(await intakeWith(store, () => "deny").process(ctx({ conn: "priv" }), denied)).toBe(
+      "denied",
+    );
+    expect(store.isSeen("sub-1", denied.id)).toBe(true);
+  });
+
+  it("commits against the live lease, not the watcher's snapshot", async () => {
+    const { store, intake, ctx } = setup(subRow({ expires_at: NOW + 60 }));
+    const stale = ctx();
+    // Renewed after the snapshot was taken, then the original expiry passes.
+    store.updateSubscription("sub-1", { expires_at: NOW + 86400 });
+    const later = { ...stale, sub: { ...stale.sub, expires_at: NOW - 1 } };
+    expect(await intake.process(later, ev(TEST_SECRET_KEYS.bob, 1, [["p", A]]))).toBe("queued");
+    // Deleted after the snapshot: nothing is queued.
+    store.deleteSubscription("sub-1");
+    store.insertSubscription(subRow({ id: "sub-2" }));
+    expect(await intake.process(stale, ev(TEST_SECRET_KEYS.bob, 1, [["p", A]], NOW, "x"))).toBe(
+      "expired",
+    );
+    expect(store.queueDepth()).toBe(0);
+  });
+});
+
+describe("review round 1: sender", () => {
+  const deps = (store: Store, transport: ConstructorParameters<typeof Sender>[0]["transport"]) => {
+    let now = NOW;
+    return {
+      clock: { advance: (s: number) => (now += s) },
+      sender: new Sender({
+        store,
+        config,
+        logger: createLogger({ sink: () => {} }),
+        metrics: new Metrics(),
+        now: () => now,
+        onGone: () => {},
+        transport,
+        concurrency: 8,
+        perHost: 2,
+      }),
+    };
+  };
+  const enqueue = (store: Store, sub: SubscriptionRow, kind: "event" | "coalesced" = "event") =>
+    store.enqueue({
+      sub_id: sub.id,
+      endpoint_rev: sub.endpoint_rev,
+      payload:
+        kind === "event"
+          ? JSON.stringify({
+              v: 1,
+              to: A,
+              sub: sub.id,
+              id: "a".repeat(64),
+              kind: 1,
+              category: "reply",
+            })
+          : null,
+      kind,
+      category: kind === "event" ? "reply" : null,
+      ttl: 86400,
+      urgency: "normal",
+      deadline: NOW + 86400,
+      next_at: NOW,
+      created_at: NOW,
+    });
+
+  it("keeps the coalesced count through a failed send and later suppressions", async () => {
+    const store = new Store(":memory:");
+    const sub = subRow();
+    store.insertSubscription(sub);
+    store.putStorm(sub.id, { window_start: NOW - 30, sent: 10, suppressed: 3 });
+    enqueue(store, sub, "coalesced");
+    const statuses = [500, 201];
+    const { sender, clock } = deps(store, async () => ({ status: statuses.shift() ?? 201 }));
+    sender.start();
+    await new Promise((r) => setTimeout(r, 60));
+    await sender.stop();
+    const row = store.dueQueue(NOW + 86400, 10, [])[0];
+    expect(JSON.parse(row?.payload ?? "{}")).toMatchObject({ count: 3 });
+    expect(store.getStorm(sub.id)?.suppressed).toBe(0);
+    // New suppressions during the retry wait start a separate wake; the built one keeps 3.
+    store.putStorm(sub.id, { window_start: NOW - 30, sent: 10, suppressed: 2 });
+    expect(store.hasCoalesced(sub.id)).toBe(false);
+    clock.advance(3600);
+    sender.start();
+    await new Promise((r) => setTimeout(r, 60));
+    await sender.stop();
+    expect(store.queueDepth()).toBe(0);
+    expect(statuses).toHaveLength(0);
+  });
+
+  it("does not let one slow push host stall another", async () => {
+    const store = new Store(":memory:");
+    const slow = subRow({ id: "slow", endpoint: "https://web.push.apple.com/send/slow" });
+    const fast = subRow({ id: "fast", endpoint: "https://bridge.example.org/v1/x" });
+    store.insertSubscription(slow);
+    store.insertSubscription(fast);
+    for (let i = 0; i < 6; i++) {
+      enqueue(store, slow);
+    }
+    enqueue(store, fast);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const hosts: string[] = [];
+    const { sender } = deps(store, async (endpoint) => {
+      const host = new URL(endpoint).host;
+      hosts.push(host);
+      if (host === "web.push.apple.com") {
+        await gate;
+      }
+      return { status: 201 };
+    });
+    sender.start();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(hosts.filter((h) => h === "bridge.example.org")).toHaveLength(1);
+    expect(sender.inFlightHosts().get("web.push.apple.com")).toBe(2);
+    release();
+    await new Promise((r) => setTimeout(r, 150));
+    await sender.stop();
+    expect(store.queueDepth()).toBe(0);
+  });
+});
+
+describe("review round 1: http and config", () => {
+  it("rate-limits IPv6 clients by /64 and IPv4-mapped as IPv4", () => {
+    expect(clientKey("2001:db8:1:2:3:4:5:6")).toBe(clientKey("2001:db8:1:2:ffff::1"));
+    expect(clientKey("2001:db8:1:2::1")).not.toBe(clientKey("2001:db8:1:3::1"));
+    expect(clientKey("::ffff:192.0.2.1")).toBe("192.0.2.1");
+    expect(clientKey("192.0.2.1")).toBe("192.0.2.1");
+  });
+
+  it("validates payload limits and requires a log salt", () => {
+    const base = {
+      origin: "https://push.example.com",
+      secretKey: TEST_SECRET_KEYS.gateway,
+      vapid: { ...vapid, subject: "mailto:admin@example.com" },
+      attachedRelays: ["wss://relay.example.com"],
+    };
+    expect(() => makeConfig({ ...base, limits: { max_payload_bytes: 4080 } })).toThrow();
+    expect(() => makeConfig({ ...base, limits: { max_payload_bytes: 255 } })).toThrow();
+    const env = {
+      GATEWAY_ORIGIN: "https://push.example.com",
+      GATEWAY_SECRET_KEY: Buffer.from(TEST_SECRET_KEYS.gateway).toString("hex"),
+      VAPID_PUBLIC_KEY: vapid.publicKey,
+      VAPID_PRIVATE_KEY: vapid.privateKey,
+      VAPID_SUBJECT: "mailto:admin@example.com",
+      ATTACHED_RELAYS: "wss://relay.example.com",
+    };
+    expect(() => loadConfig(env)).toThrow(/LOG_SALT/);
+    expect(() => loadConfig({ ...env, LOG_SALT: "short" })).toThrow(/LOG_SALT/);
+    const ok = loadConfig({ ...env, LOG_SALT: "x".repeat(32), TRUST_PROXY: "1" });
+    expect(ok.trustProxy).toBe(true);
   });
 });

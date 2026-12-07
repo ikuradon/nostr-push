@@ -26,8 +26,15 @@ for (const [net, prefix] of [
   blocked.addSubnet(net, prefix, "ipv4");
 }
 for (const [net, prefix] of [
-  ["::", 128],
+  // Unspecified, loopback and the deprecated IPv4-compatible block.
+  ["::", 96],
   ["::1", 128],
+  // Discard-only, Teredo, 6to4 (both embed or reach IPv4 addresses), documentation.
+  ["100::", 64],
+  ["2001::", 32],
+  ["2001:db8::", 32],
+  ["2002::", 16],
+  ["fec0::", 10],
   ["fc00::", 7],
   ["fe80::", 10],
   ["ff00::", 8],
@@ -80,6 +87,39 @@ export const checkUrl = (raw: string, policy: NetPolicy, scheme = "https:"): URL
   return u;
 };
 
+export type LookupFn = (
+  hostname: string,
+  options: object,
+  cb: (err: Error | null, address: string | LookupAddress[], family?: number) => void,
+) => void;
+
+/**
+ * A `lookup` for sockets that resolves, refuses private addresses (unless allowed) and makes
+ * the socket connect to the address that was checked.
+ */
+export const checkedLookup =
+  (allowPrivate: boolean): LookupFn =>
+  (hostname, options, cb) => {
+    dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
+      if (err) {
+        cb(err, "");
+        return;
+      }
+      const list = addresses as LookupAddress[];
+      const ok = allowPrivate ? list : list.filter((a) => !isPrivateAddress(a.address));
+      const first = ok[0];
+      if (!first) {
+        cb(new EndpointRefused("no public address"), "");
+        return;
+      }
+      if ((options as { all?: boolean }).all) {
+        cb(null, [first]);
+      } else {
+        cb(null, first.address, first.family);
+      }
+    });
+  };
+
 export interface HttpResponse {
   status: number;
   headers: http.IncomingHttpHeaders;
@@ -109,30 +149,7 @@ export const safeRequest = (
       reject(e);
       return;
     }
-    const lookup = (
-      hostname: string,
-      options: object,
-      cb: (err: Error | null, address: string | LookupAddress[], family?: number) => void,
-    ) => {
-      dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
-        if (err) {
-          cb(err, "");
-          return;
-        }
-        const list = addresses as LookupAddress[];
-        const ok = policy.allowInsecure ? list : list.filter((a) => !isPrivateAddress(a.address));
-        const first = ok[0];
-        if (!first) {
-          cb(new EndpointRefused("no public address"), "");
-          return;
-        }
-        if ((options as { all?: boolean }).all) {
-          cb(null, [first]);
-        } else {
-          cb(null, first.address, first.family);
-        }
-      });
-    };
+    const lookup = checkedLookup(policy.allowInsecure);
     const mod = u.protocol === "https:" ? https : http;
     const req = mod.request(
       u,

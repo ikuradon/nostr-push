@@ -1,0 +1,59 @@
+/** Issue #12: VAPID key normalisation and the example push origins. */
+import { readFileSync } from "node:fs";
+import { matchPushOrigin, type PushOrigin } from "@nostr-push/protocol";
+import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { generateVapidKeys } from "@nostr-push/protocol/webpush";
+import { describe, expect, it } from "vitest";
+import { makeConfig } from "../src/config.ts";
+import { Gateway } from "../src/gateway.ts";
+
+const vapid = await generateVapidKeys();
+const base = {
+  origin: "https://push.example.com",
+  secretKey: TEST_SECRET_KEYS.gateway,
+  attachedRelays: ["wss://relay.example.com"],
+};
+const pad = (s: string) => s + "=".repeat((4 - (s.length % 4)) % 4);
+
+describe("VAPID keys", () => {
+  it("accepts padded keys and stores and publishes them unpadded", () => {
+    expect(pad(vapid.publicKey)).not.toBe(vapid.publicKey);
+    const config = makeConfig({
+      ...base,
+      vapid: {
+        publicKey: pad(vapid.publicKey),
+        privateKey: pad(vapid.privateKey),
+        subject: "mailto:admin@example.com",
+      },
+    });
+    expect(config.vapid.publicKey).toBe(vapid.publicKey);
+    expect(config.vapid.privateKey).toBe(vapid.privateKey);
+    const gateway = new Gateway(config);
+    try {
+      expect(gateway.metadata().vapid_public_key).toBe(vapid.publicKey);
+    } finally {
+      gateway.store.close();
+    }
+  });
+
+  it("rejects standard base64 with a clear message", () => {
+    // Standard base64 (`+` and `/`) is not the wire alphabet.
+    const standard = `+/${vapid.publicKey.slice(2)}`;
+    expect(() =>
+      makeConfig({
+        ...base,
+        vapid: { ...vapid, publicKey: standard, subject: "mailto:admin@example.com" },
+      }),
+    ).toThrow(/VAPID public key must be base64url/);
+  });
+});
+
+describe(".env.example", () => {
+  it("PUSH_ORIGINS parses and accepts Chromium endpoints", () => {
+    const text = readFileSync(new URL("../.env.example", import.meta.url), "utf8");
+    const line = text.split("\n").find((l) => l.startsWith("PUSH_ORIGINS="));
+    const origins = JSON.parse(line?.slice("PUSH_ORIGINS=".length) ?? "") as PushOrigin[];
+    expect(matchPushOrigin("https://jmt17.google.com/fcm/send/x", origins)).toBeDefined();
+    expect(matchPushOrigin("https://fcm.googleapis.com/fcm/send/x", origins)).toBeDefined();
+  });
+});

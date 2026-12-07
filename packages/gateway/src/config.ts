@@ -9,6 +9,7 @@ import {
   type PushOrigin,
 } from "@nostr-push/protocol";
 import { checkDialUrl, RelayRefused } from "./relay/connection.ts";
+import { LIMIT_FIELDS, LIMIT_RANGES, type LimitField, type LimitValues } from "./relay/planner.ts";
 
 export type MayReadMode =
   | { type: "deny" }
@@ -59,7 +60,36 @@ export interface GatewayConfig {
   /** Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop. */
   trustProxy: boolean;
   timing: GatewayTiming;
+  reqPlanning: ReqPlanning;
 }
+
+/** How REQs are merged and split per relay (`relay/planner.ts`). */
+export interface ReqPlanning {
+  /** Window in which REQ changes are collected before they are sent (ms; 0: at once). */
+  batchWindowMs: number;
+  /** Distinct pubkeys per filter. */
+  maxPubkeysPerFilter: number;
+  /** Concurrent anonymous-read lookups per relay (further ones wait in a queue). */
+  maxConcurrentLookups: number;
+  /** Fetch each attached relay's NIP-11 document for its `limitation`. */
+  nip11: boolean;
+  /** NIP-11 fetch timeout (ms). */
+  relayInfoTimeoutMs: number;
+  /**
+   * Operator limits with NIP-11 field names: `*` (fallback for every relay, below NIP-11) and
+   * per attached relay (normalized URL; above NIP-11).
+   */
+  limits: Record<string, LimitValues>;
+}
+
+export const DEFAULT_REQ_PLANNING: ReqPlanning = {
+  batchWindowMs: 250,
+  maxPubkeysPerFilter: 100,
+  maxConcurrentLookups: 4,
+  nip11: true,
+  relayInfoTimeoutMs: 5000,
+  limits: {},
+};
 
 export interface GatewayTiming {
   /** Clock margin M (seconds). */
@@ -129,6 +159,16 @@ const int = (v: string | undefined, fallback: number): number => {
     throw new Error(`invalid integer ${v}`);
   }
   return n;
+};
+
+const flag = (name: string, v: string | undefined, fallback: boolean): boolean => {
+  if (v === undefined || v === "") {
+    return fallback;
+  }
+  if (v !== "0" && v !== "1") {
+    throw new Error(`${name} must be 0 or 1`);
+  }
+  return v === "1";
 };
 
 const parseMayRead = (v: string | undefined): MayReadMode => {
@@ -202,6 +242,82 @@ const parseDialUrls = (v: string | undefined): Record<string, string> => {
   return parsed as Record<string, string>;
 };
 
+/**
+ * Validates operator relay limits: keys `*` or an attached relay (normalized), values objects
+ * of NIP-11 limitation fields with integers in `LIMIT_RANGES`.
+ */
+const relayLimits = (
+  raw: Record<string, unknown>,
+  attached: readonly string[],
+): Record<string, LimitValues> => {
+  const out: Record<string, LimitValues> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    let key: string | undefined = k;
+    if (k !== "*") {
+      try {
+        key = normalizeRelayUrl(k);
+      } catch {
+        key = undefined;
+      }
+      if (key === undefined || !attached.includes(key)) {
+        throw new Error("RELAY_LIMITS: a key is neither * nor one of ATTACHED_RELAYS");
+      }
+    }
+    if (key in out) {
+      throw new Error(`RELAY_LIMITS: ${key} is listed twice`);
+    }
+    if (typeof v !== "object" || v === null || Array.isArray(v)) {
+      throw new Error(`RELAY_LIMITS: the value for ${key} must be an object`);
+    }
+    const values: LimitValues = {};
+    for (const [f, n] of Object.entries(v)) {
+      if (!(LIMIT_FIELDS as readonly string[]).includes(f)) {
+        throw new Error(`RELAY_LIMITS: unknown field ${f} for ${key}`);
+      }
+      const [lo, hi] = LIMIT_RANGES[f as LimitField];
+      if (typeof n !== "number" || !Number.isSafeInteger(n) || n < lo || n > hi) {
+        throw new Error(`RELAY_LIMITS: ${f} for ${key} must be an integer from ${lo} to ${hi}`);
+      }
+      values[f as LimitField] = n;
+    }
+    out[key] = values;
+  }
+  return out;
+};
+
+const parseRelayLimits = (v: string | undefined): Record<string, unknown> => {
+  if (!v) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(v);
+  } catch {
+    parsed = undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("RELAY_LIMITS must be a JSON object of * or attached relay URL → limits");
+  }
+  return parsed as Record<string, unknown>;
+};
+
+const reqPlanning = (
+  c: Partial<Omit<ReqPlanning, "limits">> & { limits?: Record<string, unknown> },
+  attached: readonly string[],
+): ReqPlanning => {
+  const p = { ...DEFAULT_REQ_PLANNING, ...c };
+  const check = (name: string, v: number, lo: number, hi: number) => {
+    if (!Number.isSafeInteger(v) || v < lo || v > hi) {
+      throw new Error(`${name} must be an integer from ${lo} to ${hi}`);
+    }
+  };
+  check("REQ_BATCH_WINDOW_MS", p.batchWindowMs, 0, 60000);
+  check("REQ_MAX_PUBKEYS_PER_FILTER", p.maxPubkeysPerFilter, 1, 10000);
+  check("ANON_LOOKUP_CONCURRENCY", p.maxConcurrentLookups, 1, 1000);
+  check("relayInfoTimeoutMs", p.relayInfoTimeoutMs, 1, 60000);
+  return { ...p, limits: relayLimits(c.limits ?? {}, attached) };
+};
+
 /** Decodes a VAPID key given as base64url (`=` padding tolerated). */
 const vapidKeyBytes = (key: string, which: "public" | "private"): Uint8Array => {
   try {
@@ -213,9 +329,11 @@ const vapidKeyBytes = (key: string, which: "public" | "private"): Uint8Array => 
   }
 };
 
-export interface ConfigInput extends Partial<Omit<GatewayConfig, "timing" | "limits">> {
+export interface ConfigInput
+  extends Partial<Omit<GatewayConfig, "timing" | "limits" | "reqPlanning">> {
   timing?: Partial<GatewayTiming>;
   limits?: Partial<GatewayLimits>;
+  reqPlanning?: Partial<Omit<ReqPlanning, "limits">> & { limits?: Record<string, unknown> };
 }
 
 /** Builds a config from explicit values (tests, embedding). */
@@ -251,6 +369,7 @@ export const makeConfig = (
   const attachedRelays = c.attachedRelays.map((u) => normalizeRelayUrl(u));
   const relayDialUrls = dialUrls(c.relayDialUrls ?? {}, attachedRelays);
   const timing = { ...DEFAULT_TIMING, ...c.timing };
+  const planning = reqPlanning(c.reqPlanning ?? {}, attachedRelays);
   const limits = { ...DEFAULT_LIMITS, ...c.limits };
   if (limits.max_body_bytes < 524288) {
     throw new Error("max_body_bytes should be at least 524288");
@@ -284,6 +403,7 @@ export const makeConfig = (
     relayDialUrls,
     trustProxy: c.trustProxy ?? false,
     timing,
+    reqPlanning: planning,
   };
 };
 
@@ -333,5 +453,18 @@ export const loadConfig = (
     allowPrivateRelays: env.ALLOW_PRIVATE_RELAYS === "1",
     relayDialUrls: parseDialUrls(env.RELAY_DIAL_URLS),
     trustProxy: env.TRUST_PROXY === "1",
+    reqPlanning: {
+      batchWindowMs: int(env.REQ_BATCH_WINDOW_MS, DEFAULT_REQ_PLANNING.batchWindowMs),
+      maxPubkeysPerFilter: int(
+        env.REQ_MAX_PUBKEYS_PER_FILTER,
+        DEFAULT_REQ_PLANNING.maxPubkeysPerFilter,
+      ),
+      maxConcurrentLookups: int(
+        env.ANON_LOOKUP_CONCURRENCY,
+        DEFAULT_REQ_PLANNING.maxConcurrentLookups,
+      ),
+      nip11: flag("RELAY_NIP11", env.RELAY_NIP11, true),
+      limits: parseRelayLimits(env.RELAY_LIMITS),
+    },
   });
 };

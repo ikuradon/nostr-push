@@ -130,6 +130,12 @@ export const createHarness = async (): Promise<Harness> => {
           senderPollMs: 20,
           ...over.timing,
         },
+        reqPlanning: {
+          // Synchronous REQ sends as before batching; batching tests set a window, and the
+          // whole suite can run with one (TEST_REQ_BATCH_WINDOW_MS).
+          batchWindowMs: Number(process.env.TEST_REQ_BATCH_WINDOW_MS ?? 0),
+          ...over.reqPlanning,
+        },
       });
       const gw = new Gateway(config, {
         logger: createLogger({ level: "debug", sink: (l) => logs.push(l) }),
@@ -201,6 +207,50 @@ export const createHarness = async (): Promise<Harness> => {
   };
   return h;
 };
+
+/** Wire REQ ids per connection (`ra:` anonymous, `rp:` privileged). */
+export const isWireOf = (subId: string, conn: "anon" | "priv"): boolean =>
+  subId.startsWith(conn === "anon" ? "ra:" : "rp:");
+
+/**
+ * Whether a wire REQ's filters carry `pubkey`'s logical REQ for `group` (DM kinds include
+ * 1059, public kinds do not): wires are found by their filters, not by subscription ids.
+ */
+export const carries = (
+  filters: Record<string, unknown>[],
+  pubkey: string,
+  group: "public" | "dm",
+): boolean =>
+  filters.some(
+    (f) =>
+      ((f["#p"] as string[] | undefined) ?? []).includes(pubkey) &&
+      ((f.kinds as number[] | undefined) ?? []).includes(1059) === (group === "dm"),
+  );
+
+/** The relay's received REQs that carry `pubkey`'s logical REQ (group, connection). */
+export const wireReqs = (
+  relay: TestRelay,
+  pubkey: string,
+  group: "public" | "dm",
+  conn: "anon" | "priv",
+  from = 0,
+): { subId: string; filters: Record<string, unknown>[] }[] =>
+  relay.reqs
+    .slice(from)
+    .filter((r) => isWireOf(r.subId, conn) && carries(r.filters, pubkey, group));
+
+/** Sends `CLOSED` for the open wires that carry `pubkey`'s logical REQ (group, connection). */
+export const closeWires = (
+  relay: TestRelay,
+  pubkey: string,
+  group: "public" | "dm",
+  conn: "anon" | "priv",
+  message: string,
+): number =>
+  relay.closeSubsWhere(
+    (id, filters) => isWireOf(id, conn) && carries(filters, pubkey, group),
+    message,
+  );
 
 export const note = (
   sk: Uint8Array,

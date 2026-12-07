@@ -344,6 +344,27 @@ export class Gateway {
         labels: { relay: w.url },
         value: h.pendingReqs,
       });
+      const p = w.planning();
+      for (const c of ["anon", "priv"] as const) {
+        gauges.push({
+          name: "nostr_push_relay_wire_reqs",
+          labels: { relay: w.url, conn: c },
+          value: p.wires[c],
+          help: "Open wire REQs (merged per-subscription REQs) per connection",
+        });
+      }
+      gauges.push({
+        name: "nostr_push_relay_unplaced_reqs",
+        labels: { relay: w.url },
+        value: p.unplaced,
+        help: "Per-subscription REQs waiting for room under the relay's subscription limit",
+      });
+      gauges.push({
+        name: "nostr_push_relay_queued_lookups",
+        labels: { relay: w.url },
+        value: p.queuedLookups,
+        help: "Anonymous-read lookups waiting for a free subscription slot",
+      });
     }
     const active = new Set(this.store.listSubscriptions("active").map((s) => s.id));
     // One cursor per REQ: where it would resume now. The privileged REQ on a relay that has

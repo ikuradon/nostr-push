@@ -46,6 +46,8 @@ export interface ConnectionHandlers {
   onEvent(subId: string, event: unknown): void;
   onEose(subId: string): void;
   onClosed(subId: string, message: string): void;
+  /** A `NOTICE` (relay text; withheld for a dialed relay). Never log it. */
+  onNotice?(message: string): void;
   onDisconnect(): void;
 }
 
@@ -344,6 +346,11 @@ export class RelayConnection {
       case "CLOSED":
         if (typeof a === "string") {
           this.#handlers.onClosed(a, this.#relayText(typeof b === "string" ? b : ""));
+        }
+        break;
+      case "NOTICE":
+        if (typeof a === "string") {
+          this.#handlers.onNotice?.(this.#relayText(a));
         }
         break;
       case "AUTH":

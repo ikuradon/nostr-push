@@ -17,7 +17,7 @@ A subscription's watch set is the union of:
 Advice:
 
 - When the watch set changes, subscribe to new relays before retiring old ones.
-- Per relay, one REQ per filter group, for example `{"kinds":[1,6,7,16,1111,30023],"#p":["<user>"]}` and, on DM relays, `{"kinds":[1059,4],"#p":["<user>"]}`. Merging many users into one REQ is a later optimisation.
+- Per relay, one logical REQ per filter group, for example `{"kinds":[1,6,7,16,1111,30023],"#p":["<user>"]}` and, on DM relays, `{"kinds":[1059,4],"#p":["<user>"]}`. Relays cap the subscriptions per connection, so merge logical REQs with the same kinds into fewer wire REQs and split them under the relay's limits, keeping every logical REQ's own checkpoint and coverage (§1.13).
 - Never translate sender filters into `authors` for `kind:1059` or `kind:9735`: the outer author is not the sender.
 - A REQ with neither `EOSE` nor `CLOSED` within about 15 s has failed; retry it. An open socket does not prove a live subscription.
 - Never answer an `AUTH` challenge on an external relay. Track diagnostics per (relay, filter group): `public`, `dm`, `callback`. Mark a group `auth-required` only on a `CLOSED` with prefix `auth-required:` for its REQ, or on an `AUTH` challenge left unanswered (external) or failed, while no event of that group has arrived since. A successfully authenticated attached connection whose DM REQ reached `EOSE` with no events is `quiet`, not `auth-required`. Many relays answer an unauthenticated `kind:1059` REQ with an empty `EOSE`: that is `unverified` and must not count as coverage.
@@ -150,6 +150,18 @@ Avoid rotating. When needed: publish the new key, list the old one in `retiring_
 ### 1.12 Logging
 
 No event content, previews, payloads, decrypted private mutes, tokens or full endpoints. Pubkeys as salted hashes.
+
+### 1.13 REQ batching
+
+Non-normative; the reference gateway's approach, after the `batch()` and `chunk()` REQ operators of rx-nostr. Nothing here changes the wire protocol.
+
+- **Logical and wire REQs.** Keep the per-subscription REQ of §1.1 as the unit of state (checkpoint, phase, coverage, diagnostics) and send it inside a wire REQ. Logical REQs with the same kinds share a filter: `#p` merged, `since` the smallest of theirs. A wire REQ carries one filter group. Put nothing in a filter but `kinds`, `#p` and `since`: mutes, words, follows and the read policy stay local, so merging users never puts one user's settings in a filter sent for another.
+- **Local cutoff.** Give an event to a logical REQ only if it matches that REQ's own filter: kind, a `p` tag for its user, and `created_at` at or after its own `since`, before and after `EOSE`. A logical REQ then sees exactly what its own REQ would have returned, so an older neighbour's `since` never feeds it events below its checkpoint less the margin (which §1.4 would drop as stale and report as a `gap`).
+- **Coverage.** An `EOSE` covers only the logical REQs its wire carried. A `CLOSED`, a timeout or a failed commit affects each carried logical REQ with its own backoff.
+- **Limits.** Take per relay, per field: an operator override, else NIP-11 `limitation` (`max_subscriptions`, `max_filters`, `max_limit`, `default_limit`, `max_message_length`), else an operator fallback, else conservative defaults. Keep room for liveness probes and anonymous reads by id under `max_subscriptions`. Do not wait for NIP-11 before subscribing. Relays that refuse past an undeclared subscription limit (with `CLOSED` or, as strfry does, a `NOTICE`) can be learned from, once per burst, for the connection's lifetime.
+- **Stability.** Collect changes for a short window before sending. Send new logical REQs in new wire REQs and leave open ones alone; rebuild a wire REQ only when the subscription budget is short (and the rebuild really places a waiting logical REQ), when removed or replaced entries dominate, when the relay truncated its answer, or when the limits changed. `CLOSE` retired wire REQs before sending their replacements. Use a fresh wire id for every send.
+- **Moving a logical REQ** to another wire REQ creates no `gap` and no new baseline: before its `EOSE`, it keeps its state (checkpoint, phase, boundary, send time); after it, it is sent again from its own checkpoint.
+- **Truncation.** A relay may cap results per filter or per REQ (`max_limit`, `default_limit`) and drop the older ones silently. Count what each wire REQ returned before `EOSE`; at the cap, a merged wire REQ (several users, or one user with several kinds sets) covers nobody and its logical REQs are split into smaller wire REQs, at worst two halves; if not even two fit, report their catch-up windows as `gap`. A cap that becomes known only later (NIP-11 answering after the replay) reports the windows the same way, so keep a merged replay's counts and members until the relay information has answered, even if the wire REQ was retired meanwhile. Only logical REQs the subscription's coverage needs report a `gap`: the anonymous public REQ of a subscription whose public kinds the privileged REQ covers adds readability only.
 
 ## 2. Relay operators
 

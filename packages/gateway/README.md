@@ -23,13 +23,14 @@ node --env-file=.env packages/gateway/dist/main.js
   (`PRAGMA user_version`; see `#migrate`).
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
-  for mixed-ACL kinds) and one **anonymous** connection for public kinds. One REQ per
-  (subscription, filter group, connection). An event is anonymously readable only if it came on
+  for mixed-ACL kinds) and one **anonymous** connection for public kinds. One logical REQ per
+  (subscription, filter group, connection), carried in merged wire REQs (see **REQ batching**
+  below). An event is anonymously readable only if it came on
   the anonymous connection or an anonymous read by id on the anonymous socket finds it;
   otherwise previews are omitted. Relays must be `wss:` on public addresses (checked on the
   resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
   probes have a deadline; a missed one reconnects the socket (half-open detection), while a
-  `CLOSED` answer counts as alive. Each REQ attempt gets a fresh wire id; failed REQs retry
+  `CLOSED` answer counts as alive. Each wire REQ gets a fresh wire id; failed REQs retry
   with backoff (`reqTimeout · 2^n`, at most 10 minutes; reset on reconnect). NIP-42 follows
   rx-nostr: REQs are sent at once, an AUTH challenge is answered whenever it arrives, and the
   privileged REQs are re-sent after its `OK`. A relay that re-challenges and never answers
@@ -58,7 +59,8 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
-  REQs, cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth and
+  REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
+  cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth and
   counters. Rate limits key IPv6 clients by /64; `TRUST_PROXY=1` takes the last
   `X-Forwarded-For` hop.
 - **Logs** carry only whitelisted fields: no event content, previews, payloads, tokens or
@@ -66,6 +68,48 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
   against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
   5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules.
+
+## REQ batching
+
+Relays cap subscriptions per connection (strfry's default is 20; some operators set more), so
+the gateway does not open one REQ per subscription. It follows the `batch()`/`chunk()` model of
+rx-nostr (GUIDE §1.13):
+
+- Changes are collected for `REQ_BATCH_WINDOW_MS` (default 250; 0 sends at once). Logical REQs
+  with the same kinds share a filter (`#p` merged, at most `REQ_MAX_PUBKEYS_PER_FILTER`
+  pubkeys, default 100; `since` the smallest); filters are packed into wire REQs under the
+  relay's `max_filters` and `max_message_length`, one filter group per wire. Filters carry
+  only `kinds`, `#p` and `since`. Each event goes only to the subscriptions whose own filter it
+  matches (kind, `p` tag, and `created_at` at or after their own `since`), and an `EOSE`
+  covers only the subscriptions of its wire, so checkpoints, gaps and diagnostics stay per
+  subscription.
+- Limits per relay and field: `RELAY_LIMITS` for that relay, else the relay's NIP-11
+  `limitation` (fetched at start and on a reconnect after an hour, under the same network
+  rules as the socket; `RELAY_NIP11=0` turns it off), else `RELAY_LIMITS["*"]`, else
+  `max_subscriptions` 20, `max_filters` 10, a result cap of 100 and `max_message_length`
+  65536. Subscribing never waits for NIP-11. The privileged connection keeps one subscription
+  for the liveness probe, the anonymous one also `ANON_LOOKUP_CONCURRENCY` (default 4, fewer
+  under a low limit) for anonymous reads by id, which queue beyond that. A relay that refuses
+  REQs past an undeclared limit with text naming it (`CLOSED`, or strfry's `NOTICE "too many
+  concurrent REQs"`) has its limit learned for the connection's lifetime. A dialed relay's
+  text is withheld, so set `RELAY_LIMITS` for it. An effective `max_subscriptions` of 2 or
+  less leaves no room for a wire REQ besides the probe and lookups and is not supported.
+- New subscriptions go into new wire REQs; open ones are rebuilt only when the budget is
+  short (the wires with the fewest live subscriptions first, and only if that places a waiting
+  subscription), when removed entries dominate, when the relay truncated a merged answer
+  (results before `EOSE` reached the cap: it is split, in halves if the cap learned so far
+  needs more room than there is, or, if not even two wires fit, the catch-up windows are
+  reported as `gap`; a cap NIP-11 declares only after the replay reports the windows of the
+  merged replays it would have cut, even ones retired meanwhile), or when NIP-11 lowered a
+  limit. A REQ the subscription's coverage does not need (the anonymous public one when the
+  privileged one covers every public kind) reports no truncation `gap`. A wire of one user with several kinds
+  sets counts as merged. Retired wires are `CLOSE`d before their replacements are sent. A moved
+  subscription keeps its state if its wire had not reached `EOSE`, and is re-sent from its own
+  checkpoint otherwise (its diagnostics show `subscribed` until the new `EOSE`).
+- Subscriptions that do not fit wait (`nostr_push_relay_unplaced_reqs`) and are placed when
+  room frees up. While AUTH is failed or unanswered, privileged wires whose `EOSE` did not
+  count are not rebuilt, so a new subscription may wait until the AUTH `OK` or a reconnect.
+- Logs about planning carry the relay URL and counts only.
 
 ## Attached relay (read grant)
 
@@ -95,8 +139,10 @@ gateway should dial, e.g. `{"wss://relay.example.com/":"ws://relay-internal:7777
   addresses: RFC 1918, loopback, link-local, IPv6 ULA (an IP literal is checked at startup, a
   host name on every connect). The canonical URL must be `wss:`. Push endpoints, bridge key fetches and relays without a dial URL keep
   the private-address rules; `ALLOW_PRIVATE_RELAYS` is not needed and stays off.
-- The gateway does not fetch NIP-11. The disclosure and `push_gateway` back-link (GUIDE §2.2)
-  are what public clients see, so they are checked against the public URL, never the dial URL.
+- The gateway fetches NIP-11 only for its `limitation` (REQ batching), from the dial URL's
+  scheme, host and port with the canonical path, query and `Host`, like the socket. The
+  disclosure and `push_gateway` back-link (GUIDE §2.2) are what public clients see, so they are
+  checked against the public URL, never the dial URL.
 - Config errors name the relay, never the dial URL.
 
 The integration tests run against an in-process relay (`test/support/relay.ts`) that

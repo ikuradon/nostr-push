@@ -8,7 +8,16 @@ import { CATEGORY_KINDS, finalizeEvent, generateSecretKey, unixNow } from "@nost
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { functionPolicy } from "../src/read-policy.ts";
-import { createHarness, type Harness, note, sleep, waitFor } from "./support/harness.ts";
+import {
+  closeWires,
+  createHarness,
+  type Harness,
+  isWireOf,
+  note,
+  sleep,
+  waitFor,
+  wireReqs,
+} from "./support/harness.ts";
 import { relayPolicy } from "./support/relay.ts";
 
 const { alice, bob } = TEST_SECRET_KEYS;
@@ -197,7 +206,7 @@ describe("review round 2: privileged checkpoints and coverage", () => {
     const sub = await h.subscribe(alice, dev);
     // The privileged REQs go out at once and reach EOSE unauthenticated.
     await waitFor(
-      () => h.relay.reqs.some((r) => r.subId.startsWith(`pp:${sub.id}:`)),
+      () => wireReqs(h.relay, A, "public", "priv").length > 0,
       8000,
       "privileged REQ sent",
     );
@@ -254,7 +263,7 @@ describe("review round 2: privileged checkpoints and coverage", () => {
     const restricted = reply(now(), "members only", [["acl", A]]);
     h.relay.publish(restricted);
     // The REQ is closed while the event waits on the read policy.
-    expect(h.relay.closeSubs(`pp:${sub.id}`, "error: shutting down")).toBe(1);
+    expect(closeWires(h.relay, A, "public", "priv", "error: shutting down")).toBe(1);
     await waitFor(() => pushes("phone").some((p) => p.id === restricted.id), 8000, "push");
     expect(h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "priv")).toBe(before);
   });
@@ -264,11 +273,13 @@ describe("review round 3: retries, late AUTH, probes", () => {
   it("a late EOSE of an earlier attempt does not mark the retried REQ caught up", async () => {
     await h.start({ timing: { reqTimeoutSeconds: 1, probeIntervalSeconds: 3600 } });
     const dev = await h.push.device("phone");
-    h.relay.holdReqs = (id) => id.startsWith("pa:");
+    h.relay.holdReqs = (id) => isWireOf(id, "anon");
     const sub = await h.subscribe(alice, dev, { preferences: { categories: ["reply"] } });
-    const attempts = () => h.relay.held.filter((x) => x.subId.startsWith(`pa:${sub.id}:`));
+    // Every anonymous wire carries alice's public REQ (the only subscription).
+    const attempts = () => h.relay.held.filter((x) => isWireOf(x.subId, "anon"));
     // The first attempt times out and is retried on the same socket with a new wire id.
     await waitFor(() => attempts().length >= 2, 8000, "retried REQ");
+    expect(wireReqs(h.relay, A, "public", "anon").length).toBeGreaterThanOrEqual(2);
     const [first, second] = attempts();
     expect(first?.subId).not.toBe(second?.subId);
     // The first attempt's EOSE arrives late.
@@ -430,9 +441,9 @@ describe("review round 4: AUTH at any time (as in rx-nostr)", () => {
     await waitFor(() => !h.gateway.health().ok, 8000, "coverage withdrawn");
     // A REQ answered meanwhile (here a retry after a CLOSED) proves nothing.
     const sent = h.relay.reqs.length;
-    expect(h.relay.closeSubs(`pp:${sub.id}`, "error: restarting")).toBe(1);
+    expect(closeWires(h.relay, A, "public", "priv", "error: restarting")).toBe(1);
     await waitFor(
-      () => h.relay.reqs.slice(sent).some((r) => r.subId.startsWith(`pp:${sub.id}:`)),
+      () => wireReqs(h.relay, A, "public", "priv", sent).length > 0,
       8000,
       "retried REQ",
     );
@@ -478,16 +489,15 @@ describe("review round 4: AUTH at any time (as in rx-nostr)", () => {
       { policy },
     );
     const dev = await h.push.device("phone");
-    const sub = await h.subscribe(alice, dev);
+    await h.subscribe(alice, dev);
     await h.ready();
     // Protected (no anonymous lookup) and restricted: only the read policy can decide.
     h.relay.store(reply(unixNow(), "members only", [["-"], ["acl", A]]));
     failing = true;
     h.relay.eoseDelayMs = 60000;
     const sent = h.relay.reqs.length;
-    const attempts = () =>
-      h.relay.reqs.slice(sent).filter((r) => r.subId.startsWith(`pp:${sub.id}:`)).length;
-    expect(h.relay.closeSubs(`pp:${sub.id}`, "error: restarting")).toBe(1);
+    const attempts = () => wireReqs(h.relay, A, "public", "priv", sent).length;
+    expect(closeWires(h.relay, A, "public", "priv", "error: restarting")).toBe(1);
     // Backoff after the CLOSED: 1 s, then 2 s after the policy error, then 4 s. The REQ
     // timeout (1 s) would re-send every second.
     await waitFor(() => attempts() >= 1, 8000, "first retry");

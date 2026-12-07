@@ -1,6 +1,7 @@
 /** Issue #16: create() after the record is stored, and the preferences of reconcile's re-create. */
 import { finalizeEvent, type Nip07Signer } from "@nostr-push/protocol";
 import { sampleContactList, TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { type PendingCreate, pendingCreateKey } from "@nostr-push/sw/store";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   type CreateInput,
@@ -171,6 +172,7 @@ describe("reconcile re-creates with the record's last known preferences", () => 
   it("applies them to the adopted subscription and reports the re-create", async () => {
     const { x, y } = await setup(dmOnly);
     expect(y.preferences.categories).not.toEqual(["dm"]);
+    const seen = gw.seen.length;
     const out = await client.reconcile({ subscription: input(E2).subscription });
     expect(out.repaired).toEqual([y.id]);
     expect(out.removed).toEqual([x.sub]);
@@ -178,6 +180,13 @@ describe("reconcile re-creates with the record's last known preferences", () => 
       { from: x.sub, id: y.id, settings: expect.any(Object), preferences: "applied" },
     ]);
     expect(out.recreated[0]?.settings.preferences.categories).toEqual(["dm"]);
+    // One extra signature only: the PATCH (no read before it).
+    expect(
+      gw.seen
+        .slice(seen)
+        .filter((s) => s.auth === "nip98")
+        .map((s) => s.method),
+    ).toEqual(["POST", "PATCH"]);
     expect(gw.subs.get(y.id)?.settings.preferences.categories).toEqual(["dm"]);
     expect((await client.record(y.id))?.preferences?.categories).toEqual(["dm"]);
     // The POST carried them as well (used when the gateway creates anew).
@@ -213,7 +222,97 @@ describe("reconcile re-creates with the record's last known preferences", () => 
     const out = await client.reconcile({ subscription: input(E2).subscription });
     expect(out.repaired).toEqual([y.id]);
     expect(out.failed).toEqual([]);
-    expect(out.recreated).toMatchObject([{ from: x.sub, id: y.id, preferences: "failed" }]);
+    expect(out.recreated).toMatchObject([
+      { from: x.sub, id: y.id, preferences: "failed", wanted: dmOnly },
+    ]);
     expect(out.recreated[0]?.error).toBeInstanceOf(NostrPushError);
+  });
+
+  it("retries without preferences the gateway refuses; the repair still succeeds", async () => {
+    const { x, y } = await setup(dmOnly);
+    gw.overrides.push({
+      method: "POST",
+      path: /^\/v1\/subscriptions$/,
+      respond: fail(400, "too_many"),
+    });
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.repaired).toEqual([y.id]);
+    expect(out.failures).toEqual([]);
+    expect(out.recreated).toMatchObject([
+      { from: x.sub, id: y.id, preferences: "failed", wanted: dmOnly },
+    ]);
+    expect(out.recreated[0]?.error).toMatchObject({ status: 400, code: "too_many" });
+    const posts = gw.seen.filter((s) => s.method === "POST" && s.path === "/v1/subscriptions");
+    expect(
+      (posts.at(-1)?.body as { preferences?: unknown } | undefined)?.preferences,
+    ).toBeUndefined();
+    expect(gw.seen.some((s) => s.method === "PATCH")).toBe(false);
+  });
+
+  it("keeps an adopted subscription edited after its creation", async () => {
+    const { x, y } = await setup(dmOnly);
+    const sub = gw.subs.get(y.id);
+    if (sub) {
+      sub.settings.generation = 2;
+    }
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.recreated).toMatchObject([
+      { from: x.sub, id: y.id, preferences: "kept", wanted: dmOnly },
+    ]);
+    expect(gw.seen.some((s) => s.method === "PATCH")).toBe(false);
+    expect(gw.subs.get(y.id)?.settings.preferences.categories).not.toEqual(["dm"]);
+  });
+
+  it("keeps the settings of this device's own lost create for the endpoint", async () => {
+    const { x, y } = await setup(dmOnly);
+    await store.setValue<PendingCreate>(pendingCreateKey(API, TEST_PUBKEYS.alice, E2), {
+      gateway: API,
+      to: TEST_PUBKEYS.alice,
+      endpoint: E2,
+      createId: "lost",
+      startedAt: gw.now,
+    });
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.recreated).toMatchObject([
+      { from: x.sub, id: y.id, preferences: "kept", wanted: dmOnly },
+    ]);
+    const posts = gw.seen.filter((s) => s.method === "POST" && s.path === "/v1/subscriptions");
+    expect(
+      (posts.at(-1)?.body as { preferences?: unknown } | undefined)?.preferences,
+    ).toBeUndefined();
+    expect(gw.seen.some((s) => s.method === "PATCH")).toBe(false);
+  });
+
+  it("keeps settings edited between the create and the PATCH (409 generation)", async () => {
+    const { x, y } = await setup(dmOnly);
+    gw.overrides.push({ method: "PATCH", path: PATCH, respond: fail(409, "generation") });
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.recreated).toMatchObject([
+      { from: x.sub, id: y.id, preferences: "kept", wanted: dmOnly },
+    ]);
+  });
+});
+
+describe("local store failures after the gateway answered", () => {
+  it("create resolves when the pending create cannot be cleared", async () => {
+    const original = store.deleteValue.bind(store);
+    store.deleteValue = async () => {
+      throw new Error("idb");
+    };
+    const r = await client.create(input(E1));
+    store.deleteValue = original;
+    expect(r.created).toBe(true);
+    expect(await client.record(r.settings.id)).toBeDefined();
+  });
+
+  it("read and change resolve when the record cannot be updated", async () => {
+    const { settings } = await client.create(input(E1));
+    store.updateRecord = async () => {
+      throw new Error("idb");
+    };
+    await expect(client.read(settings.id)).resolves.toMatchObject({ id: settings.id });
+    await expect(
+      client.change(settings.id, { preferences: { categories: ["dm"] } }, 2),
+    ).resolves.toMatchObject({ generation: 2 });
   });
 });

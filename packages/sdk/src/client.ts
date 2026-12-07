@@ -100,9 +100,11 @@ export interface CreateResult {
    */
   retired: string[];
   /**
-   * Follow-up steps that failed after the gateway accepted the create (empty when complete).
-   * Once the gateway answered and the record is stored, `create()` resolves rather than
-   * rejects: the new token is the only one that works, so the record is kept.
+   * Follow-up steps that failed after the gateway accepted the create: the PATCH of a lost
+   * create's differences and lists re-sent after `413` (a cancellation during them lands here
+   * too). Once the gateway answered and the record is stored, `create()` resolves rather than
+   * rejects: the new token is the only one that works, so the record is kept. Best-effort steps
+   * (retired DELETEs, early activation codes) are retried later and never listed.
    */
   incomplete: CreateIncomplete[];
 }
@@ -145,12 +147,23 @@ export interface ReconcileRecreate {
   id: string;
   settings: Settings;
   /**
-   * The replaced record's last known preferences: `"applied"` they are on `id` (sent with the
-   * create, or PATCHed onto an adopted subscription); `"none"` the record had none (older
-   * records), so `id` keeps the gateway's settings; `"failed"` they could not be applied
-   * (`error`). On `"none"` and `"failed"` apply the user's preferences with `modify`.
+   * What happened to the replaced record's last known preferences:
+   * - `"applied"`: they are on `id` (sent with the create, or PATCHed onto an adopted
+   *   subscription);
+   * - `"kept"`: not applied on purpose, `id`'s own settings are newer: it was edited after its
+   *   creation (`generation` > 1), or it comes from this device's own create whose response
+   *   was lost (a pending create for this endpoint);
+   * - `"none"`: the record had none (written before records kept them), `id` keeps the
+   *   gateway's settings;
+   * - `"failed"`: they could not be applied (`error`), e.g. the gateway refused them (the
+   *   create was then retried without them) or the PATCH failed.
+   *
+   * On `"none"` and `"failed"` apply the user's preferences with `modify` (`wanted` holds the
+   * record's on `"kept"` and `"failed"`).
    */
-  preferences: "applied" | "none" | "failed";
+  preferences: "applied" | "kept" | "none" | "failed";
+  /** The replaced record's preferences, when they are not on `id` (`"kept"`, `"failed"`). */
+  wanted?: Preferences;
   error?: unknown;
 }
 
@@ -196,6 +209,10 @@ interface ReplaceEndpointBody {
 }
 
 const isEqual = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/** A `400` the gateway gives to preferences it does not accept (vocabulary or limits). */
+const isPreferenceRefusal = (e: NostrPushError): boolean =>
+  e.status === 400 && (e.code === "preference" || e.code === "too_many");
 
 export class NostrPushClient {
   readonly origin: string;
@@ -470,12 +487,18 @@ export class NostrPushClient {
       vapidPublicKey,
       preferences: settings.preferences,
     });
-    await this.store.deleteValue(pendingKey);
-    await this.store.setValue<SelectedGateway>(SELECTED_KEY, {
-      api,
-      origin: this.origin,
-      vapidPublicKey,
-    });
+    // Best effort from here on: a leftover pending `create_id` is harmless, and the selected
+    // gateway was already written before the POST.
+    try {
+      await this.store.deleteValue(pendingKey);
+      await this.store.setValue<SelectedGateway>(SELECTED_KEY, {
+        api,
+        origin: this.origin,
+        vapidPublicKey,
+      });
+    } catch {
+      // Kept as it is.
+    }
 
     // One device, one endpoint: earlier records of this account here are stale. Retiring and
     // deleting them is best effort and never fails the create.
@@ -593,14 +616,23 @@ export class NostrPushClient {
 
   /** Keeps the gateway's preferences on the local record of `settings.id`, if there is one. */
   async #remember(settings: Settings, opts: CallOptions): Promise<void> {
-    const r = await this.record(settings.id, opts);
+    let r: RoutingRecord | undefined;
+    try {
+      r = await this.record(settings.id, opts);
+    } catch {
+      return;
+    }
     if (!r) {
       return;
     }
     const preferences: Preferences = settings.preferences;
-    await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
-      cur ? { ...cur, preferences } : undefined,
-    );
+    try {
+      await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
+        cur ? { ...cur, preferences } : undefined,
+      );
+    } catch {
+      // A cache only: the gateway call itself succeeded.
+    }
   }
 
   /** PATCH with an explicit generation (stored + 1). Throws `409 generation` if stale. */
@@ -950,7 +982,9 @@ export class NostrPushClient {
    * A repair answered `409 endpoint_exists` is not a failure: the stale subscription is either
    * dropped (`removed`), or, when the other one is unknown here, `create()` is called with
    * `subscription` (the gateway answers with the other id and a token, and the create retires
-   * the stale record); only if that create fails is it listed in `failures`.
+   * the stale record); only if that create fails is it listed in `failures`. The re-create
+   * carries the stale record's last known preferences (only those: relays, label and lists
+   * are the gateway's) and reports what happened to them in `recreated`.
    */
   async reconcile(opts: ReconcileOptions = {}): Promise<ReconcileResult> {
     const out: ReconcileResult = {
@@ -1031,17 +1065,36 @@ export class NostrPushClient {
             );
             continue;
           }
-          let created: CreateResult;
-          try {
-            created = await this.#create(
+          // A pending create for this endpoint is this device's own later create whose
+          // response was lost: its settings are newer than the record's, so none are carried.
+          const lostCreate = await this.store.getValue<PendingCreate>(
+            pendingCreateKey(r.gateway, r.to, opts.subscription.endpoint),
+          );
+          const carry = lostCreate ? undefined : r.preferences;
+          const recreate = (preferences: Preferences | undefined) =>
+            this.#create(
               {
-                subscription: opts.subscription,
+                subscription: opts.subscription as PushSubscriptionJson,
                 ...(opts.vapidPublicKey ? { vapidPublicKey: opts.vapidPublicKey } : {}),
-                ...(r.preferences ? { preferences: r.preferences } : {}),
+                ...(preferences ? { preferences } : {}),
               },
               call,
               r.to,
             );
+          let created: CreateResult;
+          let refused: unknown;
+          try {
+            try {
+              created = await recreate(carry);
+            } catch (ce) {
+              // The gateway validates the body before it looks for the existing subscription:
+              // preferences it no longer accepts must not block the repair.
+              if (!(carry && ce instanceof NostrPushError && isPreferenceRefusal(ce))) {
+                throw ce;
+              }
+              refused = ce;
+              created = await recreate(undefined);
+            }
           } catch (ce) {
             // Reported as the endpoint_exists it is; the create's own error is `error`.
             endpointExists(ce);
@@ -1053,7 +1106,9 @@ export class NostrPushClient {
               out.removed.push(id);
             }
           }
-          out.recreated.push(await this.#carryPreferences(r, created, call));
+          out.recreated.push(
+            await this.#carryPreferences(r, created, lostCreate !== undefined, refused, call),
+          );
           continue;
         }
       }
@@ -1072,36 +1127,67 @@ export class NostrPushClient {
   /**
    * After reconcile's re-create of `r`: puts `r`'s last known preferences on the subscription
    * that now holds the endpoint. A `200` re-create keeps the adopted subscription's stored
-   * settings and ignores the body, so they are PATCHed when they differ. Never throws.
+   * settings and ignores the body, so they are PATCHed (one NIP-98 signature) when they differ,
+   * unless the adopted settings are newer (see `ReconcileRecreate.preferences`). Never throws.
    */
   async #carryPreferences(
     r: RoutingRecord,
     created: CreateResult,
+    lostCreate: boolean,
+    refused: unknown,
     opts: CallOptions,
   ): Promise<ReconcileRecreate> {
     const base = { from: r.sub, id: created.settings.id };
-    if (!r.preferences) {
+    const wanted = r.preferences;
+    if (!wanted) {
       return { ...base, settings: created.settings, preferences: "none" };
+    }
+    const failed = (settings: Settings, error: unknown): ReconcileRecreate => ({
+      ...base,
+      settings,
+      preferences: "failed",
+      wanted,
+      error,
+    });
+    if (refused !== undefined) {
+      return failed(created.settings, refused);
     }
     const lost = created.incomplete.find((i) => i.stage === "settings");
     if (lost) {
-      return { ...base, settings: created.settings, preferences: "failed", error: lost.error };
+      return failed(created.settings, lost.error);
     }
-    const wanted = r.preferences;
     try {
       const meta = await this.metadata(false, opts);
       const desired = fillPreferences(wanted, meta.preferences);
-      const settings = isEqual(desired, created.settings.preferences)
-        ? created.settings
-        : await this.modify(
-            created.settings.id,
-            (cur) => (isEqual(desired, cur.preferences) ? undefined : { preferences: wanted }),
-            3,
-            opts,
-          );
-      return { ...base, settings, preferences: "applied" };
+      if (isEqual(desired, created.settings.preferences)) {
+        return { ...base, settings: created.settings, preferences: "applied" };
+      }
+      if (lostCreate || created.settings.generation > 1) {
+        return { ...base, settings: created.settings, preferences: "kept", wanted };
+      }
+      try {
+        // The create response is current: PATCH it directly (no read, no extra signature).
+        const settings = await this.change(
+          created.settings.id,
+          { preferences: wanted },
+          created.settings.generation + 1,
+          opts,
+        );
+        return { ...base, settings, preferences: "applied" };
+      } catch (e) {
+        if (!(e instanceof NostrPushError && e.code === "generation")) {
+          throw e;
+        }
+        // Edited meanwhile: those settings are newer.
+        return {
+          ...base,
+          settings: await this.read(created.settings.id, opts),
+          preferences: "kept",
+          wanted,
+        };
+      }
     } catch (error) {
-      return { ...base, settings: created.settings, preferences: "failed", error };
+      return failed(created.settings, error);
     }
   }
 

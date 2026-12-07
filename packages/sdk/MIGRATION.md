@@ -34,17 +34,24 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   (`{ stage: "settings", change, error }` or `{ stage: "lists", lists, error }`). Before, the
   call rejected although the record was already stored. Check `incomplete` where you relied on
   a rejection, and re-apply with `modify` / `updateLists` (a cancellation during these steps
-  is reported there too). Errors before the gateway answered still reject.
+  is reported there too). Errors before the gateway answered still reject. The same holds for
+  `switchGateway`: an account whose lists failed after `413` is now in `created` (check
+  `created[].result.incomplete`), no longer in `failed`.
 - **`reconcile()` returns more.** `{ renewed, repaired, failed }` gains `failures` (id, stage,
   status, code, error), `removed` and `recreated`. `endpoint_exists` ids are not in `failed`.
   Code that compares the whole result with `toEqual` needs the three new fields.
 - **`reconcile()` re-creates with the record's preferences.** After an unknown
-  `endpoint_exists` it sends the replaced record's last known preferences and PATCHes them
-  onto an adopted subscription (one more NIP-98 signature when they differ). Each re-create is
-  in `recreated` (`from`, `id`, `settings`, `preferences: "applied" | "none" | "failed"`,
-  `error`). Records written before this release have no preferences (`"none"`): the gateway's
-  settings are left as they are, so re-apply the user's preferences with `modify`. Records gain
-  them on the next `create`, `read`, `change` or `modify`.
+  `endpoint_exists` it sends the replaced record's last known preferences (only those: relays,
+  label and lists stay as the gateway has them) and PATCHes them onto an adopted subscription
+  when they differ (one more NIP-98 signature; two if it was edited meanwhile). They are not
+  carried when the adopted subscription's settings are newer: edited after its creation
+  (`generation` > 1), or from this device's own create whose response was lost. Preferences
+  the gateway refuses (`400 preference` / `too_many`) do not block the repair: the create is
+  retried without them. Each re-create is in `recreated` (`from`, `id`, `settings`,
+  `preferences: "applied" | "kept" | "none" | "failed"`, `wanted`, `error`). Records written
+  before this release have no preferences (`"none"`): the gateway's settings are left as they
+  are, so re-apply the user's preferences with `modify`. Records gain them on the next
+  `create`, `read`, `change` or `modify`.
 - **Requests time out after 30 s** per attempt (`timeoutMs` on the client; NIP-98 signing is not
   timed). Set a larger `timeoutMs` if you used slow custom `fetch` functions.
 - **VAPID keys are sent and stored unpadded.** A padded `vapidPublicKey` (or metadata key) is
@@ -70,8 +77,9 @@ No IndexedDB schema change; records of 0.1.0 keep working.
 
 ## New
 
-`CreateIncomplete`, `ReconcileRecreate`, `hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
-is signed by another account than the one it resolved is refused before sending), `CallOptions` (`{ signal }` on every network
-method), `timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
+`CreateIncomplete`, `ReconcileRecreate`, `hasWindowNostr()`, `EndpointExistsError`,
+`SignerMismatchError` (a create whose NIP-98 event is signed by another account than the one it
+resolved is refused before sending), `CallOptions` (`{ signal }` on every network method),
+`timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
 `retryRetiredDeletes(store, fetch, { signal, timeoutMs })`, `switchGateway({ signal, timeoutMs })`,
 and the re-exports `tapKey`, `TAP_TTL_SECONDS`, `NotificationRouting`.

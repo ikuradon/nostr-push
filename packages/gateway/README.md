@@ -95,10 +95,12 @@ rx-nostr (GUIDE §1.13):
   text is withheld, so set `RELAY_LIMITS` for it. An effective `max_subscriptions` of 2 or
   less leaves no room for a wire REQ besides the probe and lookups and is not supported.
 - New subscriptions go into new wire REQs; open ones are rebuilt only when the budget is
-  short (the wires with the fewest live subscriptions first), when removed entries dominate,
-  when the relay truncated a merged answer (results before `EOSE` reached the cap: it is split
-  in halves, or, with no room, the catch-up windows are reported as `gap`), or when NIP-11
-  lowered a limit. Retired wires are `CLOSE`d before their replacements are sent. A moved
+  short (the wires with the fewest live subscriptions first, and only if that places a waiting
+  subscription), when removed entries dominate, when the relay truncated a merged answer
+  (results before `EOSE` reached the cap: it is split, in halves if the cap learned so far
+  needs more room than there is, or, if not even two wires fit, the catch-up windows are
+  reported as `gap`), or when NIP-11 lowered a limit. A wire of one user with several kinds
+  sets counts as merged. Retired wires are `CLOSE`d before their replacements are sent. A moved
   subscription keeps its state if its wire had not reached `EOSE`, and is re-sent from its own
   checkpoint otherwise (its diagnostics show `subscribed` until the new `EOSE`).
 - Subscriptions that do not fit wait (`nostr_push_relay_unplaced_reqs`) and are placed when

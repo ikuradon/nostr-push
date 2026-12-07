@@ -222,8 +222,9 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     from refusals whose text names it (`CLOSED`, or strfry's `NOTICE` without a subscription
     id), so a relay that gives no such text is only handled by operator settings. A relay
     that truncates a merged answer at its cap is detected by counting results before `EOSE`;
-    if a split does not fit the subscription budget the catch-up windows are reported as
-    `gap`, and a cap learned after coverage was committed reports them the same way. While
+    if not even a split in two halves fits the subscription budget the catch-up windows are
+    reported as `gap`, and a cap learned after coverage was committed (or while its commit is
+    still queued) reports them the same way. While
     a relay's AUTH is failed or unanswered, merged privileged REQs whose `EOSE` did not count
     are not rebuilt, so a new subscription may wait for room until the AUTH `OK` or a
     reconnect.

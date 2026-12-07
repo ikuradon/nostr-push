@@ -245,6 +245,12 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     // The prompt must follow the tap without network awaits: tap again.
     return fail("needsUserGesture", { detail: "gatewayLoaded" });
   }
+  // Subscribing for another gateway's key would drop the browser subscription the device's
+  // registrations use: refused before anything changes (and again under the lock). Read
+  // before the prompt, so nothing but the prompt comes between the tap and subscribe.
+  if (gatewayInUse(await ctx.records(), gw.api)) {
+    return gatewayInUseOutcome();
+  }
   if (ctx.presence(account) === "none") {
     return fail("signerUnavailable", { detail: "readOnlySigner" });
   }
@@ -274,11 +280,6 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     pm = await ctx.pushManager();
   } catch (e) {
     return fail("failed", { detail: "serviceWorker", cause: e });
-  }
-  // Subscribing for another gateway's key would drop the browser subscription the device's
-  // registrations use: refused before anything changes (and again under the lock).
-  if (gatewayInUse(await ctx.records(), gw.api)) {
-    return gatewayInUseOutcome();
   }
   let subscription: PushSubscriptionJson;
   try {
@@ -318,15 +319,15 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       await undo();
       return fail("cancelled");
     }
-    if (ctx.gateway()?.origin !== loaded.origin) {
-      // `setGateway` / `clearGateway` meanwhile: the user chose another gateway.
-      await undo();
-      return fail("cancelled", { detail: "gatewayChanged" });
-    }
     const records = await ctx.records();
     if (gatewayInUse(records, loaded.api)) {
       await undo();
       return gatewayInUseOutcome();
+    }
+    if (ctx.gateway()?.origin !== loaded.origin) {
+      // `setGateway` / `clearGateway` meanwhile: the user chose another gateway.
+      await undo();
+      return fail("cancelled", { detail: "gatewayChanged" });
     }
     if (!(await stillSubscribed(pm, subscription, loaded.key))) {
       // Another tab's disable dropped it meanwhile: no create without a new tap.
@@ -531,6 +532,15 @@ const alreadyOn = async (
   input: EnableInput,
 ): Promise<Outcome<PushSettings>> => {
   const client = ctx.client(signer, gw);
+  // Explicit input first: it is recorded (desired + pending (a)) before anything can fail.
+  const change = enableEdit(input);
+  let edited: Outcome<PushSettings | null> | undefined;
+  if (fieldsOf(change).length > 0) {
+    edited = await applyEdit(ctx, account, epoch, s, change);
+    if (!edited.ok) {
+      return edited;
+    }
+  }
   if (record.endpointNeedsUpdate || needsMove(record, subscription.endpoint, gw.key)) {
     try {
       await client.replaceEndpoint(record.sub, subscription, { vapidPublicKey: gw.key });
@@ -544,10 +554,8 @@ const alreadyOn = async (
       device: { ...st.device, endpoint: subscription.endpoint },
     }));
   }
-  const change = enableEdit(input);
-  if (fieldsOf(change).length > 0) {
-    const edited = await applyEdit(ctx, account, epoch, s, change);
-    return edited.ok && edited.value === null ? notEnabled() : (edited as Outcome<PushSettings>);
+  if (edited?.ok) {
+    return edited.value === null ? notEnabled() : ok(edited.value);
   }
   if (a.applied && a.applied.id === record.sub) {
     const { relays: _r, ...applied } = a.applied;

@@ -251,8 +251,30 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     const s = await loadOrBootstrap(this.store(), this.now());
     this.#persisted = s;
     this.#records = await this.store().listRecords();
+    this.#dropUnusedGateway();
     this.#emit();
     return s;
+  }
+
+  /**
+   * A loaded gateway nothing is registered at, while registrations exist at another one
+   * (another tab moved the device): forgotten, and the device gateway is loaded instead.
+   */
+  #dropUnusedGateway(): void {
+    const gw = this.#gw;
+    if (
+      !gw ||
+      liveRecords(this.#records, gw.api).length > 0 ||
+      !gatewayInUse(this.#records, gw.api)
+    ) {
+      return;
+    }
+    this.#gw = undefined;
+    this.#verified = undefined;
+    const target = this.gatewayTarget();
+    if (this.#started && target !== undefined && !this.#disposed) {
+      this.loadGateway(target).catch(() => undefined);
+    }
   }
 
   cached(): ManagerState | undefined {

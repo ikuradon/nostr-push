@@ -263,7 +263,10 @@ export interface NostrPushOptions {
   listen?: { serviceWorkerMessages?: boolean; coldTap?: boolean };
   tapTimeouts?: TapTimeouts;
   upkeep?: UpkeepOptions;
-  /** Bound on one signer call (ms, default 120000) → `signerUnavailable`. */
+  /**
+   * Bound on one signer call (ms, default 120000) → `signerUnavailable`. Also bounds the
+   * verifier on a signed NIP-98 event (`signerUnavailable`, detail `verifierTimeout`).
+   */
   signTimeoutMs?: number;
   /** Operation name and a log-safe outcome summary only. */
   log?: (op: string, summary: string) => void;

@@ -136,7 +136,7 @@ export const classifyError = (e: unknown): FailOutcome => {
     return fail("needsRepair", { cause: e });
   }
   if (e instanceof SignerUnavailableError) {
-    return fail("signerUnavailable", { cause: e });
+    return fail("signerUnavailable", { cause: e, ...(e.detail && { detail: e.detail }) });
   }
   if (e instanceof NostrPushError) {
     return classifyGateway(e);
@@ -177,6 +177,7 @@ export const OUTCOME_DETAILS = [
   // signer
   "readOnlySigner",
   "notSilent",
+  "verifierTimeout",
   // cancelled
   "staleConsent",
   "gatewayChanged",

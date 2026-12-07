@@ -10,7 +10,7 @@ import { MESSAGE_CLICK } from "@nostr-push/sw/messages";
 import { IndexedDbRecordStore, MemoryRecordStore, tapKey } from "@nostr-push/sw/store";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
-import { TAP_FRAGMENT_PARAM } from "../src/index.ts";
+import { safeSummary, TAP_FRAGMENT_PARAM } from "../src/index.ts";
 import type {
   NostrPushOptions,
   NotificationClick,
@@ -1014,7 +1014,14 @@ describe("review r2 fixes", () => {
       }),
     );
     const started = Date.now();
-    expect(await w.t.push.enable()).toMatchObject({ ok: false, reason: "accountMismatch" });
+    const out = await w.t.push.enable();
+    expect(out).toMatchObject({
+      ok: false,
+      reason: "signerUnavailable",
+      detail: "verifierTimeout",
+    });
+    expect(out.ok ? "" : safeSummary(out)).toBe("signerUnavailable verifierTimeout");
+    expect(w.t.gateway.bodies("POST", /^\/v1\/subscriptions$/)).toHaveLength(0);
     expect(Date.now() - started).toBeLessThan(2000);
     expect(w.t.push.state.busy).toBeNull();
     w.t.push.dispose();

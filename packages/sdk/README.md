@@ -128,7 +128,8 @@ Helpers for code built on the client:
 - `bindSigner(signer, account, activeAccount?, { verify? })` keeps an operation on one
   account: the key and every signed event are checked (`SignerMismatchError`; signatures with
   `verify`, default the built-in verifier), and the signer's own errors become
-  `SignerUnavailableError`. `neverSigner(account)` is for background work: it answers
+  `SignerUnavailableError` (also a `verify` that rejects with a `TimeoutError`, with
+  `detail: "verifierTimeout"`). `neverSigner(account)` is for background work: it answers
   `getPublicKey` and throws `NeedsSignerError` instead of signing, so nothing prompts.
 - `classifyError(error)` turns an error into `{ ok: false, reason, action, ... }` (type
   `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
@@ -179,7 +180,9 @@ if (!result.ok) showError(result.reason, result.action);
   `repair()`; `refresh()` and `autoRepair` never apply it.
 - **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
-  `signTimeoutMs` (`signerUnavailable`). In an operation that signs (`enable`, `setCategories`,
+  `signTimeoutMs` (`signerUnavailable`). The same bound applies to the `verifier` checking a
+  signed NIP-98 event: one that does not answer is `signerUnavailable` with detail
+  `verifierTimeout` (nothing sent). In an operation that signs (`enable`, `setCategories`,
   `setDm`, `refresh`, `repair`, `withClient`), every request after an account change is refused
   (`accountMismatch`), bearer ones included (for example the follow-ups of a create, or
   `suppress`, `updateLists` and `test` in `withClient`). `sendTest()` and `updateLists()` use

@@ -203,6 +203,27 @@ describe("bindSigner", () => {
     await expect(s.signEvent(template)).rejects.toBe(mismatch);
   });
 
+  it("a verifier that timed out is no verdict: unavailable (verifierTimeout), not another account", async () => {
+    const timeout = new DOMException("slow", "TimeoutError");
+    const s = bindSigner(keySigner(keyA), A, undefined, {
+      verify: () => Promise.reject(timeout),
+    });
+    await expect(s.signEvent(template)).rejects.toMatchObject({
+      name: "SignerUnavailableError",
+      detail: "verifierTimeout",
+      cause: timeout,
+    });
+    const broken = bindSigner(keySigner(keyA), A, undefined, {
+      verify: () => Promise.reject(new Error("broken")),
+    });
+    await expect(broken.signEvent(template)).rejects.toBeInstanceOf(SignerMismatchError);
+    // Another account's event is refused before the verifier is asked.
+    const other = bindSigner(keySigner(keyB), A, undefined, {
+      verify: () => Promise.reject(timeout),
+    });
+    await expect(other.signEvent(template)).rejects.toBeInstanceOf(SignerMismatchError);
+  });
+
   it("has nip44.encrypt only when the signer has it", async () => {
     expect(bindSigner(keySigner(keyA), A).nip44).toBeUndefined();
     const s = bindSigner(

@@ -288,4 +288,23 @@ describe("manager entries", () => {
     expect(t.gateway.bodies("POST", /^\/v1\/subscriptions$/)).toHaveLength(0);
     t.push.dispose();
   });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("broken verifier");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("broken verifier"))],
+  ])("a verifier that %s answered: still a refusal, not a timeout", async (_n, verifier) => {
+    const t = createTestPush({ options: { verifier } });
+    await t.push.start();
+    await t.push.setAccount(t.signer.pubkey);
+    const out = await t.push.enable();
+    expect(out).toMatchObject({ ok: false, reason: "accountMismatch" });
+    expect(out).not.toHaveProperty("detail");
+    expect(t.gateway.bodies("POST", /^\/v1\/subscriptions$/)).toHaveLength(0);
+    t.push.dispose();
+  });
 });

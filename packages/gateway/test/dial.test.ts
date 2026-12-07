@@ -122,6 +122,11 @@ describe("dial URL: connection policy", () => {
     expect(checkDialUrl("wss://relay.internal.example/").protocol).toBe("wss:");
     expect(checkDialUrl("wss://192.0.2.10/").protocol).toBe("wss:");
     expect(() => checkDialUrl("ws://93.184.216.34/")).toThrow(RelayRefused);
+    // Translation and tunnel prefixes are "not public" but not internal: no plain ws: there.
+    expect(() => checkDialUrl("ws://[64:ff9b::5db8:d822]/")).toThrow(RelayRefused);
+    expect(() => checkDialUrl("ws://[2002:5db8:d822::1]/")).toThrow(RelayRefused);
+    expect(() => checkDialUrl("ws://100.64.0.1/")).toThrow(RelayRefused);
+    expect(checkDialUrl("ws://[::ffff:192.168.1.5]/").protocol).toBe("ws:");
     expect(() => checkDialUrl("https://10.0.0.5/")).toThrow(/ws: or wss:/);
     expect(() => checkDialUrl("ws://u:p@10.0.0.5/")).toThrow(/userinfo/);
     expect(() => checkDialUrl("ws://10.0.0.5/#x")).toThrow(/fragment/);
@@ -136,6 +141,7 @@ describe("dial URL: connection policy", () => {
   it("a ws: dial URL resolves only to private addresses; public lookups stay strict", async () => {
     expect(await resolve(dialLookup(true), "127.0.0.1")).toBe("127.0.0.1");
     await expect(resolve(dialLookup(true), "93.184.216.34")).rejects.toThrow(/no private address/);
+    await expect(resolve(dialLookup(true), "64:ff9b::5db8:d822")).rejects.toThrow(/no private/);
     expect(await resolve(dialLookup(false), "127.0.0.1")).toBe("127.0.0.1");
     expect(await resolve(dialLookup(false), "93.184.216.34")).toBe("93.184.216.34");
     await expect(resolve(checkedLookup(false), "127.0.0.1")).rejects.toThrow(EndpointRefused);
@@ -177,7 +183,10 @@ describe("dial URL: configuration", async () => {
     expect(() => loadConfig({ ...env, RELAY_DIAL_URLS: "[]" })).toThrow(/JSON object/);
     const bad = (relayDialUrls: Record<string, string>) => () =>
       makeConfig({ ...base, relayDialUrls });
-    expect(bad({ "wss://other.example.com": "ws://10.0.0.5" })).toThrow(/not an attached relay/);
+    expect(bad({ "wss://other.example.com": "ws://10.0.0.5" })).toThrow(/not one of/);
+    // A reversed entry must not echo the dial URL.
+    expect(bad({ "ws://10.0.0.5:7777": CANONICAL })).toThrow(/not one of/);
+    expect(bad({ "ws://10.0.0.5:7777": CANONICAL })).not.toThrow(/10\.0\.0\.5/);
     expect(bad({ [CANONICAL]: "ws://93.184.216.34" })).toThrow(/private address/);
     expect(bad({ [CANONICAL]: "ws://93.184.216.34" })).not.toThrow(/93\.184/);
     expect(bad({ [CANONICAL]: "http://10.0.0.5" })).toThrow(/ws: or wss:/);

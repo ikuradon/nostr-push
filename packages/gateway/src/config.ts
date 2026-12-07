@@ -153,9 +153,15 @@ const dialUrls = (
 ): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const [canonical, dial] of Object.entries(raw)) {
-    const key = normalizeRelayUrl(canonical);
-    if (!attached.includes(key)) {
-      throw new Error(`RELAY_DIAL_URLS: ${key} is not an attached relay`);
+    let key: string | undefined;
+    try {
+      key = normalizeRelayUrl(canonical);
+    } catch {
+      key = undefined;
+    }
+    if (key === undefined || !attached.includes(key)) {
+      // Not echoed: a reversed entry would put the dial URL in the message.
+      throw new Error("RELAY_DIAL_URLS: a key is not one of ATTACHED_RELAYS");
     }
     if (new URL(key).protocol !== "wss:") {
       throw new Error(`RELAY_DIAL_URLS: the canonical URL ${key} must be wss:`);

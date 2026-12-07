@@ -29,7 +29,7 @@ import { isIP } from "node:net";
 import { type EventTemplate, KIND, type NostrEvent, unixNow } from "@nostr-push/protocol";
 import WebSocket from "ws";
 import type { Logger } from "../log.ts";
-import { checkedLookup, dialLookup, isPrivateAddress } from "../net.ts";
+import { checkedLookup, dialLookup, isInternalAddress, isPrivateAddress } from "../net.ts";
 
 export type Filter = Record<string, unknown>;
 
@@ -94,7 +94,7 @@ export const checkDialUrl = (url: string): URL => {
     throw new RelayRefused("dial URL must not have userinfo or a fragment");
   }
   const host = u.hostname.replace(/^\[|\]$/g, "");
-  if (u.protocol === "ws:" && isIP(host) && !isPrivateAddress(host)) {
+  if (u.protocol === "ws:" && isIP(host) && !isInternalAddress(host)) {
     throw new RelayRefused("ws: dial URL must be a private address");
   }
   return u;

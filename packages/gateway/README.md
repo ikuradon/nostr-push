@@ -84,8 +84,10 @@ gateway should dial, e.g. `{"wss://relay.example.com/":"ws://relay-internal:7777
   hints, diagnostics, `/healthz`, metrics labels and logs. The dial URL is only the socket
   target and is never logged or reported.
 - The dial URL is trusted operator configuration, an explicit exception to the endpoint rules:
-  it may resolve to private addresses. `wss:` may go anywhere; `ws:` is allowed only to private
-  addresses (an IP literal is checked at startup, a host name on every connect). The canonical
+  it may resolve to private addresses. `wss:` may go anywhere (TLS is verified against the dial
+  host name, so its certificate must cover that name); `ws:` is allowed only to internal
+  addresses: RFC 1918, loopback, link-local, IPv6 ULA (an IP literal is checked at startup, a
+  host name on every connect). The canonical
   URL must be `wss:`. Push endpoints, bridge key fetches and relays without a dial URL keep
   the private-address rules; `ALLOW_PRIVATE_RELAYS` is not needed and stays off.
 - The gateway does not fetch NIP-11. The disclosure and `push_gateway` back-link (GUIDE §2.2)

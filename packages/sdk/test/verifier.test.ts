@@ -155,6 +155,16 @@ describe("checkTappedEvent with verify", () => {
     expect(await checkTappedEventWith(routing, note, opts, always)).toEqual({ ok: true });
   });
 
+  it("the event is read once: changes made while the verifier runs are not seen", async () => {
+    const noP = sign("no p tag", []);
+    const event = structuredClone(noP);
+    const r = await checkTappedEventWith({ ...routing, id: noP.id }, event, opts, async (e) => {
+      event.tags.push(["p", to]);
+      return verifyEvent(e);
+    });
+    expect(r).toEqual({ ok: false, reason: "recipient" });
+  });
+
   it("the verifier is not called when the relay or id already fails", async () => {
     const spy = vi.fn(() => true);
     await checkTappedEventWith(routing, note, { fetchedFrom: R2, approvedRelays: [R1] }, spy);

@@ -4,7 +4,7 @@
  * NIP-11 back-link check of attached relays (NIP-WP "Discovery").
  */
 import { isEventShape, KIND, type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
-import { checkEvent, type Verifier } from "./verifier.ts";
+import { checkEvent, copyEvent, type Verifier } from "./verifier.ts";
 
 /** The only filter fields the SDK sends. */
 export interface FetchFilter {
@@ -73,15 +73,7 @@ export const verifyFetched = async (
   if (!from || !normalizeRelays(asked).includes(from) || !isEventShape(e)) {
     return undefined;
   }
-  const event: NostrEvent = {
-    id: e.id,
-    pubkey: e.pubkey,
-    created_at: e.created_at,
-    kind: e.kind,
-    tags: e.tags.map((t) => [...t]),
-    content: e.content,
-    sig: e.sig,
-  };
+  const event = copyEvent(e);
   return matches(filter, event) && (await checkEvent(verify, event))
     ? { event, relay: from }
     : undefined;

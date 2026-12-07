@@ -11,6 +11,17 @@ import { getEventHash, isEventShape, type NostrEvent } from "@nostr-push/protoco
  */
 export type Verifier = (event: NostrEvent) => boolean | Promise<boolean>;
 
+/** A plain copy of an event's NIP-01 fields (each read once; later changes cannot reach it). */
+export const copyEvent = (e: NostrEvent): NostrEvent => ({
+  id: e.id,
+  pubkey: e.pubkey,
+  created_at: e.created_at,
+  kind: e.kind,
+  tags: e.tags.map((t) => [...t]),
+  content: e.content,
+  sig: e.sig,
+});
+
 /**
  * Whether `event` has the NIP-01 shape, its id is the hash of its content (recomputed by the
  * SDK whatever the verifier) and `verify` accepts it. The verifier gets a copy. Never throws.
@@ -20,7 +31,7 @@ export const checkEvent = async (verify: Verifier, event: unknown): Promise<bool
     return (
       isEventShape(event) &&
       getEventHash(event) === event.id &&
-      (await verify(structuredClone(event))) === true
+      (await verify(copyEvent(event))) === true
     );
   } catch {
     return false;

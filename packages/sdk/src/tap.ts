@@ -5,6 +5,7 @@
  * in-app use.
  */
 import {
+  isEventShape,
   kindMatchesCategory,
   type NostrEvent,
   tryNormalizeRelayUrl,
@@ -16,7 +17,7 @@ import {
   TAP_TTL_SECONDS,
   tapKey,
 } from "@nostr-push/sw/store";
-import { checkEvent, type Verifier } from "./verifier.ts";
+import { checkEvent, copyEvent, type Verifier } from "./verifier.ts";
 
 export const TAP_FRAGMENT_PARAM = "nostr-push-tap";
 
@@ -91,10 +92,12 @@ const result = (reason: TapCheckFailure | undefined): TapCheckResult =>
  */
 export const checkTappedEventWith = async (
   routing: TapRouting,
-  event: NostrEvent,
+  given: NostrEvent,
   opts: TapCheckOptions,
   verify: Verifier,
 ): Promise<TapCheckResult> => {
+  // One snapshot: what the checks after the (async) verifier read cannot change meanwhile.
+  const event = isEventShape(given) ? copyEvent(given) : given;
   const [before, after] = tapChecks(routing, event, opts);
   if (before) {
     return result(before);

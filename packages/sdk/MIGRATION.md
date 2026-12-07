@@ -110,5 +110,6 @@ nothing, 2.16 drops the genuine copy after a forged one), `rxNostrFetcher` rx-no
 (`use(req, { on: { relays } })`; before it the approved relays are asked, and 3.0.0-3.3.0 find
 nothing while 3.3.1-3.3.4 may),
 `nostrToolsFetcher` nostr-tools >= 2.12.0 (`subscribeEose`). `ndkSigner`'s `nip44` needs
-NDK >= 2.10.1. See the README's "Library versions". A fetcher skips an approved relay whose
+NDK >= 2.10.1 (`NDKNip46Signer`: >= 2.11.1): older ones encrypt with NIP-04 whatever the
+scheme, and `nip44.encrypt` now rejects there instead of returning that. See the README's "Library versions". A fetcher skips an approved relay whose
 URL its library would rewrite into another endpoint (README "Relay URL forms").

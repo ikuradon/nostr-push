@@ -1,0 +1,198 @@
+import type { Server } from "node:http";
+import { base64urlEncode, getPublicKey, randomBytes, utf8Encode } from "@nostr-push/protocol";
+import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import {
+  encryptAes128gcm,
+  generateP256KeyPair,
+  generateVapidKeys,
+  type P256KeyPair,
+  type VapidKeys,
+  vapidAuthorization,
+} from "@nostr-push/protocol/webpush";
+import type { ApnsRequest, ApnsResponse, ApnsSender } from "../src/apns.ts";
+import { Bridge } from "../src/bridge.ts";
+import { type BridgeConfig, makeConfig } from "../src/config.ts";
+import { createLogger } from "../src/log.ts";
+import { createBridgeServer, listen } from "../src/server.ts";
+import { HandleStore } from "../src/store.ts";
+
+export const APP_TOKEN = "app-token-for-tests-only";
+export const NOW = 1764720000;
+export const DEVICE_TOKEN = "ab".repeat(32);
+
+/** Fake APNs: records requests and answers from a queue (default 200). */
+export class FakeApns implements ApnsSender {
+  readonly sent: ApnsRequest[] = [];
+  readonly answers: (ApnsResponse | Error | ((r: ApnsRequest) => ApnsResponse))[] = [];
+
+  async send(r: ApnsRequest): Promise<ApnsResponse> {
+    this.sent.push(r);
+    const a = this.answers.shift() ?? { status: 200, apnsId: `id-${this.sent.length}` };
+    if (a instanceof Error) {
+      throw a;
+    }
+    return typeof a === "function" ? a(r) : a;
+  }
+
+  close(): void {}
+}
+
+export interface Device {
+  ua: P256KeyPair;
+  auth: Uint8Array;
+  p256dh: string;
+}
+
+export const newDevice = async (): Promise<Device> => {
+  const ua = await generateP256KeyPair();
+  return { ua, auth: randomBytes(16), p256dh: base64urlEncode(ua.publicKey) };
+};
+
+export interface Ctx {
+  bridge: Bridge;
+  store: HandleStore;
+  apns: FakeApns;
+  server: Server;
+  base: string;
+  vapid: VapidKeys;
+  logs: string[];
+  config: BridgeConfig;
+  now: { t: number };
+  close(): Promise<void>;
+}
+
+export const setup = async (over: Partial<BridgeConfig> = {}): Promise<Ctx> => {
+  const now = { t: NOW };
+  const config = makeConfig({
+    secretKey: TEST_SECRET_KEYS.bridge,
+    appAuthToken: APP_TOKEN,
+    apns: {
+      teamId: "TEAMID0000",
+      keyId: "KEYID00000",
+      privateKeyPem: "",
+      topic: "com.example.app",
+    },
+    previousPubkeys: [getPublicKey(TEST_SECRET_KEYS.carol)],
+    ...over,
+  });
+  const store = new HandleStore(":memory:");
+  const apns = new FakeApns();
+  const logs: string[] = [];
+  const log = createLogger("debug", "salt", (l) => logs.push(l));
+  const bridge = new Bridge({ config, store, apns, log, now: () => now.t });
+  const server = createBridgeServer(bridge, { maxBodyBytes: config.maxBodyBytes, log });
+  const port = await listen(server, 0, "127.0.0.1");
+  return {
+    bridge,
+    store,
+    apns,
+    server,
+    base: `http://127.0.0.1:${port}`,
+    vapid: await generateVapidKeys(),
+    logs,
+    config,
+    now,
+    close: async () => {
+      await new Promise<void>((r) => server.close(() => r()));
+      store.close();
+    },
+  };
+};
+
+export const call = async (
+  ctx: Ctx,
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; headers: Headers; body: unknown }> => {
+  const res = await fetch(`${ctx.base}${path}`, {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : undefined };
+};
+
+export interface Issued {
+  handle: string;
+  handle_secret: string;
+  endpoint: string;
+  vapid_public_key: string;
+  bridge_proof?: { pubkey: string; expires_at: number; sig: string };
+}
+
+export const issue = async (ctx: Ctx, extra: Record<string, unknown> = {}): Promise<Issued> => {
+  const r = await call(
+    ctx,
+    "POST",
+    "/v1/handles",
+    {
+      environment: "production",
+      device_token: DEVICE_TOKEN,
+      vapid_public_key: ctx.vapid.publicKey,
+      ...extra,
+    },
+    { authorization: `Bearer ${APP_TOKEN}` },
+  );
+  if (r.status !== 201) {
+    throw new Error(`issue failed: ${r.status} ${JSON.stringify(r.body)}`);
+  }
+  return r.body as Issued;
+};
+
+/** A gateway-style RFC 8030 delivery to the bridge endpoint (rewritten to the test port). */
+export const push = async (
+  ctx: Ctx,
+  endpoint: string,
+  opts: {
+    device?: Device;
+    plaintext?: string;
+    body?: Uint8Array;
+    ttl?: string | null;
+    urgency?: string;
+    vapid?: VapidKeys | null;
+    authorization?: string;
+    encoding?: string;
+  } = {},
+): Promise<{ status: number; headers: Headers; body: unknown }> => {
+  const device = opts.device ?? (await newDevice());
+  const body =
+    opts.body ??
+    (await encryptAes128gcm(
+      utf8Encode(opts.plaintext ?? '{"v":1}'),
+      device.ua.publicKey,
+      device.auth,
+    ));
+  const headers: Record<string, string> = { "content-encoding": opts.encoding ?? "aes128gcm" };
+  if (opts.ttl !== null) {
+    headers.ttl = opts.ttl ?? "3600";
+  }
+  if (opts.urgency) {
+    headers.urgency = opts.urgency;
+  }
+  if (opts.authorization !== undefined) {
+    headers.authorization = opts.authorization;
+  } else if (opts.vapid !== null) {
+    headers.authorization = await vapidAuthorization(
+      endpoint,
+      opts.vapid ?? ctx.vapid,
+      "mailto:admin@example.com",
+      { now: ctx.now.t },
+    );
+  }
+  const url = new URL(endpoint);
+  const res = await fetch(`${ctx.base}${url.pathname}`, {
+    method: "POST",
+    headers,
+    body: Buffer.from(body),
+  });
+  const text = await res.text();
+  return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : undefined };
+};
+
+export const wpOf = (r: { payload: string }): Uint8Array => {
+  const p = JSON.parse(r.payload) as { wp: string };
+  return new Uint8Array(Buffer.from(p.wp, "base64"));
+};

@@ -12,7 +12,7 @@ Packages (pnpm workspace, TypeScript, Node LTS):
 - `packages/sw` — dependency-free Service Worker module (`importScripts` and ESM).
 - `packages/gateway` — relay-attached reference gateway (HTTP API, SQLite, NIP-42 privileged reader, Web Push delivery) with integration tests against an in-process relay.
 
-Planned in pilot stage 1: a sample APNs bridge.
+- `examples/apns-bridge` — example Web Push → APNs blind bridge (handles bound to a gateway VAPID key, `bridge_proof`, response mapping, NSE notes).
 
 Spec ambiguities found while implementing are tracked in `docs/spec-notes.md`.
 

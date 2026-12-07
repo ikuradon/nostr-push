@@ -1,0 +1,121 @@
+/** HTTP front end of the bridge (node:http). */
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Bridge, BridgeResult } from "./bridge.ts";
+import type { Logger } from "./log.ts";
+
+class TooLarge extends Error {}
+
+const readBody = (req: IncomingMessage, limit: number): Promise<Uint8Array> =>
+  new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > limit) {
+        req.removeAllListeners("data");
+        req.resume();
+        reject(new TooLarge());
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
+    req.on("error", reject);
+  });
+
+const send = (res: ServerResponse, r: BridgeResult, extra: Record<string, string> = {}) => {
+  const headers: Record<string, string> = { ...extra, ...(r.headers ?? {}) };
+  if (r.body === undefined) {
+    res.writeHead(r.status, headers).end();
+    return;
+  }
+  headers["content-type"] = "application/json";
+  res.writeHead(r.status, headers).end(JSON.stringify(r.body));
+};
+
+const json = (b: Uint8Array): unknown => {
+  try {
+    return JSON.parse(Buffer.from(b).toString("utf8"));
+  } catch {
+    return undefined;
+  }
+};
+
+const DELIVERY = /^\/v1\/apns\/([a-z]+)\/([A-Za-z0-9_-]{1,64})$/;
+const HANDLE = /^\/v1\/handles\/([A-Za-z0-9_-]{1,64})(\/proof|\/token)?$/;
+
+export const createBridgeServer = (
+  bridge: Bridge,
+  opts: { maxBodyBytes: number; log: Logger },
+): Server =>
+  createServer(async (req, res) => {
+    const path = (req.url ?? "/").split("?")[0] as string;
+    const method = req.method ?? "GET";
+    try {
+      if (path === "/.well-known/nostr-push-bridge.json") {
+        const cors = { "access-control-allow-origin": "*" };
+        if (method === "OPTIONS") {
+          send(res, { status: 204 }, { ...cors, "access-control-allow-methods": "GET" });
+        } else if (method === "GET") {
+          send(
+            res,
+            { status: 200, body: bridge.keyDocument() },
+            {
+              ...cors,
+              "cache-control": "max-age=300",
+            },
+          );
+        } else {
+          send(res, { status: 405, body: { error: "method" } });
+        }
+        return;
+      }
+      if (path === "/healthz") {
+        send(res, { status: 200, body: { ok: true } });
+        return;
+      }
+      const body = await readBody(req, opts.maxBodyBytes);
+      const auth = req.headers.authorization;
+      const d = DELIVERY.exec(path);
+      if (d && method === "POST") {
+        send(res, await bridge.deliver(d[1] as string, d[2] as string, req.headers, body));
+        return;
+      }
+      if (path === "/v1/handles" && method === "POST") {
+        send(res, bridge.issueHandle(auth, json(body)));
+        return;
+      }
+      const h = HANDLE.exec(path);
+      if (h) {
+        const handle = h[1] as string;
+        if (h[2] === "/proof" && method === "POST") {
+          send(res, bridge.issueProof(handle, auth, json(body)));
+          return;
+        }
+        if (h[2] === "/token" && method === "PUT") {
+          send(res, bridge.updateToken(handle, auth, json(body)));
+          return;
+        }
+        if (h[2] === undefined && method === "DELETE") {
+          send(res, bridge.revoke(handle, auth));
+          return;
+        }
+      }
+      send(res, { status: 404, body: { error: "not_found" } });
+    } catch (e) {
+      if (e instanceof TooLarge) {
+        send(res, { status: 413, body: { error: "too_large" } }, { connection: "close" });
+        return;
+      }
+      opts.log.error("request failed", { error: e instanceof Error ? e.name : "unknown" });
+      if (!res.headersSent) {
+        send(res, { status: 500, body: { error: "internal" } });
+      }
+    }
+  });
+
+export const listen = async (server: Server, port: number, host: string): Promise<number> => {
+  await new Promise<void>((resolve) => server.listen(port, host, () => resolve()));
+  return (server.address() as AddressInfo).port;
+};

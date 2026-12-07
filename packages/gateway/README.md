@@ -45,9 +45,9 @@ node --env-file=.env packages/gateway/dist/main.js
   privileged ones are verified (authenticated), unverified (a relay that never challenged)
   or the first baseline's boundary, and none advances while an AUTH challenge is pending or
   failed (`docs/spec-notes.md` 16). Schema 3 treats every earlier privileged checkpoint as
-  unverified. No seen id, gap or checkpoint is written for a deleted subscription. Baseline on first REQ, frozen
-  checkpoint during catch-up (a failed commit keeps it frozen), liveness probes advance quiet
-  checkpoints, clamped catch-up windows are reported as `gap`.
+  unverified. No seen id, gap or checkpoint is written for a deleted subscription. Baseline
+  on first REQ, frozen checkpoint during catch-up (a failed commit keeps it frozen),
+  liveness probes advance quiet checkpoints, clamped catch-up windows are reported as `gap`.
 - **Delivery** (`src/delivery/sender.ts`): RFC 8291 `aes128gcm`, padding to 256-byte steps within
   `max_payload_bytes`, RFC 8292 VAPID, TTL/Urgency per category, deadline-bounded retries,
   `404/410 → gone` only for the current endpoint revision, `413 →` one wake-only retry, `429`

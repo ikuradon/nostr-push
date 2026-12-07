@@ -376,6 +376,9 @@ describe("review round 4: AUTH at any time (as in rx-nostr)", () => {
     await waitFor(() => cp(sub.id, "dm", "priv") !== undefined, 8000, "verified checkpoint");
     // Nothing verified before the AUTH; the boundary is kept as first recorded.
     expect(early).toBeUndefined();
+    // Gift wraps withheld since the boundary cannot be told from older ones: a DM gap.
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    expect((diag.body?.gap as { from: number } | null)?.from).toBe(cp(sub.id, "dm", "priv-b"));
     expect(boundary).toBeDefined();
     expect(cp(sub.id, "public", "priv-b")).toBe(boundary);
   });

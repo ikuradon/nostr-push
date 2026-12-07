@@ -151,6 +151,9 @@ describe("schema migrations", () => {
     ins.run("s2", relay, "dm", "priv", 3000);
     ins.run("s2", relay, "dm", "priv-u", 2500);
     ins.run("s2", relay, "dm", "priv-b", 400);
+    // An unverified row newer than the legacy one is kept.
+    ins.run("s2", relay, "public", "priv", 1500);
+    ins.run("s2", relay, "public", "priv-u", 1800);
     v2.db.exec("PRAGMA user_version = 2");
     v2.close();
 
@@ -162,6 +165,9 @@ describe("schema migrations", () => {
     expect(store.getCheckpoint("s2", relay, "dm", "priv")).toBeUndefined();
     expect(store.getCheckpoint("s2", relay, "dm", "priv-u")).toBe(3000);
     expect(store.getCheckpoint("s2", relay, "dm", "priv-b")).toBe(400);
+    expect(store.getCheckpoint("s2", relay, "public", "priv")).toBeUndefined();
+    expect(store.getCheckpoint("s2", relay, "public", "priv-u")).toBe(1800);
+    expect(store.getCheckpoint("s2", relay, "public", "priv-b")).toBe(100);
     expect(SCHEMA_VERSION).toBe(3);
     expect(
       (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,

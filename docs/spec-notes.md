@@ -90,12 +90,14 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     had delivered, so a failed re-challenge reports `auth-required`. Schema 3 moves every
     earlier privileged checkpoint to the unverified role (its socket's standing is unknown)
     and gives it a baseline at the subscription's creation, so an authenticated replay
-    starts there (clamped to the seen retention and reported as a `gap`). No value is ever rolled back, so a
-    late challenge, a reconnect before it, or a deletion cannot lose or restore anything; no
-    checkpoint, seen id or gap is written for a subscription that no longer exists (a read
-    decision that resolves after a deletion restores nothing). The cursor-lag metric uses
-    the point each REQ would resume from (on a relay that has challenged, the verified
-    checkpoint or else the baseline). A relay that challenges
+    starts there (clamped to the seen retention and reported as a `gap`). A DM replay from a
+    baseline less than the margin old reports no `gap`, so a gift wrap withheld in that
+    window is lost silently; the margin bounds what any baseline marks seen. No value is
+    ever rolled back, so a late challenge, a reconnect before it, or a deletion cannot lose
+    or restore anything; no checkpoint, seen id or gap is written for a subscription that
+    no longer exists (a read decision that resolves after a deletion restores nothing). The
+    cursor-lag metric uses the point each REQ would resume from (on a relay that has
+    challenged, the verified checkpoint or else the baseline). A relay that challenges
     and never answers the AUTH leaves the privileged REQs `subscribed` (not caught up) until
     the socket reconnects. Advancement is
     decided when the commit runs: work queued for a REQ that was closed or replaced

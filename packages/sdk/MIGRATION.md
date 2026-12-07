@@ -1,0 +1,61 @@
+# Migrating from 0.1.0
+
+Changes that need attention when upgrading `@nostr-push/sdk` and `@nostr-push/sw`. Ship both
+packages from the same release: the page and the Service Worker share the routing records.
+No IndexedDB schema change; records of 0.1.0 keep working.
+
+## Behaviour changes
+
+- **`record(id)` no longer filters by the active signer.** It returns the local record of that
+  subscription at this gateway, of whichever account, and never calls `getPublicKey()`. The
+  bearer operations (`remove`, `renew`, `rotateToken`, `updateLists`, `activate`, `test`,
+  `suppress`, `diagnostics`, bearer `replaceEndpoint`) use it the same way. If you relied on
+  `record(id)` returning `undefined` for another account's subscription, compare `record.to`.
+- **`remove(id)` returns `"deleted" | "not_found"` and a NIP-98 `404` rejects.** With a local
+  record the bearer token is used; a bearer `404` resolves `"not_found"` and drops the record.
+  Without a record (or with `auth: "nip98"`) a `404` now throws `NostrPushError` (status 404),
+  because it cannot tell "already gone" from "not this account's". A repeated `remove()` of the
+  same id therefore rejects: catch the 404 if you call it twice.
+- **`create()` retires the account's earlier records at the same gateway** and DELETEs them
+  with their own tokens (best effort; leftovers go to `retryRetiredDeletes`). The ids are in the
+  new `CreateResult.retired`. Records of 0.1.0 without an endpoint are retired too. Keeping two
+  subscriptions of one account on one device and gateway is not supported: the Service Worker
+  reads a single store, so a second store's subscription would get generic notifications and
+  no activation or renew from the worker.
+- **`replaceEndpoint()` throws `EndpointExistsError` on `409 endpoint_exists`.** It extends
+  `NostrPushError`; read `existingId` and `removed`. It drops the stale
+  subscription only after the locally known `existingId` takes the endpoint with its own token.
+  With `removed: false`, call `create()` with
+  the new endpoint. `reconcile({ subscription })` handles this itself.
+- **`reconcile()` returns more.** `{ renewed, repaired, failed }` gains `failures` (id, stage,
+  status, code, error) and `removed`. `endpoint_exists` ids are not in `failed`. Code that
+  compares the whole result with `toEqual` needs the two new fields.
+- **Requests time out after 30 s** per attempt (`timeoutMs` on the client; NIP-98 signing is not
+  timed). Set a larger `timeoutMs` if you used slow custom `fetch` functions.
+- **VAPID keys are sent and stored unpadded.** A padded `vapidPublicKey` (or metadata key) is
+  normalised; invalid base64url now throws before the request.
+- **Warm notification taps delete the stored tap record.** The `nostr-push:click` message
+  carries the full routing; do not call `takeNotificationTap` for warm clicks (it returns
+  `undefined`). Cold taps (`#nostr-push-tap=<id>`) are unchanged.
+
+## Type changes
+
+- `DEFAULT_TEXTS.wakeBody` (also on `self.nostrPushSW`) is now a string, not a function; call
+  sites that invoked it must not. `NotificationTexts.wakeBody` accepts a string or a function,
+  and `wakeBodyCount` (`"{count} new notifications"`) is new. Overriding `wakeBody` alone uses it
+  for every count.
+- `ServiceWorkerScopeLike`: `addEventListener` listeners take an `EventLike`,
+  `clients.matchAll` returns a `readonly` array, and `pushManager.subscribe`'s
+  `applicationServerKey` is `ArrayBuffer | string | null`. Custom scope objects written against
+  the old shape may need the same changes; the real `ServiceWorkerGlobalScope` now fits
+  without a cast.
+- `BearerApi.replaceEndpoint` may return `id` (from `409 endpoint_exists`).
+- `RoutingRecord` gains optional `endpoint` and `vapidPublicKey`.
+
+## New
+
+`hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
+is signed by another account than the one it resolved is refused before sending), `CallOptions` (`{ signal }` on every network
+method), `timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
+`retryRetiredDeletes(store, fetch, { signal, timeoutMs })`, `switchGateway({ signal, timeoutMs })`,
+and the re-exports `tapKey`, `TAP_TTL_SECONDS`, `NotificationRouting`.

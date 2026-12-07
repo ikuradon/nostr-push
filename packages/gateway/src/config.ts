@@ -1,6 +1,7 @@
 /** Gateway configuration. Everything secret comes from the environment; see `.env.example`. */
 import {
   base64urlDecode,
+  base64urlEncode,
   type GatewayLimits,
   getPublicKey,
   hexToBytes,
@@ -317,6 +318,17 @@ const reqPlanning = (
   return { ...p, limits: relayLimits(c.limits ?? {}, attached) };
 };
 
+/** Decodes a VAPID key given as base64url (`=` padding tolerated). */
+const vapidKeyBytes = (key: string, which: "public" | "private"): Uint8Array => {
+  try {
+    return base64urlDecode(key);
+  } catch {
+    throw new Error(
+      `VAPID ${which} key must be base64url (A-Z a-z 0-9 - _, padding optional), not standard base64`,
+    );
+  }
+};
+
 export interface ConfigInput
   extends Partial<Omit<GatewayConfig, "timing" | "limits" | "reqPlanning">> {
   timing?: Partial<GatewayTiming>;
@@ -334,13 +346,20 @@ export const makeConfig = (
   },
 ): GatewayConfig => {
   const origin = new URL(c.origin).origin;
-  const vapidBytes = base64urlDecode(c.vapid.publicKey);
+  const vapidBytes = vapidKeyBytes(c.vapid.publicKey, "public");
   if (vapidBytes.length !== 65 || vapidBytes[0] !== 4) {
     throw new Error("VAPID public key must be a 65-byte uncompressed P-256 point");
   }
-  if (base64urlDecode(c.vapid.privateKey).length !== 32) {
+  const vapidPrivate = vapidKeyBytes(c.vapid.privateKey, "private");
+  if (vapidPrivate.length !== 32) {
     throw new Error("VAPID private key must be 32 bytes");
   }
+  // The NIP's wire form is unpadded base64url: a padded key is accepted and published unpadded.
+  const vapid = {
+    ...c.vapid,
+    publicKey: base64urlEncode(vapidBytes),
+    privateKey: base64urlEncode(vapidPrivate),
+  };
   if (!/^(mailto:|https:)/.test(c.vapid.subject)) {
     throw new Error("VAPID subject must be a mailto: or https: URI");
   }
@@ -368,7 +387,7 @@ export const makeConfig = (
     ...(c.contact ? { contact: c.contact } : {}),
     secretKey: c.secretKey,
     pubkey: getPublicKey(c.secretKey),
-    vapid: c.vapid,
+    vapid,
     attachedRelays,
     pushOrigins: c.pushOrigins,
     access: c.access ?? "open",

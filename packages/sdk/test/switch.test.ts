@@ -125,4 +125,30 @@ describe("switchGateway", () => {
     expect(result.failed.map((f) => f.pubkey)).toEqual([TEST_PUBKEYS.bob]);
     expect(result.created.map((c) => c.pubkey)).toEqual([TEST_PUBKEYS.alice]);
   });
+
+  it("does not release the endpoint when aborted during confirm", async () => {
+    const { oldGw, fetchFn, store } = await setup();
+    const ctl = new AbortController();
+    let obtained = false;
+    await expect(
+      switchGateway({
+        gateway: "https://new.example.com",
+        accounts: [{ signer: alice }],
+        store,
+        fetch: fetchFn,
+        signal: ctl.signal,
+        confirm: async () => {
+          ctl.abort(new Error("left the page"));
+          return true;
+        },
+        obtainEndpoint: async () => {
+          obtained = true;
+          throw new Error("unreachable");
+        },
+      }),
+    ).rejects.toThrow("left the page");
+    expect(obtained).toBe(false);
+    expect(oldGw.subs.size).toBe(2);
+    expect((await store.listRecords()).every((r) => !r.retired)).toBe(true);
+  });
 });

@@ -8,19 +8,22 @@ export interface BearerApi {
     sub: string,
     token: string,
     body: { endpoint: string; keys: { p256dh: string; auth: string }; vapid_public_key: string },
-  ): Promise<{ status: number; error?: string }>;
+  ): Promise<{ status: number; error?: string; id?: string }>;
   remove(gateway: string, sub: string, token: string): Promise<boolean>;
 }
 
 const url = (gateway: string, sub: string, suffix = ""): string =>
   `${gateway.replace(/\/$/, "")}/subscriptions/${encodeURIComponent(sub)}${suffix}`;
 
-const errorCode = async (res: Response): Promise<string | undefined> => {
+const errorBody = async (res: Response): Promise<{ error?: string; id?: string }> => {
   try {
-    const b = (await res.json()) as { error?: unknown };
-    return typeof b.error === "string" ? b.error : undefined;
+    const b = (await res.json()) as { error?: unknown; id?: unknown };
+    return {
+      ...(typeof b.error === "string" ? { error: b.error } : {}),
+      ...(typeof b.id === "string" ? { id: b.id } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 };
 
@@ -58,8 +61,8 @@ export const bearerApi = (fetchFn: typeof fetch, timeoutMs?: number): BearerApi 
       if (res.ok) {
         return { status: res.status };
       }
-      const error = await errorCode(res);
-      return error === undefined ? { status: res.status } : { status: res.status, error };
+      // `409 endpoint_exists` carries the id of the account's other subscription.
+      return { status: res.status, ...(await errorBody(res)) };
     },
     async remove(gateway, sub, token) {
       const res = await call(url(gateway, sub), "DELETE", token);

@@ -5,6 +5,7 @@
 import {
   type BridgeProof,
   type Category,
+  canonicalBase64url,
   type GatewayMetadata,
   type Nip07Signer,
   type NostrEvent,
@@ -15,6 +16,7 @@ import {
 import type { RecordStore, RoutingRecord } from "@nostr-push/sw/store";
 import { type CreateResult, NostrPushClient, type PushSubscriptionJson } from "./client.ts";
 import { NostrPushError } from "./errors.ts";
+import { throwIfAborted, withDeadline } from "./http.ts";
 
 export interface SwitchAccount {
   signer: Nip07Signer;
@@ -48,6 +50,10 @@ export interface SwitchGatewayOptions {
   }>;
   fetch?: typeof fetch;
   now?: () => number;
+  /** Bound on each network attempt of the switch (ms, default 30000). */
+  timeoutMs?: number;
+  /** Cancels the switch's requests. */
+  signal?: AbortSignal;
 }
 
 export interface SwitchResult {
@@ -114,6 +120,8 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
         signer: a.signer,
         ...(opts.fetch ? { fetch: opts.fetch } : {}),
         ...(opts.now ? { now: opts.now } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
       }),
   );
   const first = clients[0];
@@ -144,7 +152,11 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
   }
 
   const before = (await opts.store.listRecords()).filter((r) => r.gateway !== newApi && !r.retired);
-  const { subscription, bridgeProof } = await opts.obtainEndpoint(meta.vapid_public_key);
+  // Aborted while the user was deciding (or since): do not release the endpoint.
+  throwIfAborted([opts.signal]);
+  const { subscription, bridgeProof } = await opts.obtainEndpoint(
+    canonicalBase64url(meta.vapid_public_key),
+  );
 
   const created: SwitchResult["created"] = [];
   const failed: SwitchResult["failed"] = [];
@@ -174,25 +186,35 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
   for (const r of before) {
     await opts.store.putRecord({ ...r, retired: true });
   }
-  const pendingDeletes = await retryRetiredDeletes(opts.store, opts.fetch);
+  const pendingDeletes = await retryRetiredDeletes(opts.store, opts.fetch, {
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
   return { status: "switched", losses, created, failed, pendingDeletes };
 };
 
 /**
  * Best-effort bearer DELETE of retired subscriptions (call on every start). Returns the
- * number still pending. `204` and `404` both mean done.
+ * number still pending. `204` and `404` both mean done. Each DELETE is bounded by
+ * `timeoutMs` (default 30000); an aborted `signal` leaves the rest pending.
  */
 export const retryRetiredDeletes = async (
   store: RecordStore,
   fetchFn: typeof fetch = globalThis.fetch.bind(globalThis),
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<number> => {
   const retired = (await store.listRecords()).filter((r: RoutingRecord) => r.retired);
   let pending = 0;
   for (const r of retired) {
     try {
-      const res = await fetchFn(
-        `${r.gateway.replace(/\/$/, "")}/subscriptions/${encodeURIComponent(r.sub)}`,
-        { method: "DELETE", headers: { Authorization: `Bearer ${r.token}` } },
+      const res = await withDeadline(
+        (signal) =>
+          fetchFn(`${r.gateway.replace(/\/$/, "")}/subscriptions/${encodeURIComponent(r.sub)}`, {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${r.token}` },
+            signal,
+          }),
+        { signals: [opts.signal], timeoutMs: opts.timeoutMs ?? 30000 },
       );
       if (res.status === 204 || res.status === 404) {
         await store.deleteRecord(r.gateway, r.sub, r.to);

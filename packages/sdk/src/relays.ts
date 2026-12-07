@@ -135,6 +135,7 @@ export const queryVerified = async (
     // A throwing fetcher ends the search with what was verified.
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", stop);
     ctl.abort();
     try {
       it?.return?.()?.catch(() => undefined);

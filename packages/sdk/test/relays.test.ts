@@ -1,4 +1,6 @@
 /** SDK-side verification of fetched events, NIP-65 read relays, NIP-11 back-link, tap targets. */
+
+import { getEventListeners } from "node:events";
 import { finalizeEvent, KIND, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { describe, expect, it, vi } from "vitest";
@@ -172,6 +174,19 @@ describe("verifyFetched", async () => {
 });
 
 describe("queryVerified", () => {
+  it("removes its abort listener from the caller's signal when it ends", async () => {
+    const ctl = new AbortController();
+    for (let i = 0; i < 3; i++) {
+      const { fetcher } = listFetcher([{ event: note, relay: R1 }]);
+      await queryVerified(fetcher, byId, [R1], {
+        timeoutMs: 1000,
+        verify: verifyEvent,
+        signal: ctl.signal,
+      });
+    }
+    expect(getEventListeners(ctl.signal, "abort")).toHaveLength(0);
+  });
+
   it("asks only the normalised, deduplicated relays with a copy of the filter", async () => {
     const { fetcher, calls } = listFetcher([]);
     await queryVerified(fetcher, byId, ["wss://relay.one.example", R1, "bad", R2], {

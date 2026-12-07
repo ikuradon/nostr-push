@@ -4,7 +4,7 @@
  * Service Worker, cross-tab coordination, account binding, prompt-free upkeep and typed
  * outcomes. Nothing runs or listens until `start()`.
  */
-import { Manager } from "./core.ts";
+import { facade, Manager } from "./core.ts";
 import type { NostrPush, NostrPushOptions } from "./types.ts";
 
 export type { FailOutcome, FailReason, Outcome, OutcomeAction } from "../outcome.ts";
@@ -16,4 +16,5 @@ export type * from "./types.ts";
  * Creates the manager. Throws `TypeError` for a store without `updateValue`, a bad
  * `gateway`, `signTimeoutMs` or `defaultCategories`.
  */
-export const createNostrPush = (opts: NostrPushOptions = {}): NostrPush => new Manager(opts);
+export const createNostrPush = (opts: NostrPushOptions = {}): NostrPush =>
+  facade(new Manager(opts));

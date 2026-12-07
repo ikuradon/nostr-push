@@ -1,6 +1,6 @@
 /** A manager wired to the fakes (one "tab"); share parts between calls to model several tabs. */
 import { MemoryRecordStore } from "@nostr-push/sw/store";
-import { createNostrPush } from "../manager/index.ts";
+import { facade, Manager } from "../manager/core.ts";
 import type { NostrPush, NostrPushOptions } from "../manager/types.ts";
 import {
   FakeBroadcastHub,
@@ -17,7 +17,10 @@ import { FakeGateway } from "./fake-gateway.ts";
 import { type FakeSigner, fakeSigner } from "./fake-signer.ts";
 
 export interface TestPush {
+  /** What `createNostrPush` returns. */
   push: NostrPush;
+  /** The manager behind `push` (internals such as the click buffer). */
+  manager: Manager;
   gateway: FakeGateway;
   signer: FakeSigner;
   store: MemoryRecordStore;
@@ -32,7 +35,8 @@ export interface TestPush {
   clock: FakeClock;
 }
 
-export interface TestPushOverrides extends Partial<Omit<TestPush, "push" | "serviceWorker">> {
+export interface TestPushOverrides
+  extends Partial<Omit<TestPush, "push" | "manager" | "serviceWorker">> {
   /** Manager options; `platform` entries override the fakes. */
   options?: NostrPushOptions;
   /** The configured `gateway` option (default: the fake gateway's origin; `null`: none). */
@@ -60,7 +64,7 @@ export const createTestPush = (over: TestPushOverrides = {}): TestPush => {
   const clock = over.clock ?? new FakeClock();
   const options = over.options ?? {};
   const configured = over.configuredGateway === undefined ? gateway.origin : over.configuredGateway;
-  const push = createNostrPush({
+  const manager = new Manager({
     ...(configured !== null ? { gateway: configured } : {}),
     signer,
     store,
@@ -80,7 +84,8 @@ export const createTestPush = (over: TestPushOverrides = {}): TestPush => {
     },
   });
   return {
-    push,
+    push: facade(manager),
+    manager,
     gateway,
     signer,
     store,

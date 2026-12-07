@@ -121,7 +121,7 @@ describe("Service Worker messages", () => {
       t.serviceWorker.post({ type: MESSAGE_CLICK, notification: { n: i } });
     }
     await tick();
-    const clicks = (t.push as unknown as { clicks: { notification: { n: number } }[] }).clicks;
+    const clicks = t.manager.clicks as { notification: { n: number } }[];
     // Bounded: the newest 32 are kept for the tap pipeline.
     expect(clicks).toHaveLength(32);
     expect(clicks[0]?.notification.n).toBe(8);

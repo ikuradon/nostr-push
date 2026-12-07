@@ -102,6 +102,8 @@ export interface ServiceWorkerContainerLike {
   readonly ready: Promise<{ pushManager: PushManagerLike }>;
   addEventListener(type: "message", listener: (event: MessageEventLike) => void): void;
   removeEventListener(type: "message", listener: (event: MessageEventLike) => void): void;
+  /** Starts delivering messages queued before a listener was added. */
+  startMessages?(): void;
 }
 
 export interface NotificationLike {

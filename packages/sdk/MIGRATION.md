@@ -102,6 +102,10 @@ README), `@nostr-push/sdk/nostr-login` (`trackNostrLogin`). New in the main entr
 `nip11Url`, `confirmAttachedRelays`, `nip11Fetch`), and `ndkFetcher`, `nostrToolsFetcher`,
 `rxNostrFetcher` in the adapter entries.
 
+`@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
+APIs, `createTestPush()`, and the contract suites `recordStoreContract` and
+`eventFetcherContract` (see the README's "Testing"). Nothing else imports it.
+
 The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7`,
 `rx-nostr >= 3`). The new fetchers need newer versions; on older ones they find nothing, or a
 forged copy can hide the event (fail-closed), and no version sends a REQ to a relay other than

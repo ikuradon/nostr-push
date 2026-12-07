@@ -36,8 +36,15 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   a rejection, and re-apply with `modify` / `updateLists` (a cancellation during these steps
   is reported there too). Errors before the gateway answered still reject.
 - **`reconcile()` returns more.** `{ renewed, repaired, failed }` gains `failures` (id, stage,
-  status, code, error) and `removed`. `endpoint_exists` ids are not in `failed`. Code that
-  compares the whole result with `toEqual` needs the two new fields.
+  status, code, error), `removed` and `recreated`. `endpoint_exists` ids are not in `failed`.
+  Code that compares the whole result with `toEqual` needs the three new fields.
+- **`reconcile()` re-creates with the record's preferences.** After an unknown
+  `endpoint_exists` it sends the replaced record's last known preferences and PATCHes them
+  onto an adopted subscription (one more NIP-98 signature when they differ). Each re-create is
+  in `recreated` (`from`, `id`, `settings`, `preferences: "applied" | "none" | "failed"`,
+  `error`). Records written before this release have no preferences (`"none"`): the gateway's
+  settings are left as they are, so re-apply the user's preferences with `modify`. Records gain
+  them on the next `create`, `read`, `change` or `modify`.
 - **Requests time out after 30 s** per attempt (`timeoutMs` on the client; NIP-98 signing is not
   timed). Set a larger `timeoutMs` if you used slow custom `fetch` functions.
 - **VAPID keys are sent and stored unpadded.** A padded `vapidPublicKey` (or metadata key) is
@@ -58,12 +65,12 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   the old shape may need the same changes; the real `ServiceWorkerGlobalScope` now fits
   without a cast.
 - `BearerApi.replaceEndpoint` may return `id` (from `409 endpoint_exists`).
-- `RoutingRecord` gains optional `endpoint` and `vapidPublicKey`.
-- `CreateResult` gains `incomplete`.
+- `RoutingRecord` gains optional `endpoint`, `vapidPublicKey` and `preferences`.
+- `CreateResult` gains `incomplete`; `ReconcileResult` gains `recreated`.
 
 ## New
 
-`CreateIncomplete`, `hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
+`CreateIncomplete`, `ReconcileRecreate`, `hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
 is signed by another account than the one it resolved is refused before sending), `CallOptions` (`{ signal }` on every network
 method), `timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
 `retryRetiredDeletes(store, fetch, { signal, timeoutMs })`, `switchGateway({ signal, timeoutMs })`,

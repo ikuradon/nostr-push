@@ -1,4 +1,4 @@
-/** Issue #16: create() after the record is stored. */
+/** Issue #16: create() after the record is stored, and the preferences of reconcile's re-create. */
 import { finalizeEvent, type Nip07Signer } from "@nostr-push/protocol";
 import { sampleContactList, TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -7,10 +7,13 @@ import {
   MemoryRecordStore,
   NostrPushClient,
   NostrPushError,
+  type RoutingRecord,
 } from "../src/index.ts";
 import { MockGateway } from "./mock-gateway.ts";
 
+const API = "https://push.example.com/v1";
 const E1 = "https://web.push.apple.com/send/one";
+const E2 = "https://web.push.apple.com/send/two";
 const alice: Nip07Signer = {
   getPublicKey: async () => TEST_PUBKEYS.alice,
   signEvent: async (t) => finalizeEvent(t, TEST_SECRET_KEYS.alice),
@@ -24,6 +27,14 @@ const input = (endpoint: string, over: Partial<CreateInput> = {}): CreateInput =
   subscription: { endpoint, keys: { p256dh: "BAAA", auth: "AAAA" } },
   ...over,
 });
+const elsewhere = () =>
+  new NostrPushClient({
+    gateway: gw.origin,
+    store: new MemoryRecordStore(),
+    signer: alice,
+    fetch: gw.fetch,
+    now: () => gw.now,
+  });
 const networkError = () => {
   throw new TypeError("network error");
 };
@@ -64,10 +75,11 @@ describe("create resolves once the record is stored", () => {
       change: { preferences: { categories: ["dm"] } },
     });
     expect((r.incomplete[0] as { error: unknown }).error).toBeInstanceOf(NostrPushError);
-    // The record holds the new (only working) token.
+    // The record holds the new (only working) token and the gateway's actual preferences.
     const rec = await client.record(r.settings.id);
     expect(rec?.token).toBe(gw.subs.get(r.settings.id)?.token);
-    expect(r.settings.preferences.categories).not.toContain("dm");
+    expect(rec?.preferences?.categories).toEqual(r.settings.preferences.categories);
+    expect(rec?.preferences?.categories).not.toContain("dm");
   });
 
   it("reports a failed read after the PATCH met 409", async () => {
@@ -99,5 +111,109 @@ describe("create resolves once the record is stored", () => {
   it("is complete (empty incomplete) on success", async () => {
     const r = await client.create(input(E1, { preferences: { categories: ["reply"] } }));
     expect(r.incomplete).toEqual([]);
+    expect((await client.record(r.settings.id))?.preferences?.categories).toEqual(["reply"]);
+  });
+});
+
+describe("records keep the last known preferences", () => {
+  it("updates them on change, modify and read", async () => {
+    const { settings } = await client.create(input(E1));
+    await client.change(settings.id, { preferences: { categories: ["mention"] } }, 2);
+    expect((await client.record(settings.id))?.preferences?.categories).toEqual(["mention"]);
+    await client.modify(settings.id, () => ({ preferences: { categories: ["dm", "reply"] } }));
+    expect((await client.record(settings.id))?.preferences?.categories).toEqual(["dm", "reply"]);
+    // Changed by another device: a read brings the record up to date.
+    const sub = gw.subs.get(settings.id);
+    if (sub) {
+      sub.settings.preferences = { ...sub.settings.preferences, categories: ["zap"] };
+    }
+    await client.read(settings.id);
+    expect((await client.record(settings.id))?.preferences?.categories).toEqual(["zap"]);
+  });
+});
+
+describe("reconcile re-creates with the record's last known preferences", () => {
+  /** Alice's flagged record `x` (E1) and another subscription on the gateway holding E2. */
+  const setup = async (prefs: RoutingRecord["preferences"] | undefined) => {
+    const own = new MemoryRecordStore();
+    const created = await new NostrPushClient({
+      gateway: gw.origin,
+      store: own,
+      signer: alice,
+      fetch: gw.fetch,
+      now: () => gw.now,
+    }).create(input(E1));
+    const xr = (await own.getRecord(API, created.settings.id, TEST_PUBKEYS.alice)) as RoutingRecord;
+    const { preferences: _p, ...legacy } = xr;
+    await store.putRecord({
+      ...legacy,
+      endpointNeedsUpdate: true,
+      ...(prefs ? { preferences: prefs } : {}),
+    });
+    const y = await elsewhere().create(input(E2));
+    gw.overrides.push({
+      method: "PUT",
+      path: /\/endpoint$/,
+      respond: () =>
+        new Response(JSON.stringify({ error: "endpoint_exists", id: y.settings.id }), {
+          status: 409,
+        }),
+    });
+    return { x: xr, y: y.settings };
+  };
+  const dmOnly = {
+    categories: ["dm" as const],
+    from: "all" as const,
+    mutes: {},
+    public_mute_list: true,
+  };
+
+  it("applies them to the adopted subscription and reports the re-create", async () => {
+    const { x, y } = await setup(dmOnly);
+    expect(y.preferences.categories).not.toEqual(["dm"]);
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.repaired).toEqual([y.id]);
+    expect(out.removed).toEqual([x.sub]);
+    expect(out.recreated).toEqual([
+      { from: x.sub, id: y.id, settings: expect.any(Object), preferences: "applied" },
+    ]);
+    expect(out.recreated[0]?.settings.preferences.categories).toEqual(["dm"]);
+    expect(gw.subs.get(y.id)?.settings.preferences.categories).toEqual(["dm"]);
+    expect((await client.record(y.id))?.preferences?.categories).toEqual(["dm"]);
+    // The POST carried them as well (used when the gateway creates anew).
+    const post = gw.seen
+      .filter((s) => s.method === "POST" && s.path === "/v1/subscriptions")
+      .at(-1);
+    expect((post?.body as { preferences?: unknown } | undefined)?.preferences).toEqual(dmOnly);
+  });
+
+  it("sends them with the create when the gateway creates anew", async () => {
+    const { x, y } = await setup(dmOnly);
+    gw.subs.delete(y.id);
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    const id = out.recreated[0]?.id as string;
+    expect(id).not.toBe(y.id);
+    expect(out.recreated).toMatchObject([{ from: x.sub, id, preferences: "applied" }]);
+    expect(gw.subs.get(id)?.settings.preferences.categories).toEqual(["dm"]);
+    expect(gw.seen.some((s) => s.method === "PATCH")).toBe(false);
+  });
+
+  it("reports a legacy record without preferences as none and leaves the settings alone", async () => {
+    const { x, y } = await setup(undefined);
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.recreated).toEqual([
+      { from: x.sub, id: y.id, settings: expect.any(Object), preferences: "none" },
+    ]);
+    expect(gw.seen.some((s) => s.method === "PATCH")).toBe(false);
+  });
+
+  it("reports a failed PATCH as failed, still repaired", async () => {
+    const { x, y } = await setup(dmOnly);
+    gw.overrides.push({ method: "PATCH", path: PATCH, respond: fail(500, "internal") });
+    const out = await client.reconcile({ subscription: input(E2).subscription });
+    expect(out.repaired).toEqual([y.id]);
+    expect(out.failed).toEqual([]);
+    expect(out.recreated).toMatchObject([{ from: x.sub, id: y.id, preferences: "failed" }]);
+    expect(out.recreated[0]?.error).toBeInstanceOf(NostrPushError);
   });
 });

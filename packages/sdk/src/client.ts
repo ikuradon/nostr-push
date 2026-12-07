@@ -20,6 +20,7 @@ import {
   type Nip07Signer,
   type NostrEvent,
   offeredRelays,
+  type Preferences,
   type PreferencesInput,
   type RelaysInput,
   type RenewResponse,
@@ -136,6 +137,23 @@ export interface ReconcileFailure {
   error: unknown;
 }
 
+/** A subscription `reconcile` re-created after an unknown `endpoint_exists`. */
+export interface ReconcileRecreate {
+  /** The flagged subscription that was replaced. */
+  from: string;
+  /** The subscription now holding the endpoint (usually an existing one, adopted). */
+  id: string;
+  settings: Settings;
+  /**
+   * The replaced record's last known preferences: `"applied"` they are on `id` (sent with the
+   * create, or PATCHed onto an adopted subscription); `"none"` the record had none (older
+   * records), so `id` keeps the gateway's settings; `"failed"` they could not be applied
+   * (`error`). On `"none"` and `"failed"` apply the user's preferences with `modify`.
+   */
+  preferences: "applied" | "none" | "failed";
+  error?: unknown;
+}
+
 export interface ReconcileResult {
   renewed: string[];
   repaired: string[];
@@ -145,6 +163,8 @@ export interface ReconcileResult {
   failures: ReconcileFailure[];
   /** Stale subscriptions dropped because the endpoint belongs to another one (`endpoint_exists`). */
   removed: string[];
+  /** Re-creates after an unknown `endpoint_exists` (their ids are also in `repaired`). */
+  recreated: ReconcileRecreate[];
 }
 
 export type SettingsChange = Omit<ChangeBody, "generation">;
@@ -448,6 +468,7 @@ export class NostrPushClient {
       expiresAt: settings.expires_at,
       endpoint: input.subscription.endpoint,
       vapidPublicKey,
+      preferences: settings.preferences,
     });
     await this.store.deleteValue(pendingKey);
     await this.store.setValue<SelectedGateway>(SELECTED_KEY, {
@@ -566,7 +587,20 @@ export class NostrPushClient {
       undefined,
       opts,
     );
+    await this.#remember(body, opts);
     return body;
+  }
+
+  /** Keeps the gateway's preferences on the local record of `settings.id`, if there is one. */
+  async #remember(settings: Settings, opts: CallOptions): Promise<void> {
+    const r = await this.record(settings.id, opts);
+    if (!r) {
+      return;
+    }
+    const preferences: Preferences = settings.preferences;
+    await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
+      cur ? { ...cur, preferences } : undefined,
+    );
   }
 
   /** PATCH with an explicit generation (stored + 1). Throws `409 generation` if stale. */
@@ -583,6 +617,7 @@ export class NostrPushClient {
       { ...change, generation },
       opts,
     );
+    await this.#remember(body, opts);
     return body;
   }
 
@@ -924,6 +959,7 @@ export class NostrPushClient {
       failed: [],
       failures: [],
       removed: [],
+      recreated: [],
     };
     const call: CallOptions = opts.signal ? { signal: opts.signal } : {};
     await this.resumePendingActivations(call);
@@ -995,25 +1031,29 @@ export class NostrPushClient {
             );
             continue;
           }
+          let created: CreateResult;
           try {
-            const created = await this.#create(
+            created = await this.#create(
               {
                 subscription: opts.subscription,
                 ...(opts.vapidPublicKey ? { vapidPublicKey: opts.vapidPublicKey } : {}),
+                ...(r.preferences ? { preferences: r.preferences } : {}),
               },
               call,
               r.to,
             );
-            out.repaired.push(created.settings.id);
-            for (const id of created.retired) {
-              if (!out.removed.includes(id)) {
-                out.removed.push(id);
-              }
-            }
           } catch (ce) {
             // Reported as the endpoint_exists it is; the create's own error is `error`.
             endpointExists(ce);
+            continue;
           }
+          out.repaired.push(created.settings.id);
+          for (const id of created.retired) {
+            if (!out.removed.includes(id)) {
+              out.removed.push(id);
+            }
+          }
+          out.recreated.push(await this.#carryPreferences(r, created, call));
           continue;
         }
       }
@@ -1027,6 +1067,42 @@ export class NostrPushClient {
       }
     }
     return out;
+  }
+
+  /**
+   * After reconcile's re-create of `r`: puts `r`'s last known preferences on the subscription
+   * that now holds the endpoint. A `200` re-create keeps the adopted subscription's stored
+   * settings and ignores the body, so they are PATCHed when they differ. Never throws.
+   */
+  async #carryPreferences(
+    r: RoutingRecord,
+    created: CreateResult,
+    opts: CallOptions,
+  ): Promise<ReconcileRecreate> {
+    const base = { from: r.sub, id: created.settings.id };
+    if (!r.preferences) {
+      return { ...base, settings: created.settings, preferences: "none" };
+    }
+    const lost = created.incomplete.find((i) => i.stage === "settings");
+    if (lost) {
+      return { ...base, settings: created.settings, preferences: "failed", error: lost.error };
+    }
+    const wanted = r.preferences;
+    try {
+      const meta = await this.metadata(false, opts);
+      const desired = fillPreferences(wanted, meta.preferences);
+      const settings = isEqual(desired, created.settings.preferences)
+        ? created.settings
+        : await this.modify(
+            created.settings.id,
+            (cur) => (isEqual(desired, cur.preferences) ? undefined : { preferences: wanted }),
+            3,
+            opts,
+          );
+      return { ...base, settings, preferences: "applied" };
+    } catch (error) {
+      return { ...base, settings: created.settings, preferences: "failed", error };
+    }
   }
 
   /** Records the endpoint and VAPID key on a 0.1.0 record that has none. */

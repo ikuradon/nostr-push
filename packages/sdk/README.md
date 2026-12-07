@@ -36,7 +36,12 @@ What the client implements:
   (bearer, NIP-98 on `origin_change_requires_nip98`), `updateLists`, `activate`, `test`,
   `suppress`, `rotateToken`, `diagnostics`, `resumePendingActivations`, and `reconcile()`
   (start-up upkeep: early activation codes, due renewals, endpoint repair; per-record
-  `failures` with stage, status and code).
+  `failures` with stage, status and code; re-creates in `recreated`).
+- Records keep the subscription's last known preferences (from `create`, `read`, `change`,
+  `modify`). When `reconcile` re-creates after an unknown `endpoint_exists`, it sends them and
+  PATCHes them onto an adopted subscription (a `200` re-create ignores the body);
+  `recreated[].preferences` is `"applied"`, `"none"` (an older record without them: re-apply
+  with `modify`) or `"failed"` (`error`).
 - Bearer operations (`remove`, `renew`, `rotateToken`, `updateLists`, `activate`, `test`,
   `suppress`, `diagnostics`, bearer `replaceEndpoint`, `record`) find the record by gateway
   and subscription id, of whichever account, and never call the signer. `remove` returns

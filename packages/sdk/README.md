@@ -28,6 +28,9 @@ What the client implements:
   on `200` the stored settings are adopted, and differences are PATCHed automatically only
   when the returned `create_id` is the one sent and `generation` is `1` (`409` → adopt).
   `413` → retry without `lists`, then bearer `POST /lists` per list. `401` → re-sign once.
+  Once the gateway accepted the create and the record is stored, `create` resolves: a failed
+  PATCH (or read after its `409`) or a list not delivered is listed in
+  `CreateResult.incomplete` (`stage`, the `change` or `lists`, `error`) for the app to retry.
 - `change` (PATCH with `generation`), `modify` (read, merge, retry on `409 generation`),
   `list`, `read`, `remove`, `renew` (never for a retired record), `replaceEndpoint`
   (bearer, NIP-98 on `origin_change_requires_nip98`), `updateLists`, `activate`, `test`,

@@ -64,6 +64,28 @@ export interface CreateInput {
   privateMutes?: string;
 }
 
+/**
+ * A step after the gateway accepted the create that failed. The record is stored and the
+ * subscription exists either way; `settings` in the result is what the gateway holds as far as
+ * known.
+ */
+export type CreateIncomplete =
+  | {
+      /**
+       * The PATCH of a lost create's differences (or the read after its `409`) failed: `change`
+       * is not on the gateway, or it is unknown whether it is.
+       */
+      stage: "settings";
+      change: SettingsChange;
+      error: unknown;
+    }
+  | {
+      /** A list re-sent alone after `413` was not delivered; send it with `updateLists`. */
+      stage: "lists";
+      lists: NostrEvent[];
+      error: unknown;
+    };
+
 export interface CreateResult {
   settings: Settings;
   /** `true` for `201`, `false` for a `200` re-create (stored settings adopted). */
@@ -76,6 +98,12 @@ export interface CreateResult {
    * `retryRetiredDeletes`.
    */
   retired: string[];
+  /**
+   * Follow-up steps that failed after the gateway accepted the create (empty when complete).
+   * Once the gateway answered and the record is stored, `create()` resolves rather than
+   * rejects: the new token is the only one that works, so the record is kept.
+   */
+  incomplete: CreateIncomplete[];
 }
 
 /** Per-call options of every client method that talks to the network. */
@@ -446,9 +474,16 @@ export class NostrPushClient {
     }
     await this.#deleteStale(retired, opts);
 
+    // From here on nothing rejects: the record holds the only working token, so a failed
+    // follow-up step is reported in `incomplete` instead.
+    const incomplete: CreateIncomplete[] = [];
     if (listsDeferred && input.lists) {
       for (const list of input.lists) {
-        await this.updateLists(settings.id, [list], opts);
+        try {
+          await this.updateLists(settings.id, [list], opts);
+        } catch (error) {
+          incomplete.push({ stage: "lists", lists: [list], error });
+        }
       }
     }
 
@@ -462,20 +497,30 @@ export class NostrPushClient {
             settings = await this.change(settings.id, diff, settings.generation + 1, opts);
             patched = true;
           } catch (e) {
-            if (!(e instanceof NostrPushError && e.status === 409)) {
-              throw e;
+            try {
+              if (!(e instanceof NostrPushError && e.status === 409)) {
+                throw e;
+              }
+              // Edited meanwhile: the newer settings stay.
+              settings = await this.read(settings.id, opts);
+            } catch (error) {
+              incomplete.push({ stage: "settings", change: diff, error });
             }
-            settings = await this.read(settings.id, opts);
           }
         }
       }
     }
-    await this.resumePendingActivations(opts);
+    try {
+      await this.resumePendingActivations(opts);
+    } catch {
+      // Codes are kept and retried on the next start.
+    }
     return {
       settings,
       created: res.status === 201,
       patched,
       retired: retired.map((r) => r.sub),
+      incomplete,
     };
   }
 

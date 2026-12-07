@@ -27,6 +27,14 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   subscription only after the locally known `existingId` takes the endpoint with its own token.
   With `removed: false`, call `create()` with
   the new endpoint. `reconcile({ subscription })` handles this itself.
+- **`create()` resolves once the record is stored.** After the gateway accepted the create
+  (the new token is the only working one, and it is stored), a failed follow-up step no longer
+  rejects: the PATCH of a lost create's differences (or the read after its `409`) and lists
+  re-sent after `413` are listed in the new `CreateResult.incomplete`
+  (`{ stage: "settings", change, error }` or `{ stage: "lists", lists, error }`). Before, the
+  call rejected although the record was already stored. Check `incomplete` where you relied on
+  a rejection, and re-apply with `modify` / `updateLists` (a cancellation during these steps
+  is reported there too). Errors before the gateway answered still reject.
 - **`reconcile()` returns more.** `{ renewed, repaired, failed }` gains `failures` (id, stage,
   status, code, error) and `removed`. `endpoint_exists` ids are not in `failed`. Code that
   compares the whole result with `toEqual` needs the two new fields.
@@ -51,10 +59,11 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   without a cast.
 - `BearerApi.replaceEndpoint` may return `id` (from `409 endpoint_exists`).
 - `RoutingRecord` gains optional `endpoint` and `vapidPublicKey`.
+- `CreateResult` gains `incomplete`.
 
 ## New
 
-`hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
+`CreateIncomplete`, `hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
 is signed by another account than the one it resolved is refused before sending), `CallOptions` (`{ signal }` on every network
 method), `timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
 `retryRetiredDeletes(store, fetch, { signal, timeoutMs })`, `switchGateway({ signal, timeoutMs })`,

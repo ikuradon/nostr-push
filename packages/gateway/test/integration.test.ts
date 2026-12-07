@@ -234,7 +234,8 @@ describe("integration", () => {
   });
 
   it("413 → one wake-only retry; storm coalescing → one counted wake", async () => {
-    await h.start({ timing: { burstLimit: 2, burstWindowSeconds: 1 } });
+    // A window wide enough that a burst published under load stays in one window.
+    await h.start({ timing: { burstLimit: 2, burstWindowSeconds: 2 } });
     const dev = await h.push.device("alice");
     const sub = await h.subscribe(alice, dev);
     await h.ready();
@@ -243,7 +244,7 @@ describe("integration", () => {
     h.relay.publish(note(bob, [["p", A]], "x".repeat(200)));
     await waitFor(() => h.push.attempts.filter((a) => a.device === "alice").length >= 2);
     h.push.status.delete("alice");
-    await sleep(1100);
+    await sleep(2100);
 
     for (let i = 0; i < 5; i++) {
       h.relay.publish(note(bob, [["p", A]], `burst ${i}`));

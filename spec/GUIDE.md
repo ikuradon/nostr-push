@@ -1,6 +1,6 @@
 # Nostr Web Push Gateway: implementation guide
 
-*Non-normative.* This guide accompanies [NIP-WP](NIP-WP.md). NIP-9A references are to [nostr-protocol/nips PR #2194](https://github.com/nostr-protocol/nips/pull/2194) at revision `8034a82`. The NIP fixes the wire contract; this document is SHOULD-level advice for building a gateway, running an attached relay, operating a vendor bridge and writing a client SDK. It describes how the reference implementation is meant to work. Other implementations may differ as long as they keep the NIP's observable behaviour. Where this guide uses MUST it repeats a rule whose violation breaks safety or the NIP's guarantees, not an additional wire rule.
+*Non-normative.* This guide accompanies [NIP-WP](NIP-WP.md). NIP-9A references are to [nostr-protocol/nips PR #2194](https://github.com/nostr-protocol/nips/pull/2194) at revision [`8034a82`](https://github.com/nostr-protocol/nips/blob/8034a82bcd6ffa9cb31cbabd06ef520ed954cc16/9a.md). The NIP fixes the wire contract; this document is SHOULD-level advice for building a gateway, running an attached relay, operating a vendor bridge and writing a client SDK. It describes how the reference implementation is meant to work. Other implementations may differ as long as they keep the NIP's observable behaviour. Where this guide uses MUST it repeats a rule whose violation breaks safety or the NIP's guarantees, not an additional wire rule.
 
 Contents: 1 Gateway internals · 2 Relay operators · 3 Vendor bridges · 4 iOS notes · 5 Client SDK · 6 Pilot stages and deferred features.
 
@@ -86,8 +86,9 @@ A crash after a push service accepted a push but before the gateway recorded it 
 ### 1.5 NIP-9A ingest
 
 - Callback URL: one per subscription per relay, at least 128 bits of entropy; it alone identifies both.
+- Callback URL: `https://<gateway>/<path with the secret>`, no query, no fragment (`isCallbackUrl`).
 - Challenge: answer `GET ?challenge=` with `200` and the percent-decoded value exactly (RFC 3986 decoding: `+` stays `+`; no trailing newline), `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`. Read `challenge` from anywhere in the query; the first one wins. Mark the relay `callback-verified`.
-- Challenge size is **local policy, not interop**: NIP-9A sets no bound, so a gateway should echo any challenge a relay can reasonably send. The reference helper `answerChallenge`, which the gateway's callback route uses from stage 2, echoes up to 4096 bytes (UTF-8, after decoding; `MAX_CHALLENGE_BYTES`) and answers `400` above that, to an absent challenge or to malformed percent-encoding. Relays commonly send 16–32 random bytes as base64url or hex. `supports9a`, `answerChallenge` and the interop vectors (`nip11Vectors`, `challengeVectors`) are in `@nostr-push/protocol` and its `fixtures`.
+- Challenge size is **local policy, not interop**: NIP-9A sets no bound, so a gateway should echo any challenge a relay can reasonably send. The reference helper `answerChallenge`, which the gateway's callback route uses from stage 2, echoes up to 4096 bytes (UTF-8, after decoding; `MAX_CHALLENGE_BYTES`) and answers `400` above that, to an absent or empty challenge, or to malformed percent-encoding. A refusal fails verification, so the relay rejects the subscription. Relays commonly send 16–32 random bytes as base64url or hex. `supports9a`, `answerChallenge`, `isCallbackUrl` and the vectors are in `@nostr-push/protocol` and its `fixtures`: `nip11Vectors`, `callbackVectors` and `challengeVectors` are portable interop vectors; `localChallengeVectors` encode this gateway's own policy (the bound, the answer to an empty challenge) and are not interop requirements.
 - `POST`: the NIP fixes what `200` acknowledges (accepted, no retry) and what `404` means (retired). The reference gateway answers `200` only after the body is durably stored, processes it asynchronously and deletes the stored body once processed. A `gone` subscription answers `200` without storing. Unknown or revoked callbacks answer `404`. Rate limit per callback URL. Ignore a body whose `relay` does not normalise to the callback's relay.
 - Missing `event`: refetch anonymously only from an attached relay, or with `watches_external` and `refetch: true` for that relay; never AUTH. Otherwise, or on failure, do not notify; report `callback-degraded`.
 - Inline and refetched events pass identical checks: id equals the callback `id`, id is the correct hash, signature verifies, addressed to the subscription's pubkey. A failing event is dropped silently and counted as `callback-degraded`.
@@ -173,7 +174,7 @@ The NIP states the grant abstractly. Constraints for the attached relay:
 
 ### 2.2 Advertising
 
-Add `push_gateway` to NIP-11 and, if NIP-9A is supported, the string `"9a"` to `supported_nips` (NIP-9A's own requirement; there is no other signal). Typed NIP-11 decoders must accept that string entry among the integers.
+Add `push_gateway` to NIP-11 and, if NIP-9A is supported, the string `"9a"` to `supported_nips` (NIP-9A's own requirement; there is no other signal). Typed NIP-11 decoders must accept that string entry among the integers; a strict decoder that expects only integers may reject the whole document, so check the clients you care about.
 
 ## 3. Vendor bridges
 

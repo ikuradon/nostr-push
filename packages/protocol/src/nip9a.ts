@@ -32,8 +32,9 @@ export type ChallengeAnswer = { status: 200; body: string } | { status: 400 };
 /**
  * Answers `GET <callback>?challenge=<c>`. `query` is the raw query string, with or without the
  * leading `?`. The value is percent-decoded (RFC 3986: `+` stays `+`) and echoed exactly, with
- * nothing appended. The first `challenge` parameter wins. `400` when it is absent, not valid
- * percent-encoded UTF-8, or longer than {@link MAX_CHALLENGE_BYTES}.
+ * nothing appended. The first `challenge` parameter wins. `400` when it is absent or empty, not
+ * valid percent-encoded UTF-8, or longer than {@link MAX_CHALLENGE_BYTES} (the empty and size
+ * refusals are local policy; any refusal fails the relay's verification).
  */
 export const answerChallenge = (query: string): ChallengeAnswer => {
   const q = query.startsWith("?") ? query.slice(1) : query;
@@ -47,10 +48,26 @@ export const answerChallenge = (query: string): ChallengeAnswer => {
     } catch {
       return { status: 400 };
     }
-    if (new TextEncoder().encode(value).length > MAX_CHALLENGE_BYTES) {
+    if (value === "" || new TextEncoder().encode(value).length > MAX_CHALLENGE_BYTES) {
       return { status: 400 };
     }
     return { status: 200, body: value };
   }
   return { status: 400 };
+};
+
+/**
+ * Whether `url` has the form NIP-WP requires of an issued callback URL: absolute `https`, a host,
+ * no userinfo, no query and no fragment, so a relay can append `?challenge=<c>` unambiguously.
+ */
+export const isCallbackUrl = (url: string): boolean => {
+  if (url.includes("?") || url.includes("#")) {
+    return false;
+  }
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && u.hostname !== "" && u.username === "" && u.password === "";
+  } catch {
+    return false;
+  }
 };

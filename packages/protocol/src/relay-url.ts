@@ -15,7 +15,12 @@ export class RelayUrlError extends Error {}
 const SPLIT = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^#]*)(?:#.*)?$/s;
 
 export const normalizeRelayUrl = (input: string): string => {
-  const m = SPLIT.exec(input.trim());
+  const trimmed = input.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting C0 controls is the point.
+  if (/[\x00-\x20\x7f]/.test(trimmed)) {
+    throw new RelayUrlError("control characters or whitespace in URL");
+  }
+  const m = SPLIT.exec(trimmed);
   if (!m) {
     throw new RelayUrlError("not an absolute URL with an authority");
   }

@@ -3,6 +3,7 @@ import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "../src/fixtures/index.ts";
 import {
   buildNip98Template,
   finalizeEvent,
+  inspectNip98,
   type Nip07Signer,
   nip98Header,
   parseNip98Header,
@@ -50,26 +51,26 @@ describe("NIP-98", () => {
 
   it("rejects mismatches", async () => {
     const header = await signNip98(signer, { url, method: "POST", body }, { now });
-    expect(await verifyNip98(header, { url, method: "POST", body: `${body} `, now })).toEqual({
+    expect(inspectNip98(header, { url, method: "POST", body: `${body} `, now })).toEqual({
       ok: false,
       reason: "payload",
     });
     expect(
-      await verifyNip98(header, { url: url.replace("x=1", "x=2"), method: "POST", body, now }),
+      inspectNip98(header, { url: url.replace("x=1", "x=2"), method: "POST", body, now }),
     ).toEqual({ ok: false, reason: "url" });
-    expect(await verifyNip98(header, { url, method: "PUT", body, now })).toEqual({
+    expect(inspectNip98(header, { url, method: "PUT", body, now })).toEqual({
       ok: false,
       reason: "method",
     });
-    expect(await verifyNip98(header, { url, method: "POST", body, now: now + 301 })).toEqual({
+    expect(inspectNip98(header, { url, method: "POST", body, now: now + 301 })).toEqual({
       ok: false,
       reason: "stale",
     });
-    expect(await verifyNip98(undefined, { url, method: "POST", now })).toEqual({
+    expect(inspectNip98(undefined, { url, method: "POST", now })).toEqual({
       ok: false,
       reason: "missing",
     });
-    expect(await verifyNip98("Nostr !!!", { url, method: "POST", now })).toEqual({
+    expect(inspectNip98("Nostr !!!", { url, method: "POST", now })).toEqual({
       ok: false,
       reason: "malformed",
     });
@@ -79,9 +80,29 @@ describe("NIP-98", () => {
     const t = buildNip98Template({ url, method: "GET" }, { now, d: "short" });
     const header = nip98Header(finalizeEvent(t, TEST_SECRET_KEYS.alice));
     expect(parseNip98Header(header)?.kind).toBe(27235);
-    expect(await verifyNip98(header, { url, method: "GET", now })).toEqual({
+    expect(inspectNip98(header, { url, method: "GET", now })).toEqual({
       ok: false,
       reason: "d",
+    });
+  });
+
+  it("makes the replay store mandatory", async () => {
+    const header = await signNip98(signer, { url, method: "POST", body }, { now });
+    await expect(
+      verifyNip98(header, { url, method: "POST", body, now } as unknown as Parameters<
+        typeof verifyNip98
+      >[1]),
+    ).rejects.toThrow(TypeError);
+  });
+
+  it("hashes the exact body bytes (no UTF-8 repair)", async () => {
+    const raw = new Uint8Array([0x7b, 0x22, 0x61, 0x22, 0x3a, 0xff, 0x7d]);
+    const header = await signNip98(signer, { url, method: "POST", body: raw }, { now });
+    expect(inspectNip98(header, { url, method: "POST", body: raw, now }).ok).toBe(true);
+    const repaired = new TextDecoder().decode(raw);
+    expect(inspectNip98(header, { url, method: "POST", body: repaired, now })).toEqual({
+      ok: false,
+      reason: "payload",
     });
   });
 });

@@ -128,7 +128,8 @@ export const encryptAes128gcm = async (
   }
   const rs = opts.recordSize ?? DEFAULT_RECORD_SIZE;
   const padded = Math.max(opts.paddedLength ?? plaintext.length + 1, plaintext.length + 1);
-  if (padded + 16 > rs) {
+  // RFC 8291 §4: rs MUST be greater than the record (plaintext + delimiter + padding + tag).
+  if (padded + 16 >= rs) {
     throw new Error("plaintext exceeds one record");
   }
   const salt = opts.salt ?? randomBytes(16);

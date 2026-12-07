@@ -11,7 +11,7 @@ describe("normalizeRelayUrl", () => {
     ["wss://relay.example.com/Path/Sub", "wss://relay.example.com/Path/Sub"],
     ["wss://relay.example.com/path/", "wss://relay.example.com/path/"],
     ["wss://relay.example.com?x=1", "wss://relay.example.com/?x=1"],
-    ["wss://relay.example.com/a%2fb?Q=A B", "wss://relay.example.com/a%2fb?Q=A B"],
+    ["wss://relay.example.com/a%2fb?Q=A%20B", "wss://relay.example.com/a%2fb?Q=A%20B"],
     ["wss://relay.example.com/#frag", "wss://relay.example.com/"],
     ["wss://bücher.example/", "wss://xn--bcher-kva.example/"],
   ];
@@ -25,6 +25,9 @@ describe("normalizeRelayUrl", () => {
     expect(() => normalizeRelayUrl("https://relay.example.com/")).toThrow();
     expect(() => normalizeRelayUrl("wss://user@relay.example.com/")).toThrow();
     expect(() => normalizeRelayUrl("relay.example.com")).toThrow();
+    expect(() => normalizeRelayUrl("wss://relay.example.com/a\nb")).toThrow();
+    expect(() => normalizeRelayUrl("wss://relay.example.com/a b")).toThrow();
+    expect(() => normalizeRelayUrl("wss://relay.example.com/\u0000")).toThrow();
   });
 
   it("compares normalised", () => {

@@ -33,9 +33,11 @@ export const generateVapidKeys = async (): Promise<VapidKeys> => {
 export const VAPID_MAX_LIFETIME_SECONDS = 86400;
 
 export interface VapidClaims {
-  aud: string;
+  /** A string, or (as received) an array of strings containing the push origin. */
+  aud: string | string[];
   exp: number;
   sub: string;
+  nbf?: number;
 }
 
 /** Builds `Authorization: vapid t=<jwt>, k=<key>` for an endpoint. */
@@ -110,25 +112,41 @@ export const verifyVapidAuthorization = async (
   if (keyBytes.length !== 65 || keyBytes[0] !== 4) {
     return { ok: false, reason: "malformed" };
   }
-  if (opts.expectedKey !== undefined && !bytesEqual(keyBytes, base64urlDecode(opts.expectedKey))) {
-    return { ok: false, reason: "key" };
+  if (opts.expectedKey !== undefined) {
+    let expected: Uint8Array | undefined;
+    try {
+      expected = base64urlDecode(opts.expectedKey);
+    } catch {
+      expected = undefined;
+    }
+    if (!expected || !bytesEqual(keyBytes, expected)) {
+      return { ok: false, reason: "key" };
+    }
   }
   const parts = parsed.token.split(".");
   if (parts.length !== 3) {
     return { ok: false, reason: "malformed" };
   }
-  let claims: VapidClaims;
+  let raw: unknown;
   let sig: Uint8Array;
   try {
-    const header = JSON.parse(utf8Decode(base64urlDecode(parts[0] as string))) as { alg?: string };
-    if (header.alg !== "ES256") {
+    const header = JSON.parse(utf8Decode(base64urlDecode(parts[0] as string))) as unknown;
+    if (
+      typeof header !== "object" ||
+      header === null ||
+      (header as { alg?: unknown }).alg !== "ES256"
+    ) {
       return { ok: false, reason: "malformed" };
     }
-    claims = JSON.parse(utf8Decode(base64urlDecode(parts[1] as string))) as VapidClaims;
+    raw = JSON.parse(utf8Decode(base64urlDecode(parts[1] as string)));
     sig = base64urlDecode(parts[2] as string);
   } catch {
     return { ok: false, reason: "malformed" };
   }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, reason: "malformed" };
+  }
+  const claims = raw as Record<string, unknown>;
   let valid = false;
   try {
     const pub = await subtle().importKey(
@@ -150,7 +168,14 @@ export const verifyVapidAuthorization = async (
   if (!valid) {
     return { ok: false, reason: "signature" };
   }
-  if (claims.aud !== opts.audience) {
+  // RFC 7519 §4.1.3: `aud` is a string or an array of strings.
+  const aud = claims.aud;
+  const audOk =
+    aud === opts.audience ||
+    (Array.isArray(aud) &&
+      aud.every((a) => typeof a === "string") &&
+      (aud as string[]).includes(opts.audience));
+  if (!audOk) {
     return { ok: false, reason: "audience" };
   }
   const now = opts.now ?? Math.floor(Date.now() / 1000);
@@ -161,5 +186,12 @@ export const verifyVapidAuthorization = async (
   ) {
     return { ok: false, reason: "expired" };
   }
-  return { ok: true, key: parsed.key, claims };
+  // RFC 7519 §4.1.5: not before.
+  if (claims.nbf !== undefined && (typeof claims.nbf !== "number" || claims.nbf > now)) {
+    return { ok: false, reason: "expired" };
+  }
+  if (claims.sub !== undefined && typeof claims.sub !== "string") {
+    return { ok: false, reason: "malformed" };
+  }
+  return { ok: true, key: parsed.key, claims: claims as unknown as VapidClaims };
 };

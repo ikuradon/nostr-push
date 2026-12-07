@@ -67,11 +67,17 @@ export type Nip98Result =
   | { ok: true; pubkey: string; event: NostrEvent }
   | { ok: false; reason: Nip98Failure };
 
-export interface Nip98VerifyOptions extends Nip98Request {
+export interface Nip98InspectOptions extends Nip98Request {
   now?: number;
   maxSkewSeconds?: number;
-  /** Returns true if the event id was already used; must record it otherwise. */
-  checkAndRemember?: (id: string, createdAt: number) => boolean | Promise<boolean>;
+}
+
+export interface Nip98VerifyOptions extends Nip98InspectOptions {
+  /**
+   * Replay store (required): atomically returns true if the event id was already used and
+   * records it otherwise. Ids must be remembered for at least twice the skew window.
+   */
+  checkAndRemember: (id: string, createdAt: number) => boolean | Promise<boolean>;
 }
 
 /** Minimum `d` length: 64 bits in unpadded base64url is 11 characters (hex would be 16). */
@@ -92,10 +98,14 @@ export const parseNip98Header = (header: string | null | undefined): NostrEvent 
   }
 };
 
-export const verifyNip98 = async (
+/**
+ * Stateless inspection: signature, kind, time window, `u`, `method`, `payload` and `d`. It does
+ * NOT protect against replay; use `verifyNip98` to authenticate a request.
+ */
+export const inspectNip98 = (
   header: string | null | undefined,
-  opts: Nip98VerifyOptions,
-): Promise<Nip98Result> => {
+  opts: Nip98InspectOptions,
+): Nip98Result => {
   if (!header) {
     return { ok: false, reason: "missing" };
   }
@@ -128,8 +138,23 @@ export const verifyNip98 = async (
   if (d === undefined || d.length < NIP98_MIN_D_LENGTH) {
     return { ok: false, reason: "d" };
   }
-  if (opts.checkAndRemember && (await opts.checkAndRemember(event.id, event.created_at))) {
+  return { ok: true, pubkey: event.pubkey, event };
+};
+
+/** Authenticates a request: `inspectNip98` plus mandatory single-use enforcement. */
+export const verifyNip98 = async (
+  header: string | null | undefined,
+  opts: Nip98VerifyOptions,
+): Promise<Nip98Result> => {
+  if (typeof opts.checkAndRemember !== "function") {
+    throw new TypeError("verifyNip98 requires a checkAndRemember replay store");
+  }
+  const r = inspectNip98(header, opts);
+  if (!r.ok) {
+    return r;
+  }
+  if (await opts.checkAndRemember(r.event.id, r.event.created_at)) {
     return { ok: false, reason: "replay" };
   }
-  return { ok: true, pubkey: event.pubkey, event };
+  return r;
 };

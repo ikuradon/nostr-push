@@ -134,6 +134,8 @@ export class TestRelay {
   /** Results per filter without `limit`, and the cap on any filter's `limit`. */
   defaultLimit: number | undefined;
   maxLimit: number | undefined;
+  /** Results per REQ in all (some relays cap a REQ, not each filter); undefined: none. */
+  reqLimit: number | undefined;
   /** Most subscriptions open at once on any one socket, and of those anonymous lookups. */
   peakSubs = 0;
   peakLookups = 0;
@@ -365,6 +367,9 @@ export class TestRelay {
           }
         }
         out.sort((a, b) => b.created_at - a.created_at);
+        if (this.reqLimit !== undefined) {
+          out.splice(this.reqLimit);
+        }
         const answer = () => {
           if (ws.readyState !== ws.OPEN) {
             return;

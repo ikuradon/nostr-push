@@ -51,7 +51,6 @@ import { RelayConnection } from "./connection.ts";
 import { fetchRelayLimits } from "./nip11.ts";
 import {
   budget,
-  distinctPubkeys,
   type EffectiveLimits,
   isSubscriptionLimitMessage,
   type LimitValues,
@@ -62,6 +61,7 @@ import {
   reqBytes,
   resolveLimits,
   victimOrder,
+  wireUnits,
 } from "./planner.ts";
 
 const TWO_DAYS = 2 * 86400;
@@ -682,20 +682,33 @@ export class RelayWatcher {
   }
 
   /**
-   * A truncation cap learned after merged wires were covered: their checkpoints moved and
-   * cannot be undone, so the members' catch-up windows are reported as gaps.
+   * A truncation cap learned after merged wires reached EOSE: their checkpoints moved (or
+   * move once the queued EOSE commit runs) and cannot be undone, so the members' catch-up
+   * windows are reported as gaps. A member whose EOSE commit is still queued is decided on its
+   * own chain, after that commit.
    */
   #lateCap(conn: Role, cap: number): void {
+    const gapIfCovered = (m: ReqState) => {
+      if (m.covered && m.reqPhase === "catchup" && m.frozen !== undefined) {
+        this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
+      }
+    };
     for (const w of this.#openWires(conn)) {
-      if (!w.eose || distinctPubkeys(this.#packedFilters(w)) < 2) {
+      if (!w.eose || wireUnits(this.#unitFilters(w)) < 2) {
         continue;
       }
       if (w.total < cap && !w.counts.some((n) => n >= cap)) {
         continue;
       }
       for (const m of this.#live(w)) {
-        if (m.covered && m.reqPhase === "catchup" && m.frozen !== undefined) {
-          this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
+        if (m.eoseReceived && !m.eose) {
+          void this.#chain(m.subId, () => {
+            if (this.#reqs.get(m.key) === m) {
+              gapIfCovered(m);
+            }
+          });
+        } else {
+          gapIfCovered(m);
         }
       }
     }
@@ -717,8 +730,8 @@ export class RelayWatcher {
     return w.filters.map((f) => ({ kinds: f.kinds, "#p": [...f.pubkeys], since: f.since }));
   }
 
-  #packedFilters(w: Wire): { pubkeys: string[] }[] {
-    return w.filters.map((f) => ({ pubkeys: [...f.pubkeys] }));
+  #unitFilters(w: Wire): { kinds: number[]; pubkeys: string[] }[] {
+    return w.filters.map((f) => ({ kinds: f.kinds, pubkeys: [...f.pubkeys] }));
   }
 
   /**
@@ -903,8 +916,11 @@ export class RelayWatcher {
     };
   }
 
-  /** Packs planned requests into wires, one filter group per wire. */
-  #pack(conn: Role, items: readonly Planned[], softCap: boolean): PackedWire<Planned>[] {
+  /**
+   * Packs planned requests into wires, one filter group per wire. `cap`: units per wire, the
+   * learned truncation cap of each group (`true`), none (`false`), or this number.
+   */
+  #pack(conn: Role, items: readonly Planned[], cap: boolean | number): PackedWire<Planned>[] {
     const lim = this.#limits(conn);
     const prefix = conn === "anon" ? "ra:" : "rp:";
     const out: PackedWire<Planned>[] = [];
@@ -921,7 +937,8 @@ export class RelayWatcher {
           maxPubkeysPerFilter: this.#d.config.reqPlanning.maxPubkeysPerFilter,
           maxFilters: lim.maxFilters,
           maxMessageLength: lim.maxMessageLength,
-          maxPubkeysPerWire: softCap ? this.#softCaps[conn].get(group) : undefined,
+          maxUnitsPerWire:
+            typeof cap === "number" ? cap : cap ? this.#softCaps[conn].get(group) : undefined,
           idFor: (i) => `${prefix}${base + i + 1}`,
         }),
       );
@@ -1442,7 +1459,8 @@ export class RelayWatcher {
     const live = this.#live(w);
     const cap = this.#limits(conn).truncationCap;
     if (w.total >= cap || w.counts.some((n) => n >= cap)) {
-      const n = distinctPubkeys(this.#packedFilters(w));
+      // Units: the separate per-subscription REQs the wire merges (kinds, pubkey).
+      const n = wireUnits(this.#unitFilters(w));
       this.#d.metrics.inc("nostr_push_req_truncated_total", {
         relay: this.url,
         kind: n >= 2 ? "merged" : "single",
@@ -1457,7 +1475,7 @@ export class RelayWatcher {
           conn,
           count: n,
         });
-        if (this.#split(w)) {
+        if (this.#split(w, n)) {
           return;
         }
         // No room to split: accept it as covering, with the catch-up windows as gaps.
@@ -1499,10 +1517,11 @@ export class RelayWatcher {
   }
 
   /**
-   * Moves a truncated wire's live members (no EOSE yet: carried over) into wires of their own
-   * under the learned per-wire cap, at once. False if that needs more room than the budget.
+   * Moves a truncated wire's live members (no EOSE yet: carried over) into smaller wires at
+   * once: under the learned per-wire cap if that fits the budget, else in halves of this wire's
+   * `units`. False if not even two wires fit.
    */
-  #split(w: Wire): boolean {
+  #split(w: Wire, units: number): boolean {
     const conn = w.conn;
     const now = this.#d.now();
     const trust: ReqState["trust"] = conn === "anon" ? "auth" : this.#privTrust();
@@ -1511,9 +1530,13 @@ export class RelayWatcher {
       this.#closeWire(w);
       return true;
     }
-    const plan = this.#pack(conn, moves, true);
-    const others = this.#openWires(conn).filter((x) => x !== w);
-    if (others.length + plan.length > this.#budget(conn).wires) {
+    const room = this.#budget(conn).wires - this.#openWires(conn).filter((x) => x !== w).length;
+    let plan = this.#pack(conn, moves, true);
+    if (plan.length > room) {
+      // The lowest cap ever learned may need more wires than there is room for: halves.
+      plan = this.#pack(conn, moves, Math.max(1, Math.ceil(units / 2)));
+    }
+    if (plan.length > room) {
       return false;
     }
     this.#send(conn, [w], plan, now, trust);

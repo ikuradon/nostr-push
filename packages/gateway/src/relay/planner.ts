@@ -150,8 +150,11 @@ export interface PackOptions {
   maxPubkeysPerFilter: number;
   maxFilters: number;
   maxMessageLength: number;
-  /** Distinct pubkeys per wire (a learned truncation cap), if any. */
-  maxPubkeysPerWire?: number | undefined;
+  /**
+   * Units per wire (a learned truncation cap), if any. A unit is one `#p` value of one kinds
+   * set: what one subscription's own REQ asked for, so a wire of units apart can be split.
+   */
+  maxUnitsPerWire?: number | undefined;
   /** The wire id the i-th packed wire will be sent with (its length counts). */
   idFor: (i: number) => string;
 }
@@ -177,7 +180,7 @@ export const reqBytes = (id: string, filters: readonly Record<string, unknown>[]
  * (different kinds sets never share a filter), sorted by `since` then pubkey within a group,
  * and packed in that order. A filter holds at most `maxPubkeysPerFilter` distinct pubkeys and
  * uses the smallest `since` of its entries; a wire holds at most `maxFilters` filters, at most
- * `maxPubkeysPerWire` distinct pubkeys, and serializes to at most `maxMessageLength` bytes.
+ * `maxUnitsPerWire` units (kinds, pubkey), and serializes to at most `maxMessageLength` bytes.
  * Entries of one pubkey with the same kinds share its `#p` value.
  */
 export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): PackedWire<T>[] => {
@@ -194,16 +197,16 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
   const out: PackedWire<T>[] = [];
   let wire: PackedWire<T> | undefined;
   let size = 0;
-  let wirePubkeys = new Set<string>();
+  let wireUnits = new Set<string>();
   const newWire = () => {
     wire = { id: o.idFor(out.length), filters: [] };
     out.push(wire);
     // `["REQ",<id>]`
     size = bytes(JSON.stringify(["REQ", wire.id]));
-    wirePubkeys = new Set();
+    wireUnits = new Set();
     return wire;
   };
-  const perWire = o.maxPubkeysPerWire ?? Number.POSITIVE_INFINITY;
+  const perWire = o.maxUnitsPerWire ?? Number.POSITIVE_INFINITY;
   for (const key of [...groups.keys()].sort()) {
     const group = (groups.get(key) as PlanEntry<T>[]).sort(
       (a, b) => a.since - b.since || (a.pubkey < b.pubkey ? -1 : a.pubkey > b.pubkey ? 1 : 0),
@@ -212,6 +215,7 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
     let filterSet = new Set<string>();
     for (const e of group) {
       const w = wire;
+      const unit = `${key}|${e.pubkey}`;
       if (filter && w) {
         if (filterSet.has(e.pubkey)) {
           filter.entries.push(e.ref);
@@ -220,13 +224,13 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
         const grow = bytes(JSON.stringify(e.pubkey)) + 1;
         if (
           filterSet.size < o.maxPubkeysPerFilter &&
-          (wirePubkeys.has(e.pubkey) || wirePubkeys.size < perWire) &&
+          (wireUnits.has(unit) || wireUnits.size < perWire) &&
           size + grow <= o.maxMessageLength
         ) {
           filter.pubkeys.push(e.pubkey);
           filter.entries.push(e.ref);
           filterSet.add(e.pubkey);
-          wirePubkeys.add(e.pubkey);
+          wireUnits.add(unit);
           size += grow;
           continue;
         }
@@ -237,7 +241,7 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
       if (
         !target ||
         target.filters.length >= o.maxFilters ||
-        (!wirePubkeys.has(e.pubkey) && wirePubkeys.size >= perWire) ||
+        (!wireUnits.has(unit) && wireUnits.size >= perWire) ||
         size + fb > o.maxMessageLength
       ) {
         target = newWire();
@@ -245,7 +249,7 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
       filter = { kinds: [...e.kinds], pubkeys: [e.pubkey], since: e.since, entries: [e.ref] };
       filterSet = new Set([e.pubkey]);
       target.filters.push(filter);
-      wirePubkeys.add(e.pubkey);
+      wireUnits.add(unit);
       size += fb;
     }
   }
@@ -255,6 +259,17 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
 /** Distinct pubkeys of a packed wire. */
 export const distinctPubkeys = (filters: readonly { pubkeys: readonly string[] }[]): number =>
   new Set(filters.flatMap((f) => f.pubkeys)).size;
+
+/**
+ * Units of a wire: distinct (kinds, pubkey) pairs, i.e. the separate per-subscription REQs it
+ * merges. Two subscriptions of one pubkey with different kinds are two units (they can be
+ * split apart); with the same kinds they share one `#p` value and are one unit (apart, each
+ * would ask the very same filter and be truncated alike).
+ */
+export const wireUnits = (
+  filters: readonly { kinds: readonly number[]; pubkeys: readonly string[] }[],
+): number =>
+  new Set(filters.flatMap((f) => f.pubkeys.map((p) => `${kindsKey(f.kinds)}|${p}`))).size;
 
 /** An open wire as seen by the compaction choice. */
 export interface VictimCandidate {

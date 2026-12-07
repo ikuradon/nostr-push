@@ -23,6 +23,7 @@ import {
   resolveLimits,
   victimOrder,
   wireFilters,
+  wireUnits,
 } from "../src/relay/planner.ts";
 
 const pk = (i: number) => i.toString(16).padStart(64, "0");
@@ -135,12 +136,27 @@ describe("pack (C1b)", () => {
     expect(tie[0]?.filters[0]?.pubkeys).toEqual([pk(3), pk(9)]);
   });
 
-  it("a learned per-wire pubkey cap packs halves apart", () => {
+  it("a learned per-wire unit cap packs halves apart", () => {
     const wires = pack(
       range(6).map((i) => entry(i)),
-      opts({ maxPubkeysPerWire: 3 }),
+      opts({ maxUnitsPerWire: 3 }),
     );
     expect(wires.map((w) => distinctPubkeys(w.filters))).toEqual([3, 3]);
+  });
+
+  it("units: one pubkey with two kinds sets is two units, with one kinds set one (S3)", () => {
+    const one = pk(1);
+    const two = [entry(1, 1000, [1, 7], one), entry(2, 1000, [1059, 4], one)];
+    const merged = pack(two, opts());
+    expect(merged).toHaveLength(1);
+    expect(distinctPubkeys(merged[0]?.filters ?? [])).toBe(1);
+    expect(wireUnits(merged[0]?.filters ?? [])).toBe(2);
+    // A cap of one unit per wire splits them apart.
+    expect(pack(two, opts({ maxUnitsPerWire: 1 }))).toHaveLength(2);
+    // Same kinds: one #p value, one unit, nothing to split.
+    const same = [entry(1, 1000, [1, 7], one), entry(2, 2000, [1, 7], one)];
+    expect(wireUnits(pack(same, opts())[0]?.filters ?? [])).toBe(1);
+    expect(pack(same, opts({ maxUnitsPerWire: 1 }))).toHaveLength(1);
   });
 });
 

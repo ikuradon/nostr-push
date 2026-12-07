@@ -1149,6 +1149,22 @@ describe("C2 per-subscription correctness", () => {
 });
 
 describe("code review round 1", () => {
+  const reactionTo = (pk: string, createdAt = unixNow()) =>
+    finalizeEvent(
+      {
+        kind: 7,
+        created_at: createdAt,
+        tags: [
+          ["p", pk],
+          ["e", "1".repeat(64)],
+        ],
+        content: "+",
+      },
+      carol,
+    );
+  const truncated = (kind: string) =>
+    h.gateway.metrics.get("nostr_push_req_truncated_total", { relay: h.relay.url, kind });
+
   it("B1: an unplaceable newcomer ahead of a placeable one causes no compaction churn and the placeable one is placed", async () => {
     // Anonymous budget: 3 less the probe and one lookup = one wire of one filter.
     await h.start({
@@ -1186,6 +1202,105 @@ describe("code review round 1", () => {
     await waitFor(() => pushed("a", e.id) && pushed("z", e.id), 5000, "A and Z live");
   });
 
+  it("M1: a NIP-11 cap that arrives while merged EOSE commits are queued reports the catch-up windows as gaps", async () => {
+    let slow = false;
+    const policy = functionPolicy(async (who, e) => {
+      if (slow) {
+        await sleep(700);
+      }
+      return relayPolicy(who, e);
+    }, 3000);
+    const cfg = { timing: { probeIntervalSeconds: 3600 }, privilegedPublicKinds: [1, 1111] };
+    await h.start(cfg, { policy });
+    const people = users(2);
+    const subs: Sub[] = [];
+    for (const [i, u] of people.entries()) {
+      subs.push(
+        await h.subscribe(u.sk, await h.push.device(`d${i}`), {
+          preferences: { categories: ["mention"] },
+        }),
+      );
+    }
+    await h.ready();
+    const frozen = subs.map((s) => cp(s.id, "public", "priv") as number);
+    await h.gateway.stop();
+    await sleep(1100);
+    const t = unixNow();
+    // Three restricted events each, newest alternating: a cap of 4 drops one of each.
+    for (let k = 0; k < 3; k++) {
+      for (const u of people) {
+        h.relay.store(note(carol, [["p", u.pk], ["-"], ["acl", u.pk]], `x${k}`, t - k));
+      }
+    }
+    slow = true;
+    h.relay.defaultLimit = 4;
+    h.relay.nip11 = { limitation: { default_limit: 4 } };
+    h.relay.nip11DelayMs = 400;
+    await h.start(cfg, { policy });
+    await waitFor(() => subs.every((s) => gap(s.id) !== null), 10000, "late gaps");
+    subs.forEach((s, i) => {
+      expect(gap(s.id)?.from).toBe(frozen[i]);
+    });
+  }, 20000);
+
+  it("M2: a second truncation after a cap of one was learned splits in halves instead of a gap", async () => {
+    const cfg = {
+      timing: { probeIntervalSeconds: 3600, reqTimeoutSeconds: 1 },
+      reqPlanning: {
+        batchWindowMs: 300,
+        maxConcurrentLookups: 1,
+        // Anonymous budget: 8 less the probe and one lookup = six wires.
+        limits: { "*": { max_subscriptions: 8, max_limit: 4 } },
+      },
+    };
+    await h.start(cfg);
+    const [a, b] = users(2) as [{ sk: Uint8Array; pk: string }, { sk: Uint8Array; pk: string }];
+    await h.subscribe(a.sk, await h.push.device("a"), { preferences: { categories: ["mention"] } });
+    await h.subscribe(b.sk, await h.push.device("b"), { preferences: { categories: ["mention"] } });
+    await h.ready();
+    await h.gateway.stop();
+    for (const u of [a, b]) {
+      for (const k of [0, 1]) {
+        h.relay.store(mentionOf([u.pk], unixNow(), `x${k}`));
+      }
+    }
+    await sleep(1100);
+    // The merged replay of A and B (4 results) truncates: a cap of one unit per wire is learned.
+    await h.start(cfg);
+    await h.ready();
+    expect(truncated("merged")).toBe(1);
+    const rest = users(6);
+    const subs = await Promise.all(
+      rest.map(async (u, i) =>
+        h.subscribe(u.sk, await h.push.device(`r${i}`), {
+          preferences: { categories: ["mention"] },
+        }),
+      ),
+    );
+    await h.ready();
+    // Over the budget with the learned cap: the six newcomers share one wire.
+    expect(watcher().planning().wires.anon).toBe(3);
+    const missed = rest.map((u) => {
+      const e = mentionOf([u.pk], unixNow(), "y");
+      h.relay.store(e);
+      return e;
+    });
+    const sent = h.relay.reqs.length;
+    // Re-sent together (backoff), the six replay six results: truncated again.
+    expect(closeWires(h.relay, rest[0]?.pk as string, "public", "anon", "error: restarting")).toBe(
+      1,
+    );
+    await waitFor(() => truncated("merged") === 2, 8000, "second truncation");
+    await h.ready();
+    // Halves (two wires of three), not one wire each (no room) and not a gap.
+    expect(wiresSince("anon", sent)).toHaveLength(3);
+    expect(watcher().planning().wires.anon).toBe(4);
+    for (const s of subs) {
+      expect(gap(s.id)).toBeNull();
+    }
+    await waitFor(() => missed.every((e, i) => pushed(`r${i}`, e.id)), 5000, "every missed event");
+  }, 30000);
+
   it("S2: an AUTH OK re-send is not cancelled when the re-sent members exceed a lowered budget", async () => {
     h.relay.nip11 = {};
     await h.start({
@@ -1219,6 +1334,44 @@ describe("code review round 1", () => {
     expect(wiresSince("priv", sent)).toHaveLength(3);
     expect(watcher().planning().wires.priv).toBe(3);
     expect(watcher().planning().unplaced).toBe(2);
+  });
+
+  it("S3: two subscriptions of one pubkey with different kinds are split apart when their REQ truncates", async () => {
+    // A relay that caps each REQ (not each filter) at 3 results.
+    h.relay.reqLimit = 3;
+    const over = {
+      timing: { probeIntervalSeconds: 3600 },
+      reqPlanning: { limits: { [h.relay.url]: { max_limit: 3 } } },
+    };
+    await h.start(over);
+    const [u] = users(1) as [{ sk: Uint8Array; pk: string }];
+    await h.subscribe(u.sk, await h.push.device("m"), { preferences: { categories: ["mention"] } });
+    await h.subscribe(u.sk, await h.push.device("r"), {
+      preferences: { categories: ["reaction"] },
+    });
+    await h.ready();
+    await h.gateway.stop();
+    // Dated after the checkpoints (the older of each pair one second before the newer).
+    await sleep(2100);
+    const t = unixNow();
+    const mentions = [0, 1].map((k) => mentionOf([u.pk], t - k, `m${k}`));
+    const reactions = [0, 1].map((k) => reactionTo(u.pk, t - k));
+    for (const e of [...mentions, ...reactions]) {
+      h.relay.store(e);
+    }
+    const sent = h.relay.reqs.length;
+    await h.start(over);
+    await h.ready();
+    // One wire of two filters (one pubkey): two units, split into a wire each.
+    expect(truncated("merged")).toBe(1);
+    const anon = wiresSince("anon", sent);
+    expect(anon[0]?.filters).toHaveLength(2);
+    expect(anon.slice(1).map((r) => r.filters.length)).toEqual([1, 1]);
+    await waitFor(
+      () => mentions.every((e) => pushed("m", e.id)) && reactions.every((e) => pushed("r", e.id)),
+      5000,
+      "all four",
+    );
   });
 
   it("S5: a wire that breaks a late NIP-11 limit while it may not move is re-planned once it may", async () => {

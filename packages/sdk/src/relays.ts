@@ -48,6 +48,20 @@ export const normalizeRelays = (relays: readonly unknown[]): string[] => [
   ),
 ];
 
+/**
+ * Whether a socket opened to the normalised `relay` reaches that endpoint. A browser parses
+ * the URL first (WHATWG: `new WebSocket(url)` connects to `new URL(url).href`), which resolves
+ * dot segments, turns `\` into `/` and percent-encodes some characters; NIP-WP keeps path and
+ * query byte for byte, so such a URL names an endpoint the browser cannot reach as is.
+ */
+const sameOnWire = (relay: string): boolean => {
+  try {
+    return tryNormalizeRelayUrl(new URL(relay).href) === relay;
+  } catch {
+    return false;
+  }
+};
+
 const matches = (f: FetchFilter, e: NostrEvent): boolean =>
   (!f.ids || f.ids.includes(e.id)) &&
   (!f.kinds || f.kinds.includes(e.kind)) &&
@@ -95,7 +109,8 @@ export const queryVerified = async (
   relays: readonly string[],
   opts: { timeoutMs: number; verify: Verifier; first?: boolean; signal?: AbortSignal },
 ): Promise<FetchedEvent[]> => {
-  const asked = normalizeRelays(relays);
+  // A relay the browser would reach under another URL is not queried.
+  const asked = normalizeRelays(relays).filter(sameOnWire);
   const out: FetchedEvent[] = [];
   if (asked.length === 0 || opts.signal?.aborted) {
     return out;
@@ -178,7 +193,7 @@ export const confirmAttachedRelays = async (
   attachedRelays: readonly unknown[],
   fetchNip11: (url: string) => Promise<unknown>,
 ): Promise<string[]> => {
-  const listed = normalizeRelays(attachedRelays).slice(0, MAX_ATTACHED);
+  const listed = normalizeRelays(attachedRelays).filter(sameOnWire).slice(0, MAX_ATTACHED);
   const confirmed = await Promise.all(
     listed.map(async (relay) => {
       try {

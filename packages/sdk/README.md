@@ -30,7 +30,11 @@ shape, recomputed id, filter, then the signature), so a library's own verificati
 no NIP-42 AUTH: a relay that requires it is skipped).
 
 Relay URL forms: an event counts as coming from an approved relay only when the URL the
-fetcher reports is that relay (after the SDK's normalisation). `builtinFetcher` and
+fetcher reports is that relay (after the SDK's normalisation). NIP-WP keeps a relay URL's path
+and query byte for byte, while a browser parses a URL before connecting (dot segments
+resolved, `\` turned into `/`, some characters percent-encoded), so a relay whose URL the
+browser would change names an endpoint it cannot reach as is: `queryVerified` (and so the
+manager) never queries it, whatever the fetcher. `builtinFetcher` and
 `ndkFetcher` report the URL they were asked for (NDK connects to its own form, e.g. with a `/`
 added after a path, and the adapter maps that one subscription's relay back to the asked URL).
 `nostrToolsFetcher` also reports the asked URL (nostr-tools connects to its own spelling, e.g.

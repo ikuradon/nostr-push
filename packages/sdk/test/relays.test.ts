@@ -310,6 +310,96 @@ describe("queryVerified", () => {
   });
 });
 
+describe("gate G1: relays a browser would reach under another URL", () => {
+  // Distinct endpoints under NIP-WP (path and query byte for byte) that WHATWG URL parsing
+  // (what `new WebSocket(url)` connects to) turns into another one.
+  const rewritten = [
+    "wss://relay.example/a/../b",
+    "wss://relay.example/./a",
+    "wss://relay.example/a/%2e%2E/b",
+    "wss://relay.example/a/..",
+    "wss://relay.example/.",
+    "wss://relay.example/a\\b",
+    "wss://relay.example/\u00e4",
+    "wss://relay.example/{x}",
+    "wss://relay.example/a^b",
+    "wss://relay.example/a`b",
+    'wss://relay.example/a?x="y"',
+    "wss://relay.example/a?y='",
+    "wss://relay.example/a?b<c",
+  ];
+  // Reached as they are (also when another spelling of the same host or port is given).
+  const kept = [
+    "wss://relay.example/",
+    "wss://relay.example",
+    "WSS://Relay.Example:443/a",
+    "wss://relay.example/a",
+    "wss://relay.example/a/",
+    "wss://relay.example/a?x=1&y=2",
+    "wss://relay.example/a?y=2&x=1",
+    "wss://relay.example/%7Ea",
+    "wss://relay.example/a;b?c=d|e",
+    "wss://relay.example/a?b`c",
+    "wss://relay.example/a?",
+    "ws://localhost:7777/x",
+    "wss://b\u00fccher.example/",
+  ];
+
+  it.each(rewritten)("%s is not queried and nothing from it is accepted", async (url) => {
+    const { fetcher, calls } = listFetcher([{ event: note, relay: url }]);
+    const out = await queryVerified(fetcher, byId, [url, R1], {
+      verify: verifyEvent,
+      timeoutMs: 1000,
+    });
+    expect(calls.map((c) => c.relays)).toEqual([[R1]]);
+    expect(out).toEqual([]);
+    // Alone: the fetcher is not called at all.
+    const alone = listFetcher([{ event: note, relay: url }]);
+    expect(
+      await queryVerified(alone.fetcher, byId, [url], { verify: verifyEvent, timeoutMs: 1000 }),
+    ).toEqual([]);
+    expect(alone.calls).toEqual([]);
+  });
+
+  it.each(kept)("%s is queried and accepted", async (url) => {
+    const relay = normalizeRelays([url])[0] as string;
+    const { fetcher, calls } = listFetcher([{ event: note, relay: url }]);
+    const out = await queryVerified(fetcher, byId, [url], { verify: verifyEvent, timeoutMs: 1000 });
+    expect(calls.map((c) => c.relays)).toEqual([[relay]]);
+    expect(out).toEqual([{ event: note, relay }]);
+  });
+
+  it("distinct endpoints on one host stay distinct", async () => {
+    const urls = [
+      "wss://relay.example/a",
+      "wss://relay.example/a/",
+      "wss://relay.example/a?x=1&y=2",
+      "wss://relay.example/a?y=2&x=1",
+      "wss://relay.example/b",
+      "wss://relay.example/a/../b",
+    ];
+    const { fetcher, calls } = listFetcher([{ event: note, relay: "wss://relay.example/a/../b" }]);
+    expect(
+      await queryVerified(fetcher, byId, urls, { verify: verifyEvent, timeoutMs: 1000 }),
+    ).toEqual([]);
+    expect(calls[0]?.relays).toEqual(urls.slice(0, 5));
+  });
+
+  it("the NIP-11 document of such a relay is not fetched", async () => {
+    const asked: string[] = [];
+    const confirmed = await confirmAttachedRelays(
+      "https://push.example.com",
+      ["wss://relay.example/a/../b", "wss://relay.example/b"],
+      async (url) => {
+        asked.push(url);
+        return { push_gateway: "https://push.example.com" };
+      },
+    );
+    expect(asked).toEqual(["https://relay.example/b"]);
+    expect(confirmed).toEqual(["wss://relay.example/b"]);
+  });
+});
+
 describe("nip65ReadRelays", () => {
   it("takes r tags without a marker or marked read, normalised and deduplicated", () => {
     const list = sign({

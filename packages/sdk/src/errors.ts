@@ -59,3 +59,19 @@ export class SignerMismatchError extends Error {
     this.actual = actual;
   }
 }
+
+/** A step needs a signature, but only background (prompt-free) work is allowed (`neverSigner`). */
+export class NeedsSignerError extends Error {
+  constructor() {
+    super("this step needs the signer");
+    this.name = "NeedsSignerError";
+  }
+}
+
+/** The signer itself failed or declined; its error is `cause`. */
+export class SignerUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super("the signer is unavailable", { cause });
+    this.name = "SignerUnavailableError";
+  }
+}

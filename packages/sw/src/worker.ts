@@ -20,6 +20,7 @@ import {
   utf8Encode,
 } from "@nostr-push/protocol/light";
 import { type BearerApi, bearerApi } from "./api.ts";
+import { MESSAGE_CLICK, MESSAGE_ENDPOINT_CHANGED, MESSAGE_SYNC } from "./messages.ts";
 import {
   activationKey,
   IndexedDbRecordStore,
@@ -107,8 +108,6 @@ export interface ServiceWorkerScopeLike {
   fetch?: typeof fetch;
 }
 
-export const MESSAGE_SYNC = "nostr-push:sync";
-export const MESSAGE_CLICK = "nostr-push:click";
 /** Fragment parameter carrying the tap id on a cold start (`#nostr-push-tap=<id>`). */
 export const TAP_PARAM = "nostr-push-tap";
 
@@ -656,7 +655,7 @@ export const createNostrPushWorker = (
       }
       await settle(r, ok);
     }
-    await postToClients({ type: "nostr-push:endpoint-changed" });
+    await postToClients({ type: MESSAGE_ENDPOINT_CHANGED });
   };
 
   return { handlePush, handleNotificationClick, handleSubscriptionChange };

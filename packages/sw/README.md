@@ -47,6 +47,17 @@ Behaviour:
   Record writes are conditional (one IndexedDB transaction, only if the record still has the
   token used), so a concurrent token rotation or retirement is never undone.
 
+Pages can tell the worker's messages (`nostr-push:sync`, `nostr-push:click`,
+`nostr-push:endpoint-changed`) from their own with `isNostrPushMessage(event.data)`. It and the
+`MESSAGE_*` constants are also in `@nostr-push/sw/messages`, which has no dependencies:
+
+```js
+import { isNostrPushMessage, MESSAGE_CLICK } from "@nostr-push/sw/messages";
+```
+
+The stores have `updateValue(key, fn)`, an atomic read-modify-write of one value (`fn` must be
+synchronous; returning `undefined` writes nothing).
+
 Options: `store`, `fetch`, `texts`, `icon`, `badge`, `clickUrl`, `renewIntervalSeconds`,
 `storeTimeoutMs`, `networkTimeoutMs`, `onError`.
 

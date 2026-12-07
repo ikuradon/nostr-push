@@ -76,6 +76,19 @@ What the client implements:
   own settings and lists, retire + best-effort bearer DELETE at the old gateway;
   `retryRetiredDeletes` on later starts). NIP-9A republishing (step 5) arrives with stage 2.
 
+Helpers for code built on the client:
+
+- `bindSigner(signer, account, activeAccount?)` keeps an operation on one account: the key and
+  every signed event are checked (`SignerMismatchError`), and the signer's own errors become
+  `SignerUnavailableError`. `neverSigner(account)` is for background work: it answers
+  `getPublicKey` and throws `NeedsSignerError` instead of signing, so nothing prompts.
+- `classifyError(error)` turns an error into `{ ok: false, reason, action, ... }` (type
+  `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
+  such as `refused gateway 429 limit`; do not log `cause`. A plain `TypeError` counts as a
+  network failure because `fetch` throws one.
+- `RecordStore.updateValue?(key, fn)` is an atomic read-modify-write of a stored value, with a
+  synchronous `fn` (`undefined` writes nothing). The shipped stores implement it.
+
 Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 
 Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script.

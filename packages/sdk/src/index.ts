@@ -16,9 +16,12 @@ export {
   type SelectedGateway,
   TAP_TTL_SECONDS,
   tapKey,
+  type ValueUpdateResult,
 } from "@nostr-push/sw/store";
+export * from "./binding.ts";
 export * from "./client.ts";
 export * from "./errors.ts";
+export * from "./outcome.ts";
 export * from "./push.ts";
 export * from "./signer.ts";
 export * from "./switch.ts";

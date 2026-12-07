@@ -1023,8 +1023,19 @@ export class NostrPushClient {
       await this.#backfill(records[0] as RoutingRecord, opts.subscription, opts.vapidPublicKey);
     }
     for (const snapshot of records) {
-      // A re-create earlier in this loop may have retired or deleted this record.
-      const r = await this.store.getRecord(snapshot.gateway, snapshot.sub, snapshot.to);
+      // A re-create earlier in this loop may have retired or deleted this record. A failed read
+      // is this record's failure; the others are still reconciled.
+      let r: RoutingRecord | undefined;
+      try {
+        r = await this.store.getRecord(snapshot.gateway, snapshot.sub, snapshot.to);
+      } catch (e) {
+        fail(
+          snapshot.sub,
+          snapshot.endpointNeedsUpdate && opts.subscription ? "repair" : "renew",
+          e,
+        );
+        continue;
+      }
       if (!r || r.retired) {
         continue;
       }
@@ -1069,9 +1080,16 @@ export class NostrPushClient {
           }
           // A pending create for this endpoint may be this device's own later create whose
           // response was lost (or only a POST that failed): decided from the answer below.
-          const pending = await this.store.getValue<PendingCreate>(
-            pendingCreateKey(r.gateway, r.to, opts.subscription.endpoint),
-          );
+          // Unreadable: not re-created without knowing it, and the other records go on.
+          let pending: PendingCreate | undefined;
+          try {
+            pending = await this.store.getValue<PendingCreate>(
+              pendingCreateKey(r.gateway, r.to, opts.subscription.endpoint),
+            );
+          } catch (se) {
+            endpointExists(se);
+            continue;
+          }
           const carry = r.preferences;
           const recreate = (preferences: Preferences | undefined) =>
             this.#create(

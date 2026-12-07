@@ -13,11 +13,13 @@
     "format": "biome format --write .",
     "fix": "biome check --write .",
     "typecheck": "pnpm -r run typecheck",
-    "test": "vitest run"
+    "test": "vitest run",
+    "size": "node scripts/size.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
     "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

@@ -23,7 +23,9 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   reads a single store, so a second store's subscription would get generic notifications and
   no activation or renew from the worker.
 - **`replaceEndpoint()` throws `EndpointExistsError` on `409 endpoint_exists`.** It extends
-  `NostrPushError`; read `existingId` and `removed`. With `removed: false`, call `create()` with
+  `NostrPushError`; read `existingId` and `removed`. It drops the stale
+  subscription only after the locally known `existingId` takes the endpoint with its own token.
+  With `removed: false`, call `create()` with
   the new endpoint. `reconcile({ subscription })` handles this itself.
 - **`reconcile()` returns more.** `{ renewed, repaired, failed }` gains `failures` (id, stage,
   status, code, error) and `removed`. `endpoint_exists` ids are not in `failed`. Code that
@@ -52,7 +54,8 @@ No IndexedDB schema change; records of 0.1.0 keep working.
 
 ## New
 
-`hasWindowNostr()`, `EndpointExistsError`, `CallOptions` (`{ signal }` on every network
+`hasWindowNostr()`, `EndpointExistsError`, `SignerMismatchError` (a create whose NIP-98 event
+is signed by another account than the one it resolved is refused before sending), `CallOptions` (`{ signal }` on every network
 method), `timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
 `retryRetiredDeletes(store, fetch, { signal, timeoutMs })`, `switchGateway({ signal, timeoutMs })`,
 and the re-exports `tapKey`, `TAP_TTL_SECONDS`, `NotificationRouting`.

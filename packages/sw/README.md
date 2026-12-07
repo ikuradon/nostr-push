@@ -41,8 +41,9 @@ Behaviour:
 - **pushsubscriptionchange**: bearer `PUT /endpoint` for every current record, newest first,
   storing the new endpoint and VAPID key on success; failures (origin change needing NIP-98,
   `404`, network) set `endpointNeedsUpdate` for the page. On `409 endpoint_exists` the record
-  is deleted with its own token (retired if that fails) when this device holds a current
-  record of the other subscription, and otherwise kept with `endpointNeedsUpdate`.
+  is deleted with its own token (retired if that fails) only when this device holds a current
+  record of the other subscription and that one takes the new endpoint with its own token
+  (bearer `PUT` answered `200`); otherwise it is kept with `endpointNeedsUpdate`.
   Record writes are conditional (one IndexedDB transaction, only if the record still has the
   token used), so a concurrent token rotation or retirement is never undone.
 

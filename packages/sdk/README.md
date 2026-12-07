@@ -43,7 +43,8 @@ What the client implements:
   the endpoint and VAPID key (unpadded base64url).
 - `replaceEndpoint` answered `409 endpoint_exists` throws `EndpointExistsError`
   (`existingId`, `removed`): the replaced subscription is dropped only when this device holds
-  a record of `existingId`; otherwise it is kept flagged, and `create()` with the new endpoint
+  a record of `existingId` and that subscription takes the same endpoint with its own token
+  (so it is live); otherwise it is kept flagged, and `create()` with the new endpoint
   resolves it (`reconcile({ subscription })` does this itself).
 - Timeouts and cancellation: `timeoutMs` (default 30 s per attempt, NIP-98 signing not timed)
   and `signal` on the client, `{ signal }` on every network method, and both on

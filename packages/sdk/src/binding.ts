@@ -105,6 +105,9 @@ export const bindSignerWith = (
           throw x;
         });
       if (event?.pubkey !== account || !(await checkEvent(check, event))) {
+        if (late) {
+          checkActive(); // an account change wins over the timeout
+        }
         throw late
           ? new SignerUnavailableError(late, "verifierTimeout")
           : new SignerMismatchError(account, event?.pubkey ?? "");

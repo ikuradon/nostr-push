@@ -224,6 +224,20 @@ describe("bindSigner", () => {
     await expect(other.signEvent(template)).rejects.toBeInstanceOf(SignerMismatchError);
   });
 
+  it("an account change during a verifier that then times out wins over the timeout", async () => {
+    let active = A;
+    const s = bindSigner(keySigner(keyA), A, () => active, {
+      verify: () => {
+        active = getPublicKey(keyB);
+        return Promise.reject(new DOMException("slow", "TimeoutError"));
+      },
+    });
+    await expect(s.signEvent(template)).rejects.toMatchObject({
+      name: "SignerMismatchError",
+      actual: getPublicKey(keyB),
+    });
+  });
+
   it("has nip44.encrypt only when the signer has it", async () => {
     expect(bindSigner(keySigner(keyA), A).nip44).toBeUndefined();
     const s = bindSigner(

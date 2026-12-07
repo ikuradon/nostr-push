@@ -3,8 +3,13 @@
  * "read grant" of GUIDE §2.1, as in the reference strfry patch). Restricted events (DM kinds,
  * or any event carrying a test-only `["acl", <pubkey>]` tag) are served only to an
  * authenticated pubkey allowed by the policy, or to a privileged reader.
+ *
+ * Also: a NIP-11 document over HTTP on the same port, an optional per-socket subscription
+ * limit (refused with `CLOSED`, or with a `NOTICE` as strfry does), per-filter result caps
+ * (`default_limit` / `max_limit`), and the peak number of open subscriptions per socket.
  */
 import { randomBytes } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type NostrEvent, verifyEvent } from "@nostr-push/protocol";
 import { type WebSocket, WebSocketServer } from "ws";
@@ -113,6 +118,26 @@ export class TestRelay {
   readonly paths: string[] = [];
   /** Reason text of a refused AUTH's `OK`. */
   authRefusal = "auth-required: bad auth";
+  /** NIP-11 document served over HTTP (`Accept: application/nostr+json`). */
+  nip11: Record<string, unknown> = { name: "test relay" };
+  /** Answer NIP-11 requests only after this many ms (-1: never). */
+  nip11DelayMs = 0;
+  /** NIP-11 requests received: `Host` header and request target. */
+  readonly nip11Requests: { host: string; path: string }[] = [];
+  /** Open subscriptions allowed per socket (probes and lookups count); undefined: no limit. */
+  maxSubs: number | undefined;
+  /** How a REQ over `maxSubs` is refused: `CLOSED` with the text, or a `NOTICE` (strfry). */
+  subLimitMode: "closed" | "notice" = "closed";
+  subLimitMessage = "too many concurrent REQs";
+  /** REQs refused for `maxSubs`. */
+  refusedReqs = 0;
+  /** Results per filter without `limit`, and the cap on any filter's `limit`. */
+  defaultLimit: number | undefined;
+  maxLimit: number | undefined;
+  /** Most subscriptions open at once on any one socket, and of those anonymous lookups. */
+  peakSubs = 0;
+  peakLookups = 0;
+  #http: Server | undefined;
   #wss: WebSocketServer | undefined;
   #clients = new Set<Client>();
   port = 0;
@@ -122,9 +147,30 @@ export class TestRelay {
   }
 
   async start(port = 0): Promise<void> {
-    this.#wss = new WebSocketServer({ host: "127.0.0.1", port });
-    await new Promise<void>((resolve) => this.#wss?.once("listening", () => resolve()));
-    this.port = (this.#wss.address() as AddressInfo).port;
+    const server = createServer((req, res) => {
+      this.nip11Requests.push({ host: req.headers.host ?? "", path: req.url ?? "" });
+      const answer = () => {
+        if (req.headers.accept !== "application/nostr+json") {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/nostr+json");
+        res.end(JSON.stringify(this.nip11));
+      };
+      if (this.nip11DelayMs < 0) {
+        return;
+      }
+      if (this.nip11DelayMs > 0) {
+        setTimeout(answer, this.nip11DelayMs).unref();
+      } else {
+        answer();
+      }
+    });
+    this.#http = server;
+    this.#wss = new WebSocketServer({ server });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", () => resolve()));
+    this.port = (server.address() as AddressInfo).port;
     this.#wss.on("connection", (ws, req) => {
       this.hosts.push(req.headers.host ?? "");
       this.paths.push(req.url ?? "");
@@ -141,6 +187,10 @@ export class TestRelay {
       this.#wss ? this.#wss.close(() => resolve()) : resolve(),
     );
     this.#wss = undefined;
+    const server = this.#http;
+    this.#http = undefined;
+    server?.closeAllConnections();
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
   }
 
   /** Number of open connections. */
@@ -166,10 +216,18 @@ export class TestRelay {
 
   /** Sends `CLOSED` for every open subscription whose id starts with `prefix`. */
   closeSubs(prefix: string, message: string): number {
+    return this.closeSubsWhere((id) => id.startsWith(prefix), message);
+  }
+
+  /** Sends `CLOSED` for every open subscription matching `pred`. */
+  closeSubsWhere(
+    pred: (subId: string, filters: Filter[], authed: string | undefined) => boolean,
+    message: string,
+  ): number {
     let n = 0;
     for (const c of this.#clients) {
-      for (const id of [...c.subs.keys()]) {
-        if (id.startsWith(prefix)) {
+      for (const [id, filters] of [...c.subs]) {
+        if (pred(id, filters, c.authed)) {
           c.subs.delete(id);
           c.ws.send(JSON.stringify(["CLOSED", id, message]));
           n++;
@@ -177,6 +235,14 @@ export class TestRelay {
       }
     }
     return n;
+  }
+
+  /** Open subscriptions per socket. */
+  openSubs(): { authed: string | undefined; subs: { subId: string; filters: Filter[] }[] }[] {
+    return [...this.#clients].map((c) => ({
+      authed: c.authed,
+      subs: [...c.subs].map(([subId, filters]) => ({ subId, filters })),
+    }));
   }
 
   /** Sends a fresh AUTH challenge on every open connection (an earlier AUTH still stands). */
@@ -262,16 +328,48 @@ export class TestRelay {
           ws.send(JSON.stringify(["EOSE", subId]));
           return;
         }
+        if (this.maxSubs !== undefined && !c.subs.has(subId) && c.subs.size >= this.maxSubs) {
+          this.refusedReqs++;
+          ws.send(
+            JSON.stringify(
+              this.subLimitMode === "closed"
+                ? ["CLOSED", subId, `error: ${this.subLimitMessage}`]
+                : ["NOTICE", this.subLimitMessage],
+            ),
+          );
+          return;
+        }
         c.subs.set(subId, filters);
-        const out = this.events
-          .filter((e) => filters.some((f) => matches(f, e)) && this.#mayRead(c, e))
-          .sort((a, b) => b.created_at - a.created_at);
-        const limit = Math.min(...filters.map((f) => f.limit ?? Number.POSITIVE_INFINITY));
+        this.peakSubs = Math.max(this.peakSubs, c.subs.size);
+        this.peakLookups = Math.max(
+          this.peakLookups,
+          [...c.subs.keys()].filter((id) => id.startsWith("lk:")).length,
+        );
+        // Per filter, newest first, up to its limit (NIP-01), capped by the relay.
+        const seen = new Set<string>();
+        const out: NostrEvent[] = [];
+        for (const f of filters) {
+          const cap = Math.min(
+            f.limit ?? this.defaultLimit ?? Number.POSITIVE_INFINITY,
+            this.maxLimit ?? Number.POSITIVE_INFINITY,
+          );
+          const hits = this.events
+            .filter((e) => matches(f, e) && this.#mayRead(c, e))
+            .sort((a, b) => b.created_at - a.created_at)
+            .slice(0, cap);
+          for (const e of hits) {
+            if (!seen.has(e.id)) {
+              seen.add(e.id);
+              out.push(e);
+            }
+          }
+        }
+        out.sort((a, b) => b.created_at - a.created_at);
         const answer = () => {
           if (ws.readyState !== ws.OPEN) {
             return;
           }
-          for (const e of out.slice(0, limit)) {
+          for (const e of out) {
             ws.send(JSON.stringify(["EVENT", subId, e]));
           }
           const eose = () => {

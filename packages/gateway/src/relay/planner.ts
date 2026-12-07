@@ -129,7 +129,7 @@ export const isSubscriptionLimitMessage = (text: string): boolean => SUBSCRIPTIO
 export interface PlanEntry<T> {
   ref: T;
   pubkey: string;
-  /** Sorted ascending. */
+  /** Entries with the same kinds (same order) share filters. */
   kinds: readonly number[];
   since: number;
 }

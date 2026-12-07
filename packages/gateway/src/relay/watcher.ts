@@ -1,11 +1,23 @@
 /**
- * Watches one attached relay for every active subscription (GUIDE §1.1, §1.4, §2.1):
+ * Watches one attached relay for every active subscription (GUIDE §1.1, §1.4, §1.13, §2.1):
  * a privileged connection authenticated (NIP-42) as the gateway key for restricted kinds
- * and configured mixed-ACL kinds, and an anonymous connection for public kinds. One REQ per
- * (subscription, filter group, connection), each with its own durable checkpoint; baseline,
- * frozen-checkpoint catch-up, live events, liveness probes with deadlines (a probe that gets
- * no EOSE in time forces a reconnect), and per-group diagnostic states computed from every
- * REQs the group needs.
+ * and configured mixed-ACL kinds, and an anonymous connection for public kinds. One logical
+ * REQ per (subscription, filter group, connection), each with its own durable checkpoint;
+ * baseline, frozen-checkpoint catch-up, live events, liveness probes with deadlines (a probe
+ * that gets no EOSE in time forces a reconnect), and per-group diagnostic states computed
+ * from every logical REQ the group needs.
+ *
+ * Logical REQs travel in wire REQs (`planner.ts`, after rx-nostr's `batch()`/`chunk()`):
+ * changes are collected for a short window, logical REQs with the same kinds share a filter
+ * (`#p` merged, the smallest `since`), and wires stay within the relay's limits (NIP-11
+ * `limitation`, operator settings, limits learned from refusals). On receipt each event goes
+ * to the members whose own filter it matches (kind, `p` tag, and `created_at` at or after
+ * the member's own `since`), so every member sees exactly what its own REQ would have
+ * returned. An EOSE advances only the members of that wire. New logical REQs go to new wires;
+ * open wires are rebuilt only when the budget is short (compaction), when dead entries
+ * dominate, when the relay truncated a merged answer, or when the limits changed; a moved
+ * member keeps its state if its wire had not reached EOSE, and is re-sent from its own
+ * checkpoint otherwise.
  *
  * NIP-42 follows rx-nostr (penpenpng/rx-nostr, MIT; see `connection.ts`): privileged REQs
  * go out at once, a challenge may come at any time, and every privileged REQ is sent again
@@ -35,56 +47,138 @@ import type { ConnRole, Store, SubscriptionRow } from "../db.ts";
 import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
-import { type Filter, RelayConnection } from "./connection.ts";
+import { RelayConnection } from "./connection.ts";
+import { fetchRelayLimits } from "./nip11.ts";
+import {
+  budget,
+  distinctPubkeys,
+  type EffectiveLimits,
+  isSubscriptionLimitMessage,
+  type LimitValues,
+  type PackedWire,
+  type PlanEntry,
+  pack,
+  placePrefix,
+  reqBytes,
+  resolveLimits,
+  victimOrder,
+} from "./planner.ts";
 
 const TWO_DAYS = 2 * 86400;
+/** NIP-11 is fetched again on a reconnect when older than this (seconds). */
+const RELAY_INFO_MAX_AGE = 3600;
 
 type Role = "anon" | "priv";
+const ROLES: readonly Role[] = ["anon", "priv"];
 
+/**
+ * One attempt of a logical REQ (group, connection, subscription), carried by a wire REQ. A
+ * new attempt replaces the previous one for every send, retry or move.
+ */
 interface ReqState {
   /** Logical REQ: (group, connection, subscription). */
   key: string;
-  /** Wire subscription id, fresh for every attempt (a late answer to an earlier attempt is
-   * never taken for this one). */
-  reqId: string;
   subId: string;
+  pubkey: string;
   group: FilterGroup;
   conn: Role;
   kinds: number[];
-  /** Connection generation the REQ was sent on. */
+  /** The wire REQ carrying this attempt (a late answer to an earlier wire is never taken for
+   * this attempt). */
+  wire: Wire;
+  /** Connection generation the attempt was first sent on. */
   gen: number;
   /**
-   * What the privileged socket was when the REQ was sent: authenticated with no challenge
-   * pending (`auth`), never challenged (`unverified`), or neither (`none`: replaced after
-   * the pending AUTH, never advances). Always `auth` on the anonymous connection.
+   * What the privileged socket was when the attempt was first sent: authenticated with no
+   * challenge pending (`auth`), never challenged (`unverified`), or neither (`none`: replaced
+   * after the pending AUTH, never advances). Always `auth` on the anonymous connection.
    */
   trust: "auth" | "unverified" | "none";
-  /** The socket's `authEpoch` at send time: a later challenge makes the REQ stale. */
+  /** The socket's `authEpoch` at send time: a later challenge makes the attempt stale. */
   epoch: number;
   /**
-   * Set when the REQ replays from the first baseline boundary (no verified checkpoint yet):
-   * the cutoff (the boundary less the margin, never before the subscription) before which
-   * replayed events are baseline; gift wraps (undatable) are always baseline there.
+   * Set when the attempt replays from the first baseline boundary (no verified checkpoint
+   * yet): the cutoff (the boundary less the margin, never before the subscription) before
+   * which replayed events are baseline; gift wraps (undatable) are always baseline there.
    */
   boundary: number | undefined;
+  /** Arrival phase (`live` after EOSE). */
   phase: Phase;
+  /** Request phase, as computed when the attempt was first sent. */
+  reqPhase: Phase;
   frozen: number | undefined;
+  /** The member's own `since` (after the retention clamp): its local cutoff on receipt. */
+  since: number;
   sentAt: number;
   eose: boolean;
   /** EOSE message received (set synchronously; `eose` flips after the commit). */
   eoseReceived: boolean;
   /** dm: an event of the group was delivered on this connection. */
   delivered: boolean;
-  /** An event of this REQ failed to commit: never advance its checkpoint. */
+  /** An event of this attempt failed to commit: never advance its checkpoint. */
   failed: boolean;
   /**
-   * EOSE was received while this REQ's results could be trusted for coverage (see
-   * `#advanceRole`): only then does the REQ count as caught up and its checkpoint move.
+   * EOSE was received while this attempt's results could be trusted for coverage (see
+   * `#advanceRole`): only then does it count as caught up and its checkpoint move.
    */
   covered: boolean;
   closed: string | null;
+}
+
+interface WireFilter {
+  kinds: number[];
+  pubkeys: Set<string>;
+  since: number;
+}
+
+/** A wire REQ: what was actually sent, with the attempts (members) it carries. */
+interface Wire {
+  id: string;
+  conn: Role;
+  group: FilterGroup;
+  gen: number;
+  sentAt: number;
+  /** Send order. */
+  seq: number;
+  filters: WireFilter[];
+  /** Every attempt sent in this wire (current or not). */
+  members: ReqState[];
+  /** Verified events before EOSE matching each filter, and any filter. */
+  counts: number[];
+  total: number;
+  eose: boolean;
+  /** Sent by us, not closed by us, not `CLOSED` by the relay. */
+  open: boolean;
+  /** Answered (EOSE, CLOSED), timed out, or closed by us. */
+  settled: boolean;
   timer: NodeJS.Timeout | undefined;
-  retryTimer: NodeJS.Timeout | undefined;
+}
+
+/** A logical REQ to send: queued for the next flush, or a move planned by a flush. */
+interface Intent {
+  key: string;
+  subId: string;
+  group: FilterGroup;
+  /** A move of this attempt (compaction, rebuild, truncation split, limit change). */
+  move?: ReqState;
+}
+
+/** An intent with its request computed for this flush. */
+interface Planned {
+  key: string;
+  sub: SubscriptionRow;
+  group: FilterGroup;
+  kinds: number[];
+  since: number;
+  move: ReqState | undefined;
+  /** Carry the moved attempt's state over unchanged. */
+  carry: boolean;
+  phase: Phase;
+  frozen: number | undefined;
+  boundary: number | undefined;
+  delivered: boolean;
+  /** Store writes of today's per-REQ send, applied only if this is sent. */
+  effects: (() => void)[];
 }
 
 interface Lookup {
@@ -93,6 +187,11 @@ interface Lookup {
   gen: number;
   resolve: (found: boolean) => void;
   timer: NodeJS.Timeout;
+}
+
+interface QueuedLookup {
+  id: string;
+  resolve: (found: boolean) => void;
 }
 
 interface Probe {
@@ -144,22 +243,54 @@ const groupsOf = (sub: SubscriptionRow): Map<FilterGroup, number[]> => {
   return out;
 };
 
+const parseKey = (key: string): { group: FilterGroup; conn: Role; subId: string } => ({
+  group: key[0] === "d" ? "dm" : "public",
+  conn: key[1] === "a" ? "anon" : "priv",
+  subId: key.slice(3),
+});
+
 export class RelayWatcher {
   readonly url: string;
   readonly anon: RelayConnection;
   readonly priv: RelayConnection;
   readonly #d: WatcherDeps;
   readonly #subs = new Map<string, SubscriptionRow>();
-  /** Current REQ per logical key, and by wire id. */
+  /** Current attempt per logical key. */
   readonly #reqs = new Map<string, ReqState>();
-  readonly #wire = new Map<string, ReqState>();
+  /** Open (and relay-closed, until dropped) wires by wire id. */
+  readonly #wires = new Map<string, Wire>();
   readonly #chains = new Map<string, Promise<unknown>>();
   readonly #lookups = new Map<string, Lookup>();
+  /** Anonymous-read lookups waiting for a free slot (FIFO). */
+  #lookupQueue: QueuedLookup[] = [];
   /** Consecutive failed attempts per logical REQ (non-auth CLOSED, policy errors): backoff. */
   readonly #closedRetries = new Map<string, number>();
+  /** Backoff retry per logical REQ (re-targets the current attempt). */
+  readonly #retryTimers = new Map<string, NodeJS.Timeout>();
+  /** Logical REQs whose last wire got no answer (the next no-answer retry backs off). */
+  readonly #noAnswer = new Set<string>();
+  /** Logical REQs waiting for a flush, per connection, in arrival order. */
+  readonly #pending: Record<Role, Map<string, Intent>> = { anon: new Map(), priv: new Map() };
+  readonly #flushTimers: Record<Role, NodeJS.Timeout | undefined> = {
+    anon: undefined,
+    priv: undefined,
+  };
+  /** Intents the last flush could not place (budget). */
+  readonly #unplaced: Record<Role, number> = { anon: 0, priv: 0 };
+  /** Subscription limit learned from refusals, for the socket's lifetime. */
+  readonly #learned: Record<Role, number | undefined> = { anon: undefined, priv: undefined };
+  /** Wires sent by the re-plan after a learned limit: refusals wait until they settle. */
+  readonly #learnHold: Record<Role, Wire[] | undefined> = { anon: undefined, priv: undefined };
+  #capture: Wire[] | undefined;
+  /** Distinct pubkeys per wire learned from truncated answers, per group. */
+  readonly #softCaps: Record<Role, Map<FilterGroup, number>> = { anon: new Map(), priv: new Map() };
+  #nip11: LimitValues | undefined;
+  #nip11At = 0;
+  #nip11Fetching = false;
   #probeTimer: NodeJS.Timeout | undefined;
   #probes: Probe[] = [];
   #seq = 0;
+  #wireSeq = 0;
   /** Gateway clock of the last sign of life per connection (ready, or a probe's EOSE). */
   readonly liveAt: Record<Role, number> = { anon: 0, priv: 0 };
   #stopped = false;
@@ -184,6 +315,7 @@ export class RelayWatcher {
 
   start(): void {
     this.#stopped = false;
+    this.#fetchRelayInfo();
     this.anon.start();
     this.priv.start();
     const interval = this.#d.config.timing.probeIntervalSeconds * 1000;
@@ -195,10 +327,17 @@ export class RelayWatcher {
   async stop(): Promise<void> {
     this.#stopped = true;
     clearInterval(this.#probeTimer);
-    for (const r of this.#reqs.values()) {
-      clearTimeout(r.timer);
-      clearTimeout(r.retryTimer);
+    for (const c of ROLES) {
+      clearTimeout(this.#flushTimers[c]);
+      this.#flushTimers[c] = undefined;
     }
+    for (const w of this.#wires.values()) {
+      clearTimeout(w.timer);
+    }
+    for (const t of this.#retryTimers.values()) {
+      clearTimeout(t);
+    }
+    this.#retryTimers.clear();
     this.#resolveLookups();
     this.anon.stop();
     this.priv.stop();
@@ -210,12 +349,12 @@ export class RelayWatcher {
   }
 
   /**
-   * The checkpoint this REQ may advance now, if any: it must still be the current REQ, sent
-   * on the current socket, open (no CLOSED) and without a failed commit. On the privileged
-   * connection, results count only if the socket's AUTH standing is the one the REQ was sent
-   * under and still holds: authenticated with no challenge since (`priv`), or never
-   * challenged at all (`priv-u`, the NIP's `unverified` mode). While a challenge is pending
-   * nothing advances.
+   * The checkpoint this attempt may advance now, if any: it must still be the current
+   * attempt, sent on the current socket, open (no CLOSED) and without a failed commit. On the
+   * privileged connection, results count only if the socket's AUTH standing is the one the
+   * attempt was sent under and still holds: authenticated with no challenge since (`priv`),
+   * or never challenged at all (`priv-u`, the NIP's `unverified` mode). While a challenge is
+   * pending nothing advances.
    */
   #advanceRole(r: ReqState): ConnRole | false {
     const c = this.#conn(r.conn);
@@ -263,6 +402,11 @@ export class RelayWatcher {
       l.resolve(false);
     }
     this.#lookups.clear();
+    const queued = this.#lookupQueue;
+    this.#lookupQueue = [];
+    for (const q of queued) {
+      q.resolve(false);
+    }
   }
 
   #handlers(c: Role) {
@@ -272,9 +416,13 @@ export class RelayWatcher {
       },
       onReady: () => {
         this.liveAt[c] = this.#d.now();
-        for (const sub of this.#subs.values()) {
-          this.#subscribe(sub, c);
+        if (this.#nip11At > 0 && this.#d.now() - this.#nip11At > RELAY_INFO_MAX_AGE) {
+          this.#fetchRelayInfo();
         }
+        for (const sub of this.#subs.values()) {
+          this.#enqueueSub(sub, c);
+        }
+        this.#flushNow(c);
       },
       onChallenge: () => {
         // Whatever the privileged REQs returned so far is not known to be authenticated
@@ -296,8 +444,9 @@ export class RelayWatcher {
         // As rx-nostr re-sends its auth-required REQs after a successful AUTH.
         this.liveAt[c] = this.#d.now();
         for (const sub of this.#subs.values()) {
-          this.#subscribe(sub, c);
+          this.#enqueueSub(sub, c);
         }
+        this.#flushNow(c);
       },
       onAuthFailed: (message: string) => {
         this.#d.logger.warn("relay auth failed", { relay: this.url, reason: message.slice(0, 60) });
@@ -305,18 +454,42 @@ export class RelayWatcher {
       onEvent: (subId: string, event: unknown) => this.#onEvent(c, subId, event),
       onEose: (subId: string) => this.#onEose(c, subId),
       onClosed: (subId: string, message: string) => this.#onClosed(c, subId, message),
+      onNotice: (message: string) => this.#onNotice(c, message),
       onDisconnect: () => {
         this.#d.logger.warn("relay disconnected", { relay: this.url, conn: c });
         for (const [key, r] of this.#reqs) {
           if (r.conn === c) {
-            clearTimeout(r.timer);
-            clearTimeout(r.retryTimer);
             this.#reqs.delete(key);
-            this.#wire.delete(r.reqId);
-            // A new socket starts the backoff afresh.
-            this.#closedRetries.delete(key);
           }
         }
+        for (const [id, w] of this.#wires) {
+          if (w.conn === c) {
+            clearTimeout(w.timer);
+            w.open = false;
+            w.settled = true;
+            this.#wires.delete(id);
+          }
+        }
+        for (const [key, t] of this.#retryTimers) {
+          if (parseKey(key).conn === c) {
+            clearTimeout(t);
+            this.#retryTimers.delete(key);
+          }
+        }
+        for (const key of [...this.#closedRetries.keys(), ...this.#noAnswer]) {
+          if (parseKey(key).conn === c) {
+            // A new socket starts the backoff afresh.
+            this.#closedRetries.delete(key);
+            this.#noAnswer.delete(key);
+          }
+        }
+        this.#pending[c].clear();
+        this.#unplaced[c] = 0;
+        clearTimeout(this.#flushTimers[c]);
+        this.#flushTimers[c] = undefined;
+        this.#learned[c] = undefined;
+        this.#learnHold[c] = undefined;
+        this.#softCaps[c].clear();
         this.#probes = this.#probes.filter((p) => p.conn !== c);
         if (c === "anon") {
           this.#resolveLookups();
@@ -332,11 +505,11 @@ export class RelayWatcher {
       return;
     }
     this.#subs.set(sub.id, sub);
-    if (this.anon.ready) {
-      this.#subscribe(sub, "anon");
-    }
-    if (this.priv.ready) {
-      this.#subscribe(sub, "priv");
+    for (const c of ROLES) {
+      if (this.#conn(c).ready) {
+        this.#enqueueSub(sub, c);
+        this.#schedule(c);
+      }
     }
   }
 
@@ -349,14 +522,26 @@ export class RelayWatcher {
 
   removeSubscription(subId: string): void {
     this.#subs.delete(subId);
-    for (const [key, r] of this.#reqs) {
-      if (r.subId === subId) {
-        clearTimeout(r.timer);
-        clearTimeout(r.retryTimer);
-        this.#conn(r.conn).close(r.reqId);
-        this.#reqs.delete(key);
-        this.#wire.delete(r.reqId);
+    const touched = new Set<Wire>();
+    for (const c of ROLES) {
+      for (const group of ["public", "dm"] as const) {
+        const key = this.#key(group, c, subId);
+        const r = this.#reqs.get(key);
+        if (r) {
+          this.#reqs.delete(key);
+          touched.add(r.wire);
+        }
+        clearTimeout(this.#retryTimers.get(key));
+        this.#retryTimers.delete(key);
         this.#closedRetries.delete(key);
+        this.#noAnswer.delete(key);
+        this.#pending[c].delete(key);
+      }
+    }
+    // A wire left with no live member is closed at once.
+    for (const w of touched) {
+      if (w.open && this.#live(w).length === 0) {
+        this.#closeWire(w);
       }
     }
   }
@@ -365,7 +550,7 @@ export class RelayWatcher {
     return this.#subs.has(subId);
   }
 
-  #reqId(group: FilterGroup, conn: Role, subId: string): string {
+  #key(group: FilterGroup, conn: Role, subId: string): string {
     return `${group === "dm" ? "d" : "p"}${conn === "anon" ? "a" : "p"}:${subId}`;
   }
 
@@ -391,25 +576,248 @@ export class RelayWatcher {
     return out;
   }
 
-  #subscribe(sub: SubscriptionRow, conn: Role): void {
-    const pub = groupsOf(sub).get("public");
-    // Public kinds are always also asked anonymously (readability is then known at once).
-    if (conn === "anon" && pub) {
-      this.#req(sub, "public", "anon", pub);
+  /** The kinds of a subscription's logical REQ for (group, connection), if it has one. */
+  #kindsFor(sub: SubscriptionRow, group: FilterGroup, conn: Role): number[] | undefined {
+    if (conn === "anon") {
+      // Public kinds are always also asked anonymously (readability is then known at once).
+      return group === "public" ? groupsOf(sub).get("public") : undefined;
     }
-    for (const r of this.required(sub)) {
-      if (r.conn === conn && !(r.conn === "anon" && r.group === "public")) {
-        this.#req(sub, r.group, r.conn, r.kinds);
+    return this.required(sub).find((n) => n.group === group && n.conn === conn)?.kinds;
+  }
+
+  /** Queues every logical REQ of a subscription on one connection. */
+  #enqueueSub(sub: SubscriptionRow, conn: Role): void {
+    for (const group of ["public", "dm"] as const) {
+      if (this.#kindsFor(sub, group, conn)) {
+        this.#enqueue({ key: this.#key(group, conn, sub.id), subId: sub.id, group });
       }
     }
   }
 
-  #req(sub: SubscriptionRow, group: FilterGroup, conn: Role, kinds: number[]): void {
+  /** Queues a logical REQ (one per key, in order of its latest arrival). */
+  #enqueue(it: Intent): void {
+    const pend = this.#pending[parseKey(it.key).conn];
+    pend.delete(it.key);
+    pend.set(it.key, it);
+  }
+
+  // ---------------------------------------------------------------- limits
+
+  /** Effective limits for one connection (learned subscription limit included). */
+  #limits(conn: Role): EffectiveLimits {
+    const p = this.#d.config.reqPlanning;
+    const base = resolveLimits({
+      ...(p.limits[this.url] ? { override: p.limits[this.url] } : {}),
+      ...(this.#nip11 ? { nip11: this.#nip11 } : {}),
+      ...(p.limits["*"] ? { fallback: p.limits["*"] } : {}),
+    });
+    const learned = this.#learned[conn];
+    return learned === undefined
+      ? base
+      : { ...base, maxSubscriptions: Math.min(base.maxSubscriptions, learned) };
+  }
+
+  #budget(conn: Role): { wires: number; lookups: number } {
+    return budget(
+      this.#limits(conn).maxSubscriptions,
+      conn,
+      this.#d.config.reqPlanning.maxConcurrentLookups,
+    );
+  }
+
+  #fetchRelayInfo(): void {
+    const p = this.#d.config.reqPlanning;
+    if (!p.nip11 || this.#nip11Fetching) {
+      return;
+    }
+    this.#nip11Fetching = true;
+    this.#nip11At = this.#d.now();
+    fetchRelayLimits({
+      url: this.url,
+      allowPrivate: this.#d.config.allowPrivateRelays,
+      dialUrl: this.#d.config.relayDialUrls[this.url],
+      timeoutMs: p.relayInfoTimeoutMs,
+    })
+      .then(
+        (limits) => {
+          if (!this.#stopped) {
+            this.#applyRelayInfo(limits);
+          }
+        },
+        () => {
+          this.#d.logger.debug("relay information unavailable", { relay: this.url });
+        },
+      )
+      .finally(() => {
+        this.#nip11Fetching = false;
+      });
+  }
+
+  /**
+   * New NIP-11 limits: open wires that now break `max_filters` or `max_message_length`, and
+   * the excess over the new budget, are re-planned (moves); a lower truncation cap reports the
+   * windows of covered merged wires it would have truncated. A raise changes nothing sent.
+   */
+  #applyRelayInfo(limits: LimitValues): void {
+    const before = { anon: this.#limits("anon"), priv: this.#limits("priv") };
+    this.#nip11 = limits;
+    for (const c of ROLES) {
+      const after = this.#limits(c);
+      if (after.truncationCap < before[c].truncationCap) {
+        this.#lateCap(c, after.truncationCap);
+      }
+      const violators = this.#openWires(c).filter(
+        (w) =>
+          w.filters.length > after.maxFilters ||
+          reqBytes(w.id, this.#filtersOf(w)) > after.maxMessageLength,
+      );
+      if (this.#conn(c).ready) {
+        this.#flush(c, violators);
+      }
+    }
+    this.#pumpLookups();
+  }
+
+  /**
+   * A truncation cap learned after merged wires were covered: their checkpoints moved and
+   * cannot be undone, so the members' catch-up windows are reported as gaps.
+   */
+  #lateCap(conn: Role, cap: number): void {
+    for (const w of this.#openWires(conn)) {
+      if (!w.eose || distinctPubkeys(this.#packedFilters(w)) < 2) {
+        continue;
+      }
+      if (w.total < cap && !w.counts.some((n) => n >= cap)) {
+        continue;
+      }
+      for (const m of this.#live(w)) {
+        if (m.covered && m.reqPhase === "catchup" && m.frozen !== undefined) {
+          this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- planning
+
+  #openWires(conn: Role): Wire[] {
+    const gen = this.#conn(conn).generation;
+    return [...this.#wires.values()].filter((w) => w.conn === conn && w.open && w.gen === gen);
+  }
+
+  /** The current attempts a wire carries. */
+  #live(w: Wire): ReqState[] {
+    return w.members.filter((m) => this.#reqs.get(m.key) === m);
+  }
+
+  #filtersOf(w: Wire): Record<string, unknown>[] {
+    return w.filters.map((f) => ({ kinds: f.kinds, "#p": [...f.pubkeys], since: f.since }));
+  }
+
+  #packedFilters(w: Wire): { pubkeys: string[] }[] {
+    return w.filters.map((f) => ({ pubkeys: [...f.pubkeys] }));
+  }
+
+  /**
+   * Whether a wire may be retired by a compaction, rebuild or limit change: not while a
+   * member's EOSE commit is queued or a member's EOSE did not cover it (those wait for the
+   * AUTH's OK or their retry, which re-send them anyway).
+   */
+  #movable(w: Wire): boolean {
+    return this.#live(w).every((m) => !m.eoseReceived || (m.eose && m.covered));
+  }
+
+  #schedule(conn: Role): void {
+    if (this.#stopped) {
+      return;
+    }
+    const window = this.#d.config.reqPlanning.batchWindowMs;
+    if (window === 0) {
+      this.#flush(conn);
+      return;
+    }
+    if (this.#flushTimers[conn] === undefined) {
+      const t = setTimeout(() => {
+        this.#flushTimers[conn] = undefined;
+        this.#flush(conn);
+      }, window);
+      t.unref();
+      this.#flushTimers[conn] = t;
+    }
+  }
+
+  #flushNow(conn: Role): void {
+    clearTimeout(this.#flushTimers[conn]);
+    this.#flushTimers[conn] = undefined;
+    this.#flush(conn);
+  }
+
+  /** Whether a flush has work: queued intents, wires over budget, or wires to rebuild. */
+  #needsFlush(conn: Role): boolean {
+    if (this.#pending[conn].size > 0) {
+      return true;
+    }
+    const open = this.#openWires(conn);
+    return open.length > this.#budget(conn).wires || open.some((w) => this.#rebuild(w));
+  }
+
+  /** A wire with as many dead entries as live ones is rebuilt (when it may move). */
+  #rebuild(w: Wire): boolean {
+    const live = this.#live(w).length;
+    return live > 0 && w.members.length - live >= live && this.#movable(w);
+  }
+
+  /**
+   * The request of one intent, computed with the flush's clock and AUTH standing: a carried
+   * attempt (moved before its EOSE on the same socket and AUTH epoch) keeps its state; any
+   * other is computed as today's per-REQ send, with its store writes deferred to the send.
+   */
+  #plan(it: Intent, sub: SubscriptionRow, kinds: number[], now: number, trust: ReqState["trust"]) {
+    const conn = parseKey(it.key).conn;
+    const c = this.#conn(conn);
+    const m = it.move !== undefined && this.#reqs.get(it.key) === it.move ? it.move : undefined;
+    const same = m !== undefined && m.gen === c.generation && m.epoch === c.authEpoch;
+    if (m && same && !m.eoseReceived && m.closed === null) {
+      return {
+        key: it.key,
+        sub,
+        group: it.group,
+        kinds: m.kinds,
+        since: m.since,
+        move: m,
+        carry: true,
+        phase: m.reqPhase,
+        frozen: m.frozen,
+        boundary: m.boundary,
+        delivered: m.delivered,
+        effects: [],
+      } satisfies Planned;
+    }
+    return {
+      ...this.#compute(sub, it.group, conn, now, trust),
+      key: it.key,
+      sub,
+      group: it.group,
+      kinds,
+      move: m,
+      carry: false,
+      // A move re-sent after its EOSE keeps its DM evidence on the same socket and epoch.
+      delivered: m !== undefined && same ? m.delivered : false,
+    } satisfies Planned;
+  }
+
+  /** Today's per-REQ computation: `since`, phases and boundary, and its store writes. */
+  #compute(
+    sub: SubscriptionRow,
+    group: FilterGroup,
+    conn: Role,
+    now: number,
+    trust: ReqState["trust"],
+  ): Pick<Planned, "since" | "phase" | "frozen" | "boundary" | "effects"> {
     const { store, config } = this.#d;
-    const now = this.#d.now();
     const M = config.timing.marginSeconds;
     const R = config.timing.seenRetentionSeconds;
-    const trust = conn === "anon" ? "auth" : this.#privTrust();
+    const effects: (() => void)[] = [];
     let cp: number | undefined;
     let boundary: number | undefined;
     /** Unverified coverage was claimed since the boundary (an EOSE before the challenge). */
@@ -445,12 +853,12 @@ export class RelayWatcher {
       phase = "baseline";
       since = group === "dm" ? now - TWO_DAYS - M : now;
       if (conn === "priv") {
-        store.initCheckpoint(sub.id, this.url, group, "priv-b", now);
+        effects.push(() => store.initCheckpoint(sub.id, this.url, group, "priv-b", now));
       }
       if (needed && sub.created_at < now - M) {
         // An older subscription without a checkpoint on this REQ (its first REQ never
         // reached EOSE, or the REQ is new): events before now are not covered.
-        store.setGap(sub.id, Math.max(sub.created_at, now - R), now);
+        effects.push(() => store.setGap(sub.id, Math.max(sub.created_at, now - R), now));
       }
     } else {
       phase = "catchup";
@@ -460,7 +868,8 @@ export class RelayWatcher {
       const floor = now - R + M;
       if (since < floor) {
         if (needed) {
-          store.setGap(sub.id, since, floor);
+          const from = since;
+          effects.push(() => store.setGap(sub.id, from, floor));
         }
         since = floor;
       }
@@ -472,79 +881,373 @@ export class RelayWatcher {
       // boundary is older than the margin, whatever the socket's standing and whether or not
       // an EOSE committed before the challenge, and at any age once unverified coverage was
       // claimed since it (the relay answered without the events it withheld).
-      store.setGap(sub.id, boundary, now);
+      const b = boundary;
+      effects.push(() => store.setGap(sub.id, b, now));
     }
-    const key = this.#reqId(group, conn, sub.id);
-    const c = this.#conn(conn);
-    const prev = this.#reqs.get(key);
-    if (prev) {
-      clearTimeout(prev.timer);
-      clearTimeout(prev.retryTimer);
-      this.#wire.delete(prev.reqId);
-      if (prev.gen === c.generation) {
-        c.close(prev.reqId);
-      }
-    }
-    const reqId = `${key}:${++this.#seq}`;
-    const state: ReqState = {
-      key,
-      reqId,
-      subId: sub.id,
-      group,
-      conn,
-      kinds,
-      gen: c.generation,
-      trust,
-      epoch: c.authEpoch,
-      boundary: boundary === undefined ? undefined : Math.max(boundary - M, sub.created_at),
+    return {
+      since,
       phase,
       frozen: cp,
-      sentAt: now,
-      eose: false,
-      eoseReceived: false,
-      delivered: false,
-      failed: false,
-      covered: false,
-      closed: null,
-      timer: undefined,
-      retryTimer: undefined,
+      boundary: boundary === undefined ? undefined : Math.max(boundary - M, sub.created_at),
+      effects,
     };
-    this.#reqs.set(key, state);
-    this.#wire.set(reqId, state);
-    const filter: Filter = { kinds, "#p": [sub.pubkey], since };
-    c.req(reqId, [filter]);
-    // A REQ with neither EOSE nor CLOSED in time has failed: retry it.
-    state.timer = setTimeout(() => {
-      if (this.#reqs.get(key) === state && !state.eose && state.closed === null) {
-        this.#d.metrics.inc("nostr_push_req_timeouts_total", { relay: this.url });
-        this.#retryReq(state);
+  }
+
+  /** Packs planned requests into wires, one filter group per wire. */
+  #pack(conn: Role, items: readonly Planned[], softCap: boolean): PackedWire<Planned>[] {
+    const lim = this.#limits(conn);
+    const prefix = conn === "anon" ? "ra:" : "rp:";
+    const out: PackedWire<Planned>[] = [];
+    for (const group of ["public", "dm"] as const) {
+      const entries: PlanEntry<Planned>[] = items
+        .filter((p) => p.group === group)
+        .map((p) => ({ ref: p, pubkey: p.sub.pubkey, kinds: p.kinds, since: p.since }));
+      if (entries.length === 0) {
+        continue;
       }
-    }, config.timing.reqTimeoutSeconds * 1000);
-    state.timer.unref();
+      const base = this.#seq + out.length;
+      out.push(
+        ...pack(entries, {
+          maxPubkeysPerFilter: this.#d.config.reqPlanning.maxPubkeysPerFilter,
+          maxFilters: lim.maxFilters,
+          maxMessageLength: lim.maxMessageLength,
+          maxPubkeysPerWire: softCap ? this.#softCaps[conn].get(group) : undefined,
+          idFor: (i) => `${prefix}${base + i + 1}`,
+        }),
+      );
+    }
+    return out;
   }
 
-  /** Retries a REQ with backoff per logical REQ: reqTimeout · 2^n, at most 10 minutes. */
-  #scheduleRetry(r: ReqState): void {
-    const n = this.#closedRetries.get(r.key) ?? 0;
-    this.#closedRetries.set(r.key, n + 1);
-    const delay = Math.min(600, this.#d.config.timing.reqTimeoutSeconds * 2 ** n);
-    // The no-answer timeout must not re-send ahead of the backoff.
-    clearTimeout(r.timer);
-    clearTimeout(r.retryTimer);
-    r.retryTimer = setTimeout(() => this.#retryReq(r), delay * 1000);
-    r.retryTimer.unref();
+  /** Move intents for the live members of wires being retired. */
+  #movesOf(wires: readonly Wire[], now: number, trust: ReqState["trust"]): Planned[] {
+    const out: Planned[] = [];
+    for (const w of wires) {
+      for (const m of this.#live(w)) {
+        const sub = this.#subs.get(m.subId);
+        if (sub) {
+          out.push(
+            this.#plan(
+              { key: m.key, subId: m.subId, group: m.group, move: m },
+              sub,
+              m.kinds,
+              now,
+              trust,
+            ),
+          );
+        }
+      }
+    }
+    return out;
   }
 
-  /** Re-sends a REQ (catch-up from its own checkpoint) if it is still current. */
-  #retryReq(r: ReqState): void {
-    if (this.#stopped || this.#reqs.get(r.key) !== r) {
+  /**
+   * Sends what is queued for one connection (rx-nostr `batch()`): new logical REQs go to new
+   * wires; open wires are left alone unless all their live members are being re-sent, they
+   * are `forced` out (limit change), dead entries dominate, or the budget is short
+   * (compaction: retire the wires with the fewest live members and re-plan those members
+   * first). What does not fit stays queued for the next flush.
+   */
+  #flush(conn: Role, forced: readonly Wire[] = []): void {
+    clearTimeout(this.#flushTimers[conn]);
+    this.#flushTimers[conn] = undefined;
+    const c = this.#conn(conn);
+    if (this.#stopped || !c.ready) {
       return;
     }
-    const sub = this.#subs.get(r.subId);
-    const c = this.#conn(r.conn);
-    if (sub && c.ready && c.generation === r.gen) {
-      this.#req(sub, r.group, r.conn, r.kinds);
+    const pend = this.#pending[conn];
+    const now = this.#d.now();
+    const trust: ReqState["trust"] = conn === "anon" ? "auth" : this.#privTrust();
+    const sends: Planned[] = [];
+    for (const [key, it] of pend) {
+      const sub = this.#subs.get(it.subId);
+      const kinds = sub && this.#kindsFor(sub, it.group, conn);
+      if (!sub || !kinds) {
+        pend.delete(key);
+        continue;
+      }
+      sends.push(this.#plan(it, sub, kinds, now, trust));
     }
+    const open = this.#openWires(conn);
+    const displaced = new Set(sends.map((p) => p.key));
+    // Wires retired in any case: all their live members are being re-sent, they break new
+    // limits, or dead entries dominate.
+    const retire = new Set<Wire>(forced.filter((w) => w.open && this.#movable(w)));
+    for (const w of open) {
+      const live = this.#live(w);
+      if ((live.length > 0 && live.every((m) => displaced.has(m.key))) || this.#rebuild(w)) {
+        retire.add(w);
+      }
+    }
+    // Members of retired wires first (a subscribed member never loses its REQ because of a
+    // newcomer), then intents in arrival order.
+    const order = (retired: ReadonlySet<Wire>) => {
+      const on = new Set([...retired].flatMap((w) => this.#live(w).map((m) => m.key)));
+      const moves = this.#movesOf([...retired], now, trust).filter((p) => !displaced.has(p.key));
+      return {
+        priority: [...moves, ...sends.filter((p) => on.has(p.key))],
+        rest: sends.filter((p) => !on.has(p.key)),
+      };
+    };
+    const B = this.#budget(conn).wires;
+    let kept = open.filter((w) => !retire.has(w));
+    let { priority, rest } = order(retire);
+    let plan = this.#pack(conn, [...priority, ...rest], true);
+    if (kept.length + plan.length > B) {
+      // The learned split cap applies only while the plan fits the budget.
+      const flat = this.#pack(conn, [...priority, ...rest], false);
+      if (flat.length < plan.length && kept.length + flat.length <= B) {
+        this.#d.logger.warn("relay split cap ignored (subscription limit)", {
+          relay: this.url,
+          conn,
+        });
+      }
+      plan = flat;
+    }
+    if (kept.length + plan.length > B) {
+      // Compaction: retire victims in order until the plan fits; keep the shortest run of
+      // victims that fits, or else the one that makes open + new smallest, and only if that
+      // is strictly smaller than without compaction.
+      let total = kept.length + plan.length;
+      const candidates = kept
+        .filter((w) => this.#movable(w))
+        .map((w) => {
+          const live = this.#live(w).length;
+          return { w, live, dead: w.members.length - live, seq: w.seq };
+        });
+      const run = new Set(retire);
+      let best: { retire: Set<Wire>; plan: PackedWire<Planned>[]; total: number } | undefined;
+      for (const { w } of victimOrder(candidates)) {
+        run.add(w);
+        const next = order(run);
+        const nextPlan = this.#pack(conn, [...next.priority, ...next.rest], false);
+        const nextTotal = open.filter((x) => !run.has(x)).length + nextPlan.length;
+        if (nextTotal < (best?.total ?? total)) {
+          best = { retire: new Set(run), plan: nextPlan, total: nextTotal };
+        }
+        if (nextTotal <= B) {
+          break;
+        }
+      }
+      if (best) {
+        for (const w of best.retire) {
+          retire.add(w);
+        }
+        ({ priority, rest } = order(retire));
+        kept = open.filter((w) => !retire.has(w));
+        plan = best.plan;
+        total = best.total;
+      }
+      if (total > B) {
+        const packFn = (es: readonly PlanEntry<Planned>[]) =>
+          this.#pack(
+            conn,
+            es.map((e) => e.ref),
+            false,
+          );
+        const placed = placePrefix(
+          priority.map((p) => this.#entry(p)),
+          rest.map((p) => this.#entry(p)),
+          B - kept.length,
+          packFn,
+        );
+        if (placed.placed >= 0) {
+          plan = placed.wires;
+        } else {
+          // Not even the re-sent members fit (the limit dropped): retire nothing, place what
+          // fits beside the open wires.
+          retire.clear();
+          kept = open;
+          plan = placePrefix(
+            [],
+            sends.map((p) => this.#entry(p)),
+            B - kept.length,
+            packFn,
+          ).wires;
+        }
+      }
+    }
+    this.#send(conn, [...retire], plan, now, trust);
+    // A wire that lost its last live member to this flush is closed.
+    for (const w of this.#openWires(conn)) {
+      if (this.#live(w).length === 0) {
+        this.#closeWire(w);
+      }
+    }
+    if (pend.size > 0 && pend.size !== this.#unplaced[conn]) {
+      this.#d.logger.warn("relay REQs not placed (subscription limit)", {
+        relay: this.url,
+        conn,
+        count: pend.size,
+      });
+    }
+    this.#unplaced[conn] = pend.size;
+  }
+
+  #entry(p: Planned): PlanEntry<Planned> {
+    return { ref: p, pubkey: p.sub.pubkey, kinds: p.kinds, since: p.since };
+  }
+
+  /**
+   * Retires wires (CLOSE first: break-before-make keeps the open count within the budget)
+   * and sends the planned ones; each placed request becomes the current attempt of its key.
+   * If the socket refuses a send, the rest stays queued.
+   */
+  #send(
+    conn: Role,
+    retire: readonly Wire[],
+    plan: readonly PackedWire<Planned>[],
+    now: number,
+    trust: ReqState["trust"],
+  ): void {
+    const c = this.#conn(conn);
+    for (const w of retire) {
+      this.#closeWire(w);
+    }
+    const pend = this.#pending[conn];
+    for (const pw of plan) {
+      const filters = pw.filters.map((f) => ({ kinds: f.kinds, "#p": f.pubkeys, since: f.since }));
+      if (!c.req(pw.id, filters)) {
+        break;
+      }
+      const group = (pw.filters[0] as { entries: Planned[] }).entries[0]?.group ?? "public";
+      const wire: Wire = {
+        id: pw.id,
+        conn,
+        group,
+        gen: c.generation,
+        sentAt: now,
+        seq: ++this.#wireSeq,
+        filters: pw.filters.map((f) => ({
+          kinds: f.kinds,
+          pubkeys: new Set(f.pubkeys),
+          since: f.since,
+        })),
+        members: [],
+        counts: pw.filters.map(() => 0),
+        total: 0,
+        eose: false,
+        open: true,
+        settled: false,
+        timer: undefined,
+      };
+      this.#seq = Math.max(this.#seq, Number(pw.id.slice(3)));
+      this.#wires.set(pw.id, wire);
+      this.#capture?.push(wire);
+      for (const f of pw.filters) {
+        for (const p of f.entries) {
+          wire.members.push(this.#attempt(p, wire, now, trust));
+          pend.delete(p.key);
+        }
+      }
+      wire.timer = setTimeout(
+        () => this.#onNoAnswer(wire),
+        this.#d.config.timing.reqTimeoutSeconds * 1000,
+      );
+      wire.timer.unref();
+    }
+  }
+
+  /** Makes a placed request the current attempt of its key. */
+  #attempt(p: Planned, wire: Wire, now: number, trust: ReqState["trust"]): ReqState {
+    const c = this.#conn(wire.conn);
+    const m = p.carry ? p.move : undefined;
+    if (!m) {
+      for (const e of p.effects) {
+        e();
+      }
+      // A re-send replaces any backoff retry (as a retry always did).
+      clearTimeout(this.#retryTimers.get(p.key));
+      this.#retryTimers.delete(p.key);
+    }
+    const state: ReqState = {
+      key: p.key,
+      subId: p.sub.id,
+      pubkey: p.sub.pubkey,
+      group: p.group,
+      conn: wire.conn,
+      kinds: p.kinds,
+      wire,
+      gen: m ? m.gen : c.generation,
+      trust: m ? m.trust : trust,
+      epoch: m ? m.epoch : c.authEpoch,
+      boundary: p.boundary,
+      phase: p.phase,
+      reqPhase: p.phase,
+      frozen: p.frozen,
+      since: p.since,
+      sentAt: m ? m.sentAt : now,
+      eose: false,
+      eoseReceived: false,
+      delivered: p.delivered,
+      failed: m ? m.failed : false,
+      covered: false,
+      closed: null,
+    };
+    this.#reqs.set(p.key, state);
+    return state;
+  }
+
+  /** CLOSEs a wire we no longer need (its members are dead or moved). */
+  #closeWire(w: Wire): void {
+    clearTimeout(w.timer);
+    if (w.open && w.gen === this.#conn(w.conn).generation) {
+      this.#conn(w.conn).close(w.id);
+    }
+    w.open = false;
+    w.settled = true;
+    this.#wires.delete(w.id);
+  }
+
+  /** A wire with neither EOSE nor CLOSED in time has failed: re-send its members. */
+  #onNoAnswer(w: Wire): void {
+    if (this.#stopped || !w.open || w.eose || this.#wires.get(w.id) !== w) {
+      return;
+    }
+    w.settled = true;
+    this.#d.metrics.inc("nostr_push_req_timeouts_total", { relay: this.url });
+    let resend = false;
+    for (const m of this.#live(w)) {
+      if (this.#retryTimers.has(m.key)) {
+        // Waiting on its backoff (a failed commit or a CLOSED): not re-sent ahead of it.
+        continue;
+      }
+      if (this.#noAnswer.has(m.key)) {
+        // Consecutive silence: back off, so a relay that drops REQs cannot cause a hot loop.
+        this.#scheduleRetry(m.key);
+      } else {
+        this.#noAnswer.add(m.key);
+        this.#enqueue({ key: m.key, subId: m.subId, group: m.group });
+        resend = true;
+      }
+    }
+    if (resend) {
+      this.#schedule(w.conn);
+    }
+  }
+
+  /** Retries a logical REQ with backoff: reqTimeout · 2^n, at most 10 minutes. */
+  #scheduleRetry(key: string): void {
+    const n = this.#closedRetries.get(key) ?? 0;
+    this.#closedRetries.set(key, n + 1);
+    const delay = Math.min(600, this.#d.config.timing.reqTimeoutSeconds * 2 ** n);
+    clearTimeout(this.#retryTimers.get(key));
+    const t = setTimeout(() => {
+      this.#retryTimers.delete(key);
+      this.#retry(key);
+    }, delay * 1000);
+    t.unref();
+    this.#retryTimers.set(key, t);
+  }
+
+  /** Re-sends a logical REQ (catch-up from its own checkpoint). */
+  #retry(key: string): void {
+    const { group, conn, subId } = parseKey(key);
+    if (this.#stopped || !this.#subs.has(subId) || !this.#conn(conn).ready) {
+      return;
+    }
+    this.#enqueue({ key, subId, group });
+    this.#schedule(conn);
   }
 
   /** Serialises work per subscription so commits happen in arrival order. */
@@ -562,6 +1265,8 @@ export class RelayWatcher {
     return next;
   }
 
+  // ---------------------------------------------------------------- relay messages
+
   #onEvent(conn: Role, reqId: string, raw: unknown): void {
     if (reqId.startsWith("lk:")) {
       // Anonymous-read lookups count only on the anonymous socket they were sent on.
@@ -577,31 +1282,62 @@ export class RelayWatcher {
         this.#lookups.delete(reqId);
         this.anon.close(reqId);
         lookup.resolve(true);
+        this.#pumpLookups();
       }
       return;
     }
-    const r = this.#wire.get(reqId);
-    if (
-      !r ||
-      this.#reqs.get(r.key) !== r ||
-      r.conn !== conn ||
-      r.gen !== this.#conn(conn).generation
-    ) {
+    const w = this.#wires.get(reqId);
+    if (!w || w.conn !== conn || w.gen !== this.#conn(conn).generation || !w.open) {
       return;
     }
-    const sub = this.#subs.get(r.subId);
-    if (!sub || !verifyEvent(raw)) {
+    const live = this.#live(w);
+    if (live.length === 0 && w.eose) {
+      return;
+    }
+    if (!verifyEvent(raw)) {
       this.#d.metrics.inc("nostr_push_invalid_events_total", { relay: this.url });
       return;
     }
     const event = raw as NostrEvent;
-    if (!event.tags.some((t) => t[0] === "p" && t[1] === sub.pubkey)) {
-      return;
+    const tagged = new Set(event.tags.filter((t) => t[0] === "p").map((t) => t[1]));
+    if (!w.eose) {
+      // Results before EOSE, per filter and in all: a relay may have truncated at its cap.
+      let any = false;
+      w.filters.forEach((f, i) => {
+        if (
+          f.kinds.includes(event.kind) &&
+          event.created_at >= f.since &&
+          [...f.pubkeys].some((p) => tagged.has(p))
+        ) {
+          w.counts[i] = (w.counts[i] ?? 0) + 1;
+          any = true;
+        }
+      });
+      if (any) {
+        w.total++;
+      }
     }
+    const receivedAt = this.#d.now();
+    for (const m of live) {
+      // The member's own filter: what its own REQ would have returned.
+      if (
+        !m.kinds.includes(event.kind) ||
+        !tagged.has(m.pubkey) ||
+        event.created_at < m.since ||
+        !this.#subs.has(m.subId)
+      ) {
+        continue;
+      }
+      this.#deliver(m, event, receivedAt);
+    }
+  }
+
+  /** Today's per-REQ event handling, for one member. */
+  #deliver(r: ReqState, event: NostrEvent, receivedAt: number): void {
+    const conn = r.conn;
     if (r.group === "dm") {
       r.delivered = true;
     }
-    const receivedAt = this.#d.now();
     // Phase as of arrival: events before EOSE belong to the replay. Replaying from a first
     // baseline boundary, what predates its cutoff (and every gift wrap, which cannot be
     // dated) is baseline.
@@ -613,8 +1349,9 @@ export class RelayWatcher {
     ) {
       phase = "baseline";
     }
-    void this.#chain(sub.id, async () => {
-      const current = this.#subs.get(sub.id);
+    const subId = r.subId;
+    void this.#chain(subId, async () => {
+      const current = this.#subs.get(subId);
       if (!current || this.#stopped) {
         return;
       }
@@ -623,8 +1360,8 @@ export class RelayWatcher {
         relay: this.url,
         group: r.group,
         conn,
-        // Checked when the queued work runs: the REQ must still be current and open, and
-        // after a failed commit the checkpoint stays frozen.
+        // Checked when the queued work runs: the attempt must still be current and open,
+        // and after a failed commit the checkpoint stays frozen.
         primary: () => this.#advanceRole(r),
         phase,
         checkpoint: r.frozen,
@@ -634,7 +1371,7 @@ export class RelayWatcher {
         // Keep the checkpoint frozen and replay from it shortly.
         if (!r.failed) {
           r.failed = true;
-          this.#scheduleRetry(r);
+          this.#scheduleRetry(r.key);
         }
       };
       try {
@@ -656,6 +1393,7 @@ export class RelayWatcher {
         this.#lookups.delete(reqId);
         this.anon.close(reqId);
         lookup.resolve(false);
+        this.#pumpLookups();
       }
       return;
     }
@@ -669,7 +1407,7 @@ export class RelayWatcher {
       }
       this.liveAt[conn] = Math.max(this.liveAt[conn], this.#d.now());
       // Quiet but healthy: advance the checkpoints of this connection's live, caught-up,
-      // unfailed REQs (sent on this socket before the probe) to the probe's send time.
+      // unfailed attempts (sent on this socket before the probe) to the probe's send time.
       for (const r of this.#reqs.values()) {
         if (
           r.conn === conn &&
@@ -689,11 +1427,49 @@ export class RelayWatcher {
       }
       return;
     }
-    const r = this.#wire.get(reqId);
-    if (!r || this.#reqs.get(r.key) !== r || r.conn !== conn || r.gen !== c.generation) {
+    const w = this.#wires.get(reqId);
+    if (!w || w.conn !== conn || w.gen !== c.generation || !w.open || w.eose) {
       return;
     }
-    clearTimeout(r.timer);
+    clearTimeout(w.timer);
+    w.eose = true;
+    w.settled = true;
+    const live = this.#live(w);
+    const cap = this.#limits(conn).truncationCap;
+    if (w.total >= cap || w.counts.some((n) => n >= cap)) {
+      const n = distinctPubkeys(this.#packedFilters(w));
+      this.#d.metrics.inc("nostr_push_req_truncated_total", {
+        relay: this.url,
+        kind: n >= 2 ? "merged" : "single",
+      });
+      if (n >= 2) {
+        // The relay may have dropped older results: the EOSE covers nobody; split the wire.
+        const soft = Math.max(1, Math.floor(n / 2));
+        const caps = this.#softCaps[conn];
+        caps.set(w.group, Math.min(caps.get(w.group) ?? soft, soft));
+        this.#d.logger.info("relay REQ truncated, splitting", {
+          relay: this.url,
+          conn,
+          count: n,
+        });
+        if (this.#split(w)) {
+          return;
+        }
+        // No room to split: accept it as covering, with the catch-up windows as gaps.
+        for (const m of live) {
+          if (m.reqPhase === "catchup" && m.frozen !== undefined) {
+            this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
+          }
+        }
+      }
+    }
+    for (const r of live) {
+      this.#memberEose(r);
+    }
+  }
+
+  /** Today's per-REQ EOSE handling, for one member. */
+  #memberEose(r: ReqState): void {
     r.eoseReceived = true;
     void this.#chain(r.subId, () => {
       if (this.#reqs.get(r.key) !== r) {
@@ -706,10 +1482,37 @@ export class RelayWatcher {
         this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, role, r.sentAt);
         r.covered = true;
         this.#closedRetries.delete(r.key);
+        this.#noAnswer.delete(r.key);
       }
       r.eose = true;
       r.phase = "live";
+      // The wire may now be movable: place what waited for room.
+      if (this.#needsFlush(r.conn)) {
+        this.#schedule(r.conn);
+      }
     });
+  }
+
+  /**
+   * Moves a truncated wire's live members (no EOSE yet: carried over) into wires of their own
+   * under the learned per-wire cap, at once. False if that needs more room than the budget.
+   */
+  #split(w: Wire): boolean {
+    const conn = w.conn;
+    const now = this.#d.now();
+    const trust: ReqState["trust"] = conn === "anon" ? "auth" : this.#privTrust();
+    const moves = this.#movesOf([w], now, trust);
+    if (moves.length === 0) {
+      this.#closeWire(w);
+      return true;
+    }
+    const plan = this.#pack(conn, moves, true);
+    const others = this.#openWires(conn).filter((x) => x !== w);
+    if (others.length + plan.length > this.#budget(conn).wires) {
+      return false;
+    }
+    this.#send(conn, [w], plan, now, trust);
+    return true;
   }
 
   #onClosed(conn: Role, reqId: string, message: string): void {
@@ -719,6 +1522,7 @@ export class RelayWatcher {
         clearTimeout(lookup.timer);
         this.#lookups.delete(reqId);
         lookup.resolve(false);
+        this.#pumpLookups();
       }
       return;
     }
@@ -732,27 +1536,93 @@ export class RelayWatcher {
       }
       return;
     }
-    const r = this.#wire.get(reqId);
-    if (!r || this.#reqs.get(r.key) !== r || r.conn !== conn) {
+    const w = this.#wires.get(reqId);
+    if (!w || w.conn !== conn || !w.open) {
       return;
     }
-    clearTimeout(r.timer);
-    r.closed = message || "closed";
+    clearTimeout(w.timer);
+    const live = this.#live(w);
+    // Accepted before this refusal: what is open besides it.
+    const learned = isSubscriptionLimitMessage(message) && this.#learnLimit(conn, w);
+    w.open = false;
+    w.settled = true;
+    this.#wires.delete(reqId);
+    for (const r of live) {
+      r.closed = message || "closed";
+    }
     const auth = message.startsWith("auth-required:");
     this.#d.metrics.inc("nostr_push_req_closed_total", {
       relay: this.url,
       reason: auth ? "auth-required" : "other",
     });
+    if (learned) {
+      // Refused for the relay's subscription count, now learned: re-plan at once.
+      for (const r of live) {
+        this.#enqueue({ key: r.key, subId: r.subId, group: r.group });
+      }
+      this.#capture = [];
+      this.#flushNow(conn);
+      this.#learnHold[conn] = this.#capture;
+      this.#capture = undefined;
+      return;
+    }
     if (!auth) {
       // rate-limited:, error:, … : retry with backoff (auth-required waits for a new AUTH).
-      this.#scheduleRetry(r);
+      for (const r of live) {
+        this.#scheduleRetry(r.key);
+      }
     }
+  }
+
+  /** A NOTICE naming the subscription limit (strfry): the refused REQ is not identified. */
+  #onNotice(conn: Role, message: string): void {
+    if (!isSubscriptionLimitMessage(message) || !this.#learnLimit(conn, undefined)) {
+      return;
+    }
+    // The refused wire gets no answer: its members follow the no-answer path. Anything now
+    // over the lowered budget is compacted.
+    this.#capture = [];
+    this.#flushNow(conn);
+    this.#learnHold[conn] = this.#capture;
+    this.#capture = undefined;
+  }
+
+  /**
+   * Lowers the connection's subscription limit to what the relay accepted (open wires,
+   * probe and lookups, less the refused one), for the socket's lifetime: only a strict
+   * decrease, only with another wire open, and once per burst (until the wires sent after the
+   * last lowering have settled).
+   */
+  #learnLimit(conn: Role, refused: Wire | undefined): boolean {
+    const hold = this.#learnHold[conn];
+    if (hold?.some((w) => !w.settled)) {
+      return false;
+    }
+    const c = this.#conn(conn);
+    const wires = this.#openWires(conn).filter((w) => w !== refused).length;
+    const others = refused === undefined ? wires - 1 : wires;
+    if (others < 1) {
+      return false;
+    }
+    const probes = this.#probes.filter((p) => p.conn === conn && p.gen === c.generation).length;
+    const lookups = conn === "anon" ? this.#lookups.size : 0;
+    const accepted = others + probes + lookups;
+    if (accepted >= this.#limits(conn).maxSubscriptions) {
+      return false;
+    }
+    this.#learned[conn] = accepted;
+    this.#d.logger.warn("relay subscription limit learned", {
+      relay: this.url,
+      conn,
+      count: accepted,
+    });
+    return true;
   }
 
   #sendProbes(): void {
     const now = this.#d.now();
     const deadline = this.#d.config.timing.reqTimeoutSeconds;
-    for (const c of ["anon", "priv"] as const) {
+    for (const c of ROLES) {
       const conn = this.#conn(c);
       const pending = this.#probes.filter((p) => p.conn === c);
       const overdue = pending.find((p) => p.gen === conn.generation && now - p.sentAt >= deadline);
@@ -765,7 +1635,14 @@ export class RelayWatcher {
         conn.reconnect();
         continue;
       }
-      if (!conn.ready || pending.some((p) => p.gen === conn.generation)) {
+      if (!conn.ready) {
+        continue;
+      }
+      // Safety net: place what still waits for room.
+      if (this.#flushTimers[c] === undefined && this.#needsFlush(c)) {
+        this.#flush(c);
+      }
+      if (pending.some((p) => p.gen === conn.generation)) {
         continue;
       }
       const id = `probe:${++this.#seq}`;
@@ -785,23 +1662,35 @@ export class RelayWatcher {
 
   /**
    * Anonymous read of one event id on the unauthenticated connection: confirms that the
-   * public may read it (GUIDE §1.6). Only an answer on that same socket counts.
+   * public may read it (GUIDE §1.6). Only an answer on that same socket counts. At most the
+   * connection's lookup budget are open at once; the others wait in order, and the timeout
+   * counts from the lookup's send.
    */
   anonymousLookup(id: string): Promise<boolean> {
     if (!this.anon.ready) {
       return Promise.resolve(false);
     }
     return new Promise((resolve) => {
+      this.#lookupQueue.push({ id, resolve });
+      this.#pumpLookups();
+    });
+  }
+
+  #pumpLookups(): void {
+    const L = this.#budget("anon").lookups;
+    while (this.anon.ready && this.#lookups.size < L && this.#lookupQueue.length > 0) {
+      const { id, resolve } = this.#lookupQueue.shift() as QueuedLookup;
       const reqId = `lk:${++this.#seq}`;
       const timer = setTimeout(() => {
         this.#lookups.delete(reqId);
         this.anon.close(reqId);
         resolve(false);
+        this.#pumpLookups();
       }, this.#d.config.timing.anonymousFetchTimeoutMs);
       timer.unref();
       this.#lookups.set(reqId, { id, gen: this.anon.generation, resolve, timer });
       this.anon.req(reqId, [{ ids: [id], limit: 1 }]);
-    });
+    }
   }
 
   /** Diagnostic state per enabled group, from every REQ the group needs on this relay. */
@@ -809,7 +1698,7 @@ export class RelayWatcher {
     const out: Partial<Record<FilterGroup, GroupState>> = {};
     for (const need of this.required(sub)) {
       const s = this.#state(
-        this.#reqs.get(this.#reqId(need.group, need.conn, sub.id)),
+        this.#reqs.get(this.#key(need.group, need.conn, sub.id)),
         need.conn,
         need.group,
       );
@@ -872,7 +1761,7 @@ export class RelayWatcher {
     const needed: (ReqState | undefined)[] = [];
     for (const sub of this.#subs.values()) {
       for (const n of this.required(sub)) {
-        needed.push(this.#reqs.get(this.#reqId(n.group, n.conn, sub.id)));
+        needed.push(this.#reqs.get(this.#key(n.group, n.conn, sub.id)));
       }
     }
     const live = (c: Role) => this.#conn(c).ready && !this.stale(c);
@@ -891,6 +1780,27 @@ export class RelayWatcher {
         anon: this.liveAt.anon > 0 ? now - this.liveAt.anon : -1,
         priv: this.liveAt.priv > 0 ? now - this.liveAt.priv : -1,
       },
+    };
+  }
+
+  /**
+   * REQ planning state: open wire REQs and effective subscription limit per connection,
+   * unplaced REQs, queued lookups (gauges, tests).
+   */
+  planning(): {
+    wires: Record<Role, number>;
+    maxSubscriptions: Record<Role, number>;
+    unplaced: number;
+    queuedLookups: number;
+  } {
+    return {
+      wires: { anon: this.#openWires("anon").length, priv: this.#openWires("priv").length },
+      maxSubscriptions: {
+        anon: this.#limits("anon").maxSubscriptions,
+        priv: this.#limits("priv").maxSubscriptions,
+      },
+      unplaced: this.#unplaced.anon + this.#unplaced.priv,
+      queuedLookups: this.#lookupQueue.length,
     };
   }
 }

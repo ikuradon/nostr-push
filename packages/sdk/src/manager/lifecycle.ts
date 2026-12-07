@@ -307,8 +307,13 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
         preferences: { categories: wire.categories },
       });
     } catch (e) {
-      await undo();
-      return classifyError(e);
+      const out = classifyError(e);
+      // A refusal drops the subscription; after a transient failure it is kept, so the retry
+      // reuses the endpoint and its persisted create_id (a lost response is not a refusal).
+      if (out.reason !== "retryLater") {
+        await undo();
+      }
+      return out;
     }
     const explicit = input.categories !== undefined || input.dm !== undefined;
     const adopted = await adoptCreate(client, result, wire.desired, explicit, loaded, consent);

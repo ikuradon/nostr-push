@@ -206,3 +206,24 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     NIP-9A has no expiry and asks clients to re-sync periodically (relays may also drop
     subscriptions at their discretion); the planned weekly re-send is a reference default, not
     a rule.
+
+## REQ batching (`packages/gateway`)
+
+35. **Merged REQs.** GUIDE §1.1 described one REQ per filter group per user; the gateway now
+    merges those logical REQs into fewer wire REQs and splits them under the relay's limits
+    (GUIDE §1.13, after rx-nostr's `batch()`/`chunk()`). Nothing on the wire changes for
+    clients, and no NIP text depends on the REQ layout, but some readings had to be picked:
+    filters carry only `kinds`, `#p` and `since`; logical REQs that differ in `since` share a
+    filter with the smallest one, and each gets only events at or after its own `since` (the
+    local cutoff), so checkpoints, `gap` and diagnostics stay per subscription. Limits come
+    from NIP-11 `limitation` with operator override and fallback (`RELAY_LIMITS`); the
+    truncation cap is the smaller of `max_limit` and `default_limit`, because the gateway
+    sends filters without `limit`. A subscription limit the relay does not declare is learned
+    from refusals whose text names it (`CLOSED`, or strfry's `NOTICE` without a subscription
+    id), so a relay that gives no such text is only handled by operator settings. A relay
+    that truncates a merged answer at its cap is detected by counting results before `EOSE`;
+    if a split does not fit the subscription budget the catch-up windows are reported as
+    `gap`, and a cap learned after coverage was committed reports them the same way. While
+    a relay's AUTH is failed or unanswered, merged privileged REQs whose `EOSE` did not count
+    are not rebuilt, so a new subscription may wait for room until the AUTH `OK` or a
+    reconnect.

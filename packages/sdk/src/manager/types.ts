@@ -94,8 +94,9 @@ export interface LowLevelContext {
   /**
    * Stores `sub` and/or `applied` for the account, only if it was not disabled since `withClient`
    * started (and is still enabled). Never changes `enabled`, the epoch or the DM consent.
-   * Pass the gateway's `Settings` to keep the relay sources current (tapped events are approved
-   * from them); without `relays` the stored ones are kept for the same subscription.
+   * To keep the relay sources current (tapped events are approved from them), add the `relays`
+   * of the gateway's `Settings` to `applied`: `{ ...applied, relays: settings.relays }`. Without
+   * `relays` the stored ones are kept for the same subscription.
    */
   commit(next: { sub?: string; applied?: PushSettings & { relays?: Relays } }): Promise<boolean>;
 }

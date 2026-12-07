@@ -286,6 +286,12 @@ export class FakeGateway {
         if (parsed.label !== undefined) {
           sub.settings.label = parsed.label;
         }
+        if (parsed.relays) {
+          sub.settings.relays = offeredRelays(
+            fillRelays(parsed.relays),
+            unsupportedSources(parsed.relays, this.meta),
+          );
+        }
         sub.settings.generation++;
         return this.#json(200, sub.settings);
       }

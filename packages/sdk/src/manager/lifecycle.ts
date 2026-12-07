@@ -1,5 +1,5 @@
 /** Foreground operations: enable, disable, edits, refresh, bearer calls, withClient (design §5.1). */
-import type { Nip07Signer, NostrEvent, Settings } from "@nostr-push/protocol";
+import type { Nip07Signer, NostrEvent, Relays, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -781,7 +781,8 @@ export const withClient = async <T>(
                     id: a.id,
                     status: a.status,
                     expiresAt: a.expiresAt,
-                    ...(relays ? { relays } : {}),
+                    // A copy, as for categories (the app's object may be a reactive proxy).
+                    ...(relays ? { relays: JSON.parse(JSON.stringify(relays)) as Relays } : {}),
                   },
                 }
               : {}),

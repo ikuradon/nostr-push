@@ -471,7 +471,14 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   boundSigner(account: string): Nip07Signer | undefined {
     const raw = this.#rawSigner(account);
     return raw
-      ? bindSignerWith(this.#timed(raw), account, () => this.#account, this.verifier)
+      ? bindSignerWith(
+          this.#timed(raw),
+          account,
+          () => this.#account,
+          (e) =>
+            // Bounded like the signer: a hanging verifier cannot hold the lock.
+            withTimeout(Promise.resolve(this.verifier(e)), this.#signTimeoutMs, "verify"),
+        )
       : undefined;
   }
 
@@ -1061,12 +1068,14 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     this.#flush();
   }
 
-  /** Delivers the waiting clicks to the handlers registered now (none: they keep waiting). */
+  /**
+   * Delivers the waiting clicks, one at a time, to the handlers registered at that moment: a
+   * handler that unsubscribes on its first click leaves the rest waiting for the next one.
+   * (`dispose()` clears the handlers, so nothing is delivered after it.)
+   */
   #flush(): void {
-    if (this.#clickHandlers.size === 0 || this.#disposed) {
-      return;
-    }
-    for (const click of this.#clicks.splice(0)) {
+    while (this.#clicks.length > 0 && this.#clickHandlers.size > 0) {
+      const click = this.#clicks.shift() as NotificationClick;
       // Computed at delivery: the active account may have changed while it waited.
       const c = {
         ...click,

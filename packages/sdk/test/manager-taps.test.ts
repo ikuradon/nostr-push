@@ -2,13 +2,20 @@
  * Manager tap pipeline (design §7) and approved relays (§6.2) on fake relays: what is fetched,
  * from where, what is accepted, and what reaches `onNotificationClick`.
  */
+
+import { getEventListeners } from "node:events";
 import { fillRelays, finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { MESSAGE_CLICK } from "@nostr-push/sw/messages";
-import { tapKey } from "@nostr-push/sw/store";
+import { MemoryRecordStore, tapKey } from "@nostr-push/sw/store";
 import { describe, expect, it } from "vitest";
 import { TAP_FRAGMENT_PARAM } from "../src/index.ts";
-import type { NostrPushOptions, NotificationClick, Verifier } from "../src/manager/index.ts";
+import type {
+  NostrPushOptions,
+  NotificationClick,
+  PushSettings,
+  Verifier,
+} from "../src/manager/index.ts";
 import { nip65Key } from "../src/manager/relay-source.ts";
 import { FakeRelays } from "../src/testing/fake-relays.ts";
 import { createTestPush, FakeGateway, fakeSigner, type TestPush } from "../src/testing/index.ts";
@@ -101,17 +108,22 @@ const world = (
     fallback?: string[];
     /** Serves NIP-11 (default: the fake relays). */
     nip11?: typeof fetch;
+    /** The gateway watches external relays (`extra`, `nip65_read` accepted). */
+    external?: boolean;
+    store?: MemoryRecordStore;
   } = {},
 ): World => {
   const gateway = new FakeGateway(ORIGIN, {
     attached_relays: [ATT],
     fallback_relays: o.fallback ?? [FB],
+    ...(o.external ? { watches_external: true } : {}),
   });
   gateway.elsewhere = o.nip11 ?? net.fetch;
   const loc = { href: o.href ?? "https://app.example/home" };
   const cleared: string[] = [];
   const t = createTestPush({
     gateway,
+    ...(o.store ? { store: o.store } : {}),
     signer: fakeSigner({ secretKey: TEST_SECRET_KEYS.recipient }),
     options: {
       tapTimeouts: { account: 300, relays: 1500, fetch: 1500 },
@@ -798,6 +810,172 @@ describe("review r1 fixes", () => {
     expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays?.extra).toEqual([R2]);
     await w.t.push.withClient((_c, low) => low.commit({ applied: { ...settings, id: "other" } }));
     expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays).toBeUndefined();
+    w.t.push.dispose();
+  });
+});
+
+describe("review r2 fixes", () => {
+  const list = (url: string, at: number) =>
+    finalizeEvent(
+      { kind: 10002, created_at: at, tags: [["r", url]], content: "" },
+      TEST_SECRET_KEYS.recipient,
+    );
+  const buffered = async (n: number): Promise<World> => {
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const w = await ready(world(net, { options: { relays: [READ] }, handler: false }));
+    for (let i = 0; i < n; i++) {
+      w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    }
+    await settle(100);
+    return w;
+  };
+
+  it("R2-4: a once-style handler takes one click; the rest wait for the next handler", async () => {
+    const w = await buffered(3);
+    const once: NotificationClick[] = [];
+    const off = w.t.push.onNotificationClick((c) => {
+      once.push(c);
+      off();
+    });
+    await settle(10);
+    const later: NotificationClick[] = [];
+    w.t.push.onNotificationClick((c) => {
+      later.push(c);
+    });
+    await settle(10);
+    expect([once.length, later.length]).toEqual([1, 2]);
+    w.t.push.dispose();
+  });
+
+  it("R2-4: a handler that disposes the manager gets no further click", async () => {
+    const w = await buffered(2);
+    const got: NotificationClick[] = [];
+    w.t.push.onNotificationClick((c) => {
+      got.push(c);
+      w.t.push.dispose();
+    });
+    await settle(10);
+    expect(got).toHaveLength(1);
+  });
+
+  it("nit: taps leave no abort listener on the manager's lifetime signal", async () => {
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const w = await ready(world(net, { options: { relays: [READ] } }));
+    for (let i = 0; i < 5; i++) {
+      expect((await warm(w)).verified?.relay).toBe(READ);
+    }
+    expect(getEventListeners(w.t.manager.signal, "abort")).toHaveLength(0);
+    w.t.push.dispose();
+  });
+
+  it("R2-2: the documented commit usage type-checks and stores the gateway's relays (a copy)", async () => {
+    const net = new FakeRelays().set(FB, { events: [] }).set(EXTRA, { events: [reply] });
+    const w = await ready(world(net, { external: true }), true);
+    const applied = w.t.push.state.applied as PushSettings;
+    const id = applied.id;
+    let given: { extra: string[] } | undefined;
+    const r = await w.t.push.withClient(async (client, { commit }) => {
+      const settings = await client.modify(id, () => ({ relays: { extra: [EXTRA] } }));
+      given = settings.relays;
+      return commit({ applied: { ...applied, relays: settings.relays } });
+    });
+    expect(r).toEqual({ ok: true, value: true });
+    const stored = w.t.manager.cached()?.accounts[ME]?.applied?.relays;
+    expect(stored?.extra).toEqual([EXTRA]);
+    given?.extra.push("wss://later.example/");
+    expect(stored).not.toBe(given);
+    expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays?.extra).toEqual([EXTRA]);
+    expect((await warm(w)).verified?.relay).toBe(EXTRA);
+    w.t.push.dispose();
+  });
+
+  it("nit: the committed relays are stored as a copy (an IndexedDB store clones; a Proxy would not)", async () => {
+    /** Writes like IndexedDB: the new value is structured-cloned, so a Proxy throws DataCloneError. */
+    class StructuredStore extends MemoryRecordStore {
+      override updateValue<T>(key: string, fn: (current: T | undefined) => T | undefined) {
+        return super.updateValue<T>(key, (cur) => {
+          const next = fn(cur);
+          structuredClone(next);
+          return next;
+        });
+      }
+    }
+    const net = new FakeRelays().set(FB, { events: [] }).set(EXTRA, { events: [reply] });
+    const w = await ready(world(net, { external: true, store: new StructuredStore() }), true);
+    const applied = w.t.push.state.applied as PushSettings;
+    const r = await w.t.push.withClient(async (client, { commit }) => {
+      const settings = await client.modify(applied.id, () => ({ relays: { extra: [EXTRA] } }));
+      // As an app's reactive state would hand it over.
+      return commit({ applied: { ...applied, relays: new Proxy(settings.relays, {}) } });
+    });
+    expect(r).toEqual({ ok: true, value: true });
+    expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays?.extra).toEqual([EXTRA]);
+    w.t.push.dispose();
+  });
+
+  it("untested branch: dispose stops the kind:10002 lookup (sockets closed at once)", async () => {
+    const net = new FakeRelays().set(FB, { silent: true }).set(READ, { events: [reply] });
+    const w = await ready(
+      world(net, { options: { tapTimeouts: { account: 300, relays: 3000, fetch: 8000 } } }),
+    );
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await until(() => net.reqs(FB).length > 0);
+    w.t.push.dispose();
+    await settle(50);
+    expect(net.live.size).toBe(0);
+    expect(net.opened).not.toContain(READ);
+  });
+
+  it("untested branch: disposed while the fragment is cleared: the record is not taken", async () => {
+    const TAP = "Tap_id-0123456789abcd";
+    const w = world(standard(), {
+      href: `https://app.example/home#${TAP_FRAGMENT_PARAM}=${TAP}`,
+      options: {
+        clearTapFragment: async () => {
+          await settle(10);
+          w.t.push.dispose();
+        },
+      },
+    });
+    await w.t.store.setValue(tapKey(TAP), {
+      ...routing({ tap: TAP }),
+      shownAt: Math.floor(w.t.clock.now() / 1000),
+    });
+    await w.t.push.start();
+    await settle(50);
+    expect(await w.t.store.getValue(tapKey(TAP))).toBeDefined();
+    expect(w.clicks).toEqual([]);
+  });
+
+  it("untested branch: an older list found by the lookup does not replace a newer cached one", async () => {
+    const net = new FakeRelays()
+      .set(FB, { events: [list(R2, 100)] })
+      .set(READ, { events: [reply] })
+      .set(R2, { events: [reply] });
+    const w = await ready(world(net));
+    await w.t.store.setValue(nip65Key(ME), { relays: [READ], createdAt: 300, at: 0 });
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    expect(net.opened).not.toContain(R2);
+    expect(await w.t.store.getValue(nip65Key(ME))).toMatchObject({
+      relays: [READ],
+      createdAt: 300,
+    });
+    w.t.push.dispose();
+  });
+
+  it("optional: a verifier that hangs on the NIP-98 event cannot hold the lock", async () => {
+    const w = await ready(
+      world(standard(), {
+        options: {
+          signTimeoutMs: 100,
+          verifier: (e) => (e.kind === 27235 ? new Promise<boolean>(() => {}) : verifyEvent(e)),
+        },
+      }),
+    );
+    const started = Date.now();
+    expect(await w.t.push.enable()).toMatchObject({ ok: false, reason: "accountMismatch" });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(w.t.push.state.busy).toBeNull();
     w.t.push.dispose();
   });
 });

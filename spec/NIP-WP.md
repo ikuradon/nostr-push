@@ -198,7 +198,7 @@ Client rules:
 
 ## NIP-9A usage
 
-A relay that implements NIP-9A pushes matching events to a callback URL, including AUTH-gated events the gateway cannot read itself. The gateway issues **one secret callback URL per subscription per relay** (`callbacks` in Settings). The client signs one `kind:30390` per relay with the user's key and publishes it only to that relay, only if its NIP-11 `supported_nips` contains `"9a"`. The callback URL is the only authenticator of a callback `POST`, so the event is secret. NIP-9A (`8034a82`) states: "Relays MUST serve `kind 30390` events only to their author." A client cannot test that, so clients MUST publish `kind:30390` only to relays advertising `"9a"`, and never to other relays:
+A relay that implements NIP-9A pushes matching events to a callback URL, including AUTH-gated events the gateway cannot read itself. The gateway issues **one secret callback URL per subscription per relay** (`callbacks` in Settings). The client signs one `kind:30390` per relay with the user's key and publishes it only to that relay, only if its NIP-11 `supported_nips` contains `"9a"`. The callback URL is the only authenticator of a callback `POST`, so the event is secret. NIP-9A (`8034a82`) states: "Relays MUST serve `kind 30390` events only to their author." A client cannot test that, so clients MUST publish `kind:30390` only to relays advertising `"9a"`, never to other relays, and MUST NOT publish it to a relay known to serve it to others:
 
 ```json
 {"kind": 30390, "content": "", "created_at": 1764720000, "tags": [

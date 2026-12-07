@@ -10,7 +10,7 @@ export const NIP9A_REVISION = "8034a82";
 export const NIP9A_SUPPORTED_NIPS_ENTRY = "9a";
 
 /**
- * Largest challenge, in UTF-8 bytes after percent-decoding, that the reference gateway echoes.
+ * Largest challenge, in UTF-8 bytes after percent-decoding, that {@link answerChallenge} echoes.
  * Local policy, not interop: NIP-9A sets no bound. Relays typically send 16–32 random bytes.
  */
 export const MAX_CHALLENGE_BYTES = 4096;

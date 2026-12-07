@@ -182,18 +182,19 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     by id like watched events (GUIDE §1.5).
 30. **`404` and `gone`.** NIP-9A: a relay SHOULD delete the subscription on `404`. NIP-WP adds
     that `200` acknowledges deliveries for a `gone` subscription (dropped by the gateway).
-31. **Challenge.** NIP-9A requires only a random `challenge` query parameter and a `2xx` whose body
-    is exactly the challenge. Length, alphabet, encoding and how it is appended to a callback
-    that already has a query are not fixed. NIP-WP callbacks carry no query, so `?` is
-    unambiguous. The reference bound (`MAX_CHALLENGE_BYTES` = 4096, `400` above) is local
-    policy, raised from 1024; `challengeVectors` are proposed interop vectors, not upstream ones.
+31. **Challenge.** NIP-9A requires only a random `challenge` query parameter and a `2xx` whose
+    body is exactly the challenge. Length, alphabet, encoding and how it is appended to a
+    callback that already has a query are not fixed. NIP-WP callbacks carry no query, so `?` is
+    unambiguous. The reference bound (`MAX_CHALLENGE_BYTES` = 4096, `400` above) is local policy
+    of the reference helper (used by the gateway's callback route from stage 2), raised from
+    1024; `challengeVectors` are proposed interop vectors, not upstream ones.
 32. **`kind:30390` confidentiality.** NIP-9A states "Relays MUST serve `kind 30390` events only to
     their author." It does not say how a relay authenticates the author (NIP-42 is the obvious
     reading), and the rule was challenged in upstream review. Clients cannot test a relay's
     conformance, so NIP-WP keeps its client-side restriction (publish only to relays advertising
     `"9a"`, one relay per event) and treats the callback URL as a secret.
-33. **Relay URL in callbacks.** NIP-9A defines no normalisation for the payload `relay` field. The
-    gateway compares it with the callback's relay after normalising both (NIP-WP "Relay URLs");
-    relays are not required to send that exact form.
+33. **Relay URL in callbacks.** NIP-9A defines no normalisation for the payload `relay` field.
+    The gateway (callback ingest, stage 2) compares it with the callback's relay after
+    normalising both (NIP-WP "Relay URLs"); relays are not required to send that exact form.
 34. **Fields not relied on.** `include_event` is always sent, but a missing `event` falls back to
     refetch or `callback-degraded`. NIP-9A has no expiry; clients re-send `kind:30390` weekly.

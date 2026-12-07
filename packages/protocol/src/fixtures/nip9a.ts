@@ -65,6 +65,12 @@ export const challengeVectors: {
     body: "Zm9v",
   },
   {
+    name: "the first challenge parameter wins",
+    url: `${challengeCallback}?challenge=first&challenge=second`,
+    status: 200,
+    body: "first",
+  },
+  {
     name: "longer than 1024 bytes is still echoed",
     url: `${challengeCallback}?challenge=${"z".repeat(2048)}`,
     status: 200,

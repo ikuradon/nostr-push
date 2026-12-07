@@ -1,0 +1,65 @@
+{
+  "name": "@nostr-push/sdk",
+  "version": "0.1.0",
+  "description": "Library-agnostic client SDK for NIP-WP push gateways",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "@nostr-push/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ndk": {
+      "@nostr-push/source": "./src/adapters/ndk.ts",
+      "types": "./dist/adapters/ndk.d.ts",
+      "default": "./dist/adapters/ndk.js"
+    },
+    "./nostr-tools": {
+      "@nostr-push/source": "./src/adapters/nostr-tools.ts",
+      "types": "./dist/adapters/nostr-tools.d.ts",
+      "default": "./dist/adapters/nostr-tools.js"
+    },
+    "./rx-nostr": {
+      "@nostr-push/source": "./src/adapters/rx-nostr.ts",
+      "types": "./dist/adapters/rx-nostr.d.ts",
+      "default": "./dist/adapters/rx-nostr.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@nostr-push/protocol": "workspace:*",
+    "@nostr-push/sw": "workspace:*"
+  },
+  "peerDependencies": {
+    "@nostr-dev-kit/ndk": ">=2.10",
+    "nostr-tools": ">=2.7",
+    "rx-nostr": ">=3"
+  },
+  "peerDependenciesMeta": {
+    "@nostr-dev-kit/ndk": {
+      "optional": true
+    },
+    "nostr-tools": {
+      "optional": true
+    },
+    "rx-nostr": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@nostr-dev-kit/ndk": "^3.0.3",
+    "fake-indexeddb": "^6.2.9",
+    "nostr-tools": "^2.26.1",
+    "rx-nostr": "^3.7.8",
+    "rx-nostr-crypto": "^3.1.3"
+  }
+}

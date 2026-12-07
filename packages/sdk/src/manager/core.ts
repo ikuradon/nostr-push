@@ -27,7 +27,7 @@ import {
 import { confirmAttachedRelays, type EventFetcher, nip11Fetch } from "../relays.ts";
 import { windowNostrSigner } from "../signer.ts";
 import type { Verifier } from "../verifier.ts";
-import { builtinFetcher } from "../ws-fetcher.ts";
+import { builtinFetcher, type WebSocketLike } from "../ws-fetcher.ts";
 import { type DmConsent, makeConsent } from "./consent.ts";
 import type { Ctx } from "./context.ts";
 import * as life from "./lifecycle.ts";
@@ -412,12 +412,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
     return (input, init) =>
       (init?.method ?? "GET") === "GET" && String(input) === wellKnown
-        ? Promise.resolve(
-            new Response(JSON.stringify(gw.meta), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
-          )
+        ? Promise.resolve(new Response(JSON.stringify(gw.meta)))
         : this.platform.fetch(input, init);
   }
 
@@ -1017,13 +1012,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       builtinFetcher({
         // Per relay well under the fetch budget: silent relays cannot hold back the rest.
         timeoutMs: this.tapTimeouts.fetch / 2,
-        webSocket: (url) => {
-          const open = this.platform.webSocket;
-          if (!open) {
-            throw new Error("WebSocket is not available");
-          }
-          return open(url);
-        },
+        // Without a WebSocket the call throws and the relay is skipped.
+        webSocket: (url) => (this.platform.webSocket as (url: string) => WebSocketLike)(url),
       });
     return this.#fetcher;
   }

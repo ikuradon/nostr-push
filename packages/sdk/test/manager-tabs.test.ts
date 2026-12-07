@@ -118,13 +118,17 @@ describe("Service Worker messages", () => {
     t.serviceWorker.post({ type: MESSAGE_SYNC, to: t.signer.pubkey });
     expect(syncs).toHaveLength(1);
     for (let i = 0; i < 40; i++) {
-      t.serviceWorker.post({ type: MESSAGE_CLICK, notification: { n: i } });
+      t.serviceWorker.post({ type: MESSAGE_CLICK, notification: { category: String(i) } });
     }
     await tick();
-    const clicks = t.manager.clicks as { notification: { n: number } }[];
-    // Bounded: the newest 32 are kept for the tap pipeline.
+    // Bounded: the newest 32 wait for the first handler.
+    const clicks: (string | undefined)[] = [];
+    t.push.onNotificationClick((c) => {
+      clicks.push(c.category);
+    });
+    await tick();
     expect(clicks).toHaveLength(32);
-    expect(clicks[0]?.notification.n).toBe(8);
+    expect(clicks[0]).toBe("8");
   });
 
   it("listen.serviceWorkerMessages false: no listener; the app forwards with handleMessage", async () => {

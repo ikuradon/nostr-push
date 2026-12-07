@@ -17,6 +17,11 @@ export interface LoadedGateway {
   info: GatewayInfo;
   /** VAPID key in the canonical (unpadded base64url) form. */
   key: string;
+  /**
+   * Attached relays whose NIP-11 back-link is confirmed: checked once, when the gateway is
+   * first selected.
+   */
+  attached?: Promise<string[]>;
 }
 
 export const gatewayInfo = (origin: string, meta: GatewayMetadata): GatewayInfo => ({

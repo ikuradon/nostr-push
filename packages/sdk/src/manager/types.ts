@@ -4,7 +4,10 @@ import type { RecordStore } from "@nostr-push/sw/store";
 import type { NostrPushClient } from "../client.ts";
 import type { FailOutcome, Outcome } from "../outcome.ts";
 import type { subscribeWithKey } from "../push.ts";
+import type { EventFetcher } from "../relays.ts";
+import type { TapTarget } from "../tap.ts";
 import type { Verifier } from "../verifier.ts";
+import type { WebSocketLike } from "../ws-fetcher.ts";
 import type { DmConsent } from "./consent.ts";
 
 /** A category other than `dm` (DM is changed only with a consent token). */
@@ -33,7 +36,10 @@ export interface GatewayInfo {
   /** Whether the gateway offers `dm`. */
   dmOffered: boolean;
   fromValues: string[];
-  /** Attached relays whose NIP-11 back-link was confirmed (always empty until taps land). */
+  /**
+   * Attached relays whose NIP-11 back-link was confirmed (`push_gateway` has this origin and the
+   * gateway lists the relay). Empty until the check finished; failures mean not confirmed.
+   */
   attachedRelays: string[];
 }
 
@@ -154,6 +160,14 @@ export interface PlatformSeams {
   document: DocumentLike | undefined;
   /** `window` (`online`, `focus`). */
   window: EventTargetLike | undefined;
+  /** `location` (the cold-tap fragment). */
+  location: { readonly href: string } | undefined;
+  /** `history` (the default `clearTapFragment`). */
+  history:
+    | { readonly state: unknown; replaceState(data: unknown, unused: string, url: string): void }
+    | undefined;
+  /** Opens a socket for the built-in fetcher (default: the global `WebSocket`). */
+  webSocket: ((url: string) => WebSocketLike) | undefined;
   fetch: typeof fetch;
   /** Clock in milliseconds. */
   now: () => number;
@@ -166,6 +180,50 @@ export interface UpkeepOptions {
   minIntervalMs?: number;
   /** `whenSignerReady`: repair without a click, only while the signer is `silent` (default `never`). */
   autoRepair?: "never" | "whenSignerReady";
+}
+
+/**
+ * Relays the user approved for reading tapped events: the only relays a tapped event is
+ * fetched from and accepted from. A function may wait for the app's settings (bounded by
+ * `tapTimeouts.relays`).
+ */
+export type RelaySource =
+  | readonly string[]
+  | ((account: string) => readonly string[] | Promise<readonly string[]>);
+
+/**
+ * A notification click (design §7). Only `verified` and `target` come from a checked event;
+ * `category` is what the Service Worker stored from the push payload and is UNVERIFIED unless
+ * `verified` is set. The SDK never navigates: the app maps the click to a route.
+ */
+export interface NotificationClick {
+  /** `cold`: the app was opened by the click; `warm`: an open window got it. */
+  source: "cold" | "warm";
+  /** The notified account (routing `to`), `null` when unknown. */
+  account: string | null;
+  /** Whether `account` is the active account when the click is delivered. */
+  forActiveAccount: boolean;
+  type: "event" | "test" | "wake" | "activation" | "expiring" | "generic";
+  /** As stored by the Service Worker: unverified unless `verified` is set. */
+  category?: string;
+  /** The fetched event, after the SDK's checks and `checkTappedEvent`, and its relay. */
+  verified?: { event: NostrEvent; relay: string };
+  /** Reply/mention: the event itself; reaction/repost/zap: the last `e` tag. */
+  target?: TapTarget;
+  /**
+   * Why an event click has no `verified` event. On `noRelays`, `notFound` and `invalid` the
+   * SDK also emits `sync` for the account.
+   */
+  failure?: "otherAccount" | "noRelays" | "notFound" | "invalid" | "expired" | "noRecord";
+}
+
+export interface TapTimeouts {
+  /** Wait for the active account to be the notified one (ms, default 10000). */
+  account?: number;
+  /** Wait for the approved relays (ms, default 8000). */
+  relays?: number;
+  /** Fetch and verify the event (ms, default 8000). */
+  fetch?: number;
 }
 
 export interface NostrPushOptions {
@@ -185,8 +243,22 @@ export interface NostrPushOptions {
   store?: RecordStore;
   /** Public categories preselected on the first enable (filtered to the advertised ones). */
   defaultCategories?: PublicCategory[];
-  /** Whether the manager listens to Service Worker messages itself (default true; else forward with `handleMessage`). */
-  listen?: { serviceWorkerMessages?: boolean };
+  /**
+   * Relays approved for tapped events. When given it is authoritative, even when it yields `[]`.
+   * Default: the account's NIP-65 read relays, its `extra` relays at the gateway and, when its
+   * `attached` source is on, the gateway's confirmed attached relays.
+   */
+  relays?: RelaySource;
+  /** How events are fetched (default: the built-in WebSocket fetcher, no NIP-42 AUTH). */
+  fetcher?: EventFetcher;
+  /** Removes the cold-tap fragment (`url`: the current URL without it). Default: `history.replaceState`. */
+  clearTapFragment?: (url: URL) => void | Promise<void>;
+  /**
+   * Who handles Service Worker messages and the cold-tap fragment: the manager (default) or
+   * the app, through `handleMessage` / `handleColdTap` (lazy loading, routers).
+   */
+  listen?: { serviceWorkerMessages?: boolean; coldTap?: boolean };
+  tapTimeouts?: TapTimeouts;
   upkeep?: UpkeepOptions;
   /** Bound on one signer call (ms, default 120000) → `signerUnavailable`. */
   signTimeoutMs?: number;
@@ -217,6 +289,12 @@ export interface NostrPush {
   start(): Promise<void>;
   /** Forward a Service Worker message (with `listen.serviceWorkerMessages: false`); `true` if it was nostr-push's. */
   handleMessage(data: unknown): Promise<boolean>;
+  /**
+   * Handles the cold-tap fragment of `location` now (with `listen.coldTap: false`, once the
+   * router is ready): the fragment is removed first, then the stored tap is taken. `true` if
+   * there was a tap; its click is delivered to `onNotificationClick` handlers.
+   */
+  handleColdTap(): Promise<boolean>;
   /** Call from a user gesture. */
   enable(input?: EnableInput): Promise<Outcome<PushSettings>>;
   /** Default: the active account. Bearer only, never the signer. */
@@ -235,7 +313,12 @@ export interface NostrPush {
   repair(): Promise<Outcome>;
   sendTest(): Promise<Outcome>;
 
-  /** Wake pushes for an account (`nostr-push:sync`). */
+  /**
+   * Notification clicks, after the SDK's checks. Clicks that resolve while no handler exists
+   * are kept (at most 32) and delivered once, to the first handler. Returns the unsubscribe.
+   */
+  onNotificationClick(handler: (click: NotificationClick) => void | Promise<void>): () => void;
+  /** Sync notifications for an account: wake pushes and failed tap checks. */
   on(event: "sync", handler: (e: { account: string }) => void): () => void;
 
   /** Escape hatch: `fn` runs under the lock with the active account's bound client. */

@@ -157,6 +157,7 @@ No event content, previews, payloads, decrypted private mutes, tokens or full en
 The NIP states the grant abstractly. Constraints for the attached relay:
 
 - Honour the privileged read only on an operator-designated internal listener or network, never on the public listener. If the relay has one listener (stock strfry), check the source address.
+- Deployment note (non-normative): the gateway then dials the relay on the internal network but still authenticates as a client of its public URL, since the relay checks the NIP-42 `relay` tag against its service URL. Keep the two apart in the gateway: the public URL is the relay's identity (AUTH tag, `attached_relays`, checkpoints, logs), the internal one only the socket target, configured by the operator and exempt from the private-address rule of section 1.9. The reference gateway's `RELAY_DIAL_URLS` does this.
 - Revocable by configuration reload.
 - Count and audit every privileged REQ, without event content.
 - Ordinary clients keep their restrictions. NIP-70 `-` events need no extra grant (a write-side rule).

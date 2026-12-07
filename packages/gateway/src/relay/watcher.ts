@@ -170,12 +170,14 @@ export class RelayWatcher {
     const signAuth = (t: Parameters<typeof finalizeEvent>[0]) =>
       finalizeEvent(t, deps.config.secretKey);
     const allowPrivate = deps.config.allowPrivateRelays;
+    const dialUrl = deps.config.relayDialUrls[url];
+    const dial = dialUrl === undefined ? {} : { dialUrl };
     this.anon = new RelayConnection(
-      { url, logger: deps.logger, label: "anon", allowPrivate },
+      { url, logger: deps.logger, label: "anon", allowPrivate, ...dial },
       this.#handlers("anon"),
     );
     this.priv = new RelayConnection(
-      { url, logger: deps.logger, label: "priv", signAuth, allowPrivate },
+      { url, logger: deps.logger, label: "priv", signAuth, allowPrivate, ...dial },
       this.#handlers("priv"),
     );
   }

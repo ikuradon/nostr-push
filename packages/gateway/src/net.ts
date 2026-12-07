@@ -93,23 +93,56 @@ export type LookupFn = (
   cb: (err: Error | null, address: string | LookupAddress[], family?: number) => void,
 ) => void;
 
+const internal = new BlockList();
+for (const [net, prefix] of [
+  ["10.0.0.0", 8],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.168.0.0", 16],
+] as const) {
+  internal.addSubnet(net, prefix, "ipv4");
+}
+for (const [net, prefix] of [
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+] as const) {
+  internal.addSubnet(net, prefix, "ipv6");
+}
+
 /**
- * A `lookup` for sockets that resolves, refuses private addresses (unless allowed) and makes
- * the socket connect to the address that was checked.
+ * Internal-network addresses only (RFC 1918, loopback, link-local, IPv6 ULA): narrower than
+ * "not public", which also covers translation and tunnel prefixes (NAT64, 6to4, Teredo,
+ * CGNAT) whose traffic may leave the host's network.
  */
-export const checkedLookup =
-  (allowPrivate: boolean): LookupFn =>
+export const isInternalAddress = (address: string): boolean => {
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (mapped) {
+    return internal.check(mapped[1] as string, "ipv4");
+  }
+  const family = isIP(address);
+  if (family === 4) {
+    return internal.check(address, "ipv4");
+  }
+  return family === 6 && internal.check(address, "ipv6");
+};
+
+/**
+ * A `lookup` for sockets that resolves, keeps the addresses `accept` allows and makes the
+ * socket connect to the first of them (the address that was checked).
+ */
+const filteredLookup =
+  (accept: (address: string) => boolean, refusal: string): LookupFn =>
   (hostname, options, cb) => {
     dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
       if (err) {
         cb(err, "");
         return;
       }
-      const list = addresses as LookupAddress[];
-      const ok = allowPrivate ? list : list.filter((a) => !isPrivateAddress(a.address));
-      const first = ok[0];
+      const first = (addresses as LookupAddress[]).find((a) => accept(a.address));
       if (!first) {
-        cb(new EndpointRefused("no public address"), "");
+        cb(new EndpointRefused(refusal), "");
         return;
       }
       if ((options as { all?: boolean }).all) {
@@ -119,6 +152,22 @@ export const checkedLookup =
       }
     });
   };
+
+/** A `lookup` that refuses private addresses (unless allowed). */
+export const checkedLookup = (allowPrivate: boolean): LookupFn =>
+  allowPrivate
+    ? filteredLookup(() => true, "no address")
+    : filteredLookup((a) => !isPrivateAddress(a), "no public address");
+
+/**
+ * A `lookup` for an operator's relay dial URL (trusted configuration, never user input): any
+ * address, or with `privateOnly` (a `ws:` dial URL) internal addresses only
+ * (`isInternalAddress`), so that plain `ws:` never leaves the internal network.
+ */
+export const dialLookup = (privateOnly: boolean): LookupFn =>
+  privateOnly
+    ? filteredLookup(isInternalAddress, "no private address")
+    : filteredLookup(() => true, "no address");
 
 export interface HttpResponse {
   status: number;

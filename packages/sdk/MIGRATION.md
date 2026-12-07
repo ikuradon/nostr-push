@@ -18,9 +18,10 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   same id therefore rejects: catch the 404 if you call it twice.
 - **`create()` retires the account's earlier records at the same gateway** and DELETEs them
   with their own tokens (best effort; leftovers go to `retryRetiredDeletes`). The ids are in the
-  new `CreateResult.retired`. Records of 0.1.0 without an endpoint are retired too. If you
-  deliberately keep two subscriptions of one account on one device and gateway, use a separate
-  `RecordStore` for the second.
+  new `CreateResult.retired`. Records of 0.1.0 without an endpoint are retired too. Keeping two
+  subscriptions of one account on one device and gateway is not supported: the Service Worker
+  reads a single store, so a second store's subscription would get generic notifications and
+  no activation or renew from the worker.
 - **`replaceEndpoint()` throws `EndpointExistsError` on `409 endpoint_exists`.** It extends
   `NostrPushError`; read `existingId` and `removed`. With `removed: false`, call `create()` with
   the new endpoint. `reconcile({ subscription })` handles this itself.

@@ -5,6 +5,7 @@
 import {
   type BridgeProof,
   type Category,
+  canonicalBase64url,
   type GatewayMetadata,
   type Nip07Signer,
   type NostrEvent,
@@ -15,7 +16,7 @@ import {
 import type { RecordStore, RoutingRecord } from "@nostr-push/sw/store";
 import { type CreateResult, NostrPushClient, type PushSubscriptionJson } from "./client.ts";
 import { NostrPushError } from "./errors.ts";
-import { withDeadline } from "./http.ts";
+import { throwIfAborted, withDeadline } from "./http.ts";
 
 export interface SwitchAccount {
   signer: Nip07Signer;
@@ -150,8 +151,12 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
     return { status: "cancelled", losses, ...empty };
   }
 
+  // Aborted while the user was deciding: do not release the endpoint.
+  throwIfAborted([opts.signal]);
   const before = (await opts.store.listRecords()).filter((r) => r.gateway !== newApi && !r.retired);
-  const { subscription, bridgeProof } = await opts.obtainEndpoint(meta.vapid_public_key);
+  const { subscription, bridgeProof } = await opts.obtainEndpoint(
+    canonicalBase64url(meta.vapid_public_key),
+  );
 
   const created: SwitchResult["created"] = [];
   const failed: SwitchResult["failed"] = [];

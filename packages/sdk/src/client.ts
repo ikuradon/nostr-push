@@ -92,7 +92,9 @@ export interface ReconcileOptions extends CallOptions {
   renewAfterSeconds?: number;
   /**
    * The account, when the app already knows it: skips `signer.getPublicKey()` (which may
-   * prompt). A repair that changes the endpoint origin still signs NIP-98 with the signer.
+   * prompt). A repair that changes the endpoint origin still signs NIP-98 with the signer,
+   * and the re-create after an unknown `endpoint_exists` asks the signer for its pubkey and
+   * signs with it; it is refused (reported in `failures`) when the signer is another account.
    */
   pubkey?: string;
 }
@@ -801,9 +803,11 @@ export class NostrPushClient {
     const api = await this.api(call);
     const to = opts.pubkey ?? (await this.pubkey());
     const after = opts.renewAfterSeconds ?? 86400;
-    const records = (await this.store.listRecords()).filter(
-      (r) => r.gateway === api && r.to === to && !r.retired,
-    );
+    // Newest first, as the Service Worker does: the record the user set up last keeps the
+    // endpoint, and an older one meets endpoint_exists.
+    const records = (await this.store.listRecords())
+      .filter((r) => r.gateway === api && r.to === to && !r.retired)
+      .sort((a, b) => b.createdAt - a.createdAt);
     const fail = (id: string, stage: ReconcileFailure["stage"], error: unknown) => {
       out.failures.push({
         id,
@@ -819,7 +823,12 @@ export class NostrPushClient {
     if (opts.subscription && records.length === 1) {
       await this.#backfill(records[0] as RoutingRecord, opts.subscription, opts.vapidPublicKey);
     }
-    for (const r of records) {
+    for (const snapshot of records) {
+      // A re-create earlier in this loop may have retired or deleted this record.
+      const r = await this.store.getRecord(snapshot.gateway, snapshot.sub, snapshot.to);
+      if (!r || r.retired) {
+        continue;
+      }
       if (r.endpointNeedsUpdate && opts.subscription) {
         try {
           await this.replaceEndpoint(r.sub, opts.subscription, {
@@ -836,6 +845,28 @@ export class NostrPushClient {
             out.removed.push(r.sub);
             continue;
           }
+          const endpointExists = (error: unknown) =>
+            out.failures.push({
+              id: r.sub,
+              stage: "repair",
+              status: e.status,
+              code: "endpoint_exists",
+              error,
+            });
+          // create() registers the signer's account: never another account's endpoint.
+          let signerPubkey: string;
+          try {
+            signerPubkey = await this.pubkey();
+          } catch (pe) {
+            endpointExists(pe);
+            continue;
+          }
+          if (signerPubkey !== r.to) {
+            endpointExists(
+              new Error("the signer is another account than this record's; not re-created"),
+            );
+            continue;
+          }
           try {
             const created = await this.create(
               {
@@ -845,18 +876,14 @@ export class NostrPushClient {
               call,
             );
             out.repaired.push(created.settings.id);
-            if (created.retired.includes(r.sub)) {
-              out.removed.push(r.sub);
+            for (const id of created.retired) {
+              if (!out.removed.includes(id)) {
+                out.removed.push(id);
+              }
             }
           } catch (ce) {
             // Reported as the endpoint_exists it is; the create's own error is `error`.
-            out.failures.push({
-              id: r.sub,
-              stage: "repair",
-              status: e.status,
-              code: "endpoint_exists",
-              error: ce,
-            });
+            endpointExists(ce);
           }
           continue;
         }

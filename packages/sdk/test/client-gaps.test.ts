@@ -315,6 +315,67 @@ describe("G3: replaceEndpoint and 409 endpoint_exists", () => {
     expect(gw.subs.has(x.sub)).toBe(false);
   });
 
+  it("reconcile never re-creates with a signer of another account", async () => {
+    const x = await createElsewhere(alice, E1);
+    await store.putRecord({ ...x, endpointNeedsUpdate: true });
+    gw.overrides.push({ method: "PUT", path: /\/endpoint$/, respond: exists("unknown") });
+    const posts = () => gw.seen.filter((s) => s.method === "POST").length;
+    const before = posts();
+    const out = await clientFor(bob).reconcile({
+      pubkey: TEST_PUBKEYS.alice,
+      subscription: input(E2).subscription,
+    });
+    expect(posts()).toBe(before);
+    expect(out).toMatchObject({ repaired: [], removed: [], failed: [] });
+    expect(out.failures).toEqual([
+      {
+        id: x.sub,
+        stage: "repair",
+        status: 409,
+        code: "endpoint_exists",
+        error: expect.any(Error),
+      },
+    ]);
+    expect([...gw.subs.values()].some((v) => v.pubkey === TEST_PUBKEYS.bob)).toBe(false);
+    expect(await store.getRecord(API, x.sub, TEST_PUBKEYS.alice)).toMatchObject({
+      retired: false,
+      endpointNeedsUpdate: true,
+    });
+  });
+
+  it("reconcile skips records its own re-create retired, newest first", async () => {
+    const x1 = await createElsewhere(alice, "https://web.push.apple.com/send/old1");
+    const x2 = await createElsewhere(alice, "https://web.push.apple.com/send/old2");
+    const due = gw.now - 90000;
+    await store.putRecord({ ...x1, createdAt: 100, lastRenewAt: due, endpointNeedsUpdate: true });
+    await store.putRecord({ ...x2, createdAt: 200, lastRenewAt: due, endpointNeedsUpdate: true });
+    const y = await new NostrPushClient({
+      gateway: gw.origin,
+      store: new MemoryRecordStore(),
+      signer: alice,
+      fetch: gw.fetch,
+    }).create(input(E2));
+    gw.overrides.push({ method: "PUT", path: /\/endpoint$/, respond: exists(y.settings.id) });
+    const puts: string[] = [];
+    const watching: typeof fetch = (i, init) => {
+      if (init?.method === "PUT") {
+        puts.push(String(i));
+      }
+      return gw.fetch(i, init);
+    };
+    const out = await clientFor(alice, { fetch: watching }).reconcile({
+      subscription: input(E2).subscription,
+    });
+    // The newer record is repaired first; the re-create retires both, and the older one is
+    // then skipped instead of failing.
+    expect(puts).toEqual([`${API}/subscriptions/${x2.sub}/endpoint`]);
+    expect(out.failed).toEqual([]);
+    expect(out.failures).toEqual([]);
+    expect(out.repaired).toEqual([y.settings.id]);
+    expect([...out.removed].sort()).toEqual([x1.sub, x2.sub].sort());
+    expect((await records()).map((r) => r.sub)).toEqual([y.settings.id]);
+  });
+
   it("reconcile reports a dropped subscription in removed, not failed", async () => {
     const x = await createElsewhere(alice, E1);
     const y = await createElsewhere(alice, E2);

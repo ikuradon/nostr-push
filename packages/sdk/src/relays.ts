@@ -226,6 +226,8 @@ export const nip11Fetch =
     });
     const body = res.body?.getReader();
     if (!res.ok || res.redirected || !body) {
+      // Not read: cancel it, so the connection does not stay busy until the timeout.
+      await body?.cancel();
       throw new Error("NIP-11");
     }
     const chunks: BlobPart[] = [];

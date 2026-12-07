@@ -574,6 +574,19 @@ describe("NIP-11 back-link (confirmAttachedRelays)", () => {
       expect(cancelled).toBe(true);
       expect(pulls).toBeLessThan(10);
     });
+
+    it("nit 6: the body of a non-OK answer is cancelled", async () => {
+      let cancelled = false;
+      // Never ends by itself: only a cancel releases it.
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const f = nip11Fetch(async () => new Response(body, { status: 503 }), 2000);
+      await expect(f("https://relay.example/")).rejects.toThrow("NIP-11");
+      expect(cancelled).toBe(true);
+    });
   });
 
   it("normalizeRelays drops invalid entries", () => {

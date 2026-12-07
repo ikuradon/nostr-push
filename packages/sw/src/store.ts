@@ -21,6 +21,10 @@ export interface RoutingRecord {
   lastRenewAt?: number;
   /** Set when a background endpoint replacement failed and needs the foreground (NIP-98). */
   endpointNeedsUpdate?: boolean;
+  /** Push endpoint last registered for this subscription (absent on records of 0.1.0). */
+  endpoint?: string;
+  /** VAPID key (unpadded base64url) the endpoint was subscribed with (absent on 0.1.0 records). */
+  vapidPublicKey?: string;
 }
 
 /** The gateway selected for this origin's single push endpoint. */

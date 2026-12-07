@@ -31,7 +31,7 @@ import {
   TAP_TTL_SECONDS,
   tapKey,
 } from "./store.ts";
-import { DEFAULT_TEXTS, type NotificationTexts } from "./texts.ts";
+import { type NotificationTexts, resolveTexts, wakeBodyText } from "./texts.ts";
 
 /* Minimal structural types so the module needs neither the DOM nor the WebWorker lib. */
 
@@ -80,14 +80,18 @@ export interface NotificationOptionsLike {
   badge?: string;
   renotify?: boolean;
 }
+/** The part of `Event` the listeners rely on (structural, so DOM and WebWorker events fit). */
+export interface EventLike {
+  readonly type: string;
+}
 export interface ServiceWorkerScopeLike {
-  addEventListener(type: string, listener: (event: never) => void): void;
+  addEventListener(type: string, listener: (event: EventLike) => void): void;
   registration: {
     showNotification(title: string, options?: NotificationOptionsLike): Promise<void>;
     pushManager?: {
       subscribe(options: {
         userVisibleOnly: boolean;
-        applicationServerKey?: ArrayBuffer | Uint8Array | string | null;
+        applicationServerKey?: ArrayBuffer | string | null;
       }): Promise<PushSubscriptionLike>;
       getSubscription(): Promise<PushSubscriptionLike | null>;
     };
@@ -96,7 +100,7 @@ export interface ServiceWorkerScopeLike {
     matchAll(options?: {
       type?: string;
       includeUncontrolled?: boolean;
-    }): Promise<WindowClientLike[]>;
+    }): Promise<readonly WindowClientLike[]>;
     openWindow(url: string): Promise<unknown>;
   };
   location: { origin: string };
@@ -160,7 +164,7 @@ export const createNostrPushWorker = (
   scope: ServiceWorkerScopeLike,
   options: NostrPushWorkerOptions = {},
 ): NostrPushWorker => {
-  const texts: NotificationTexts = { ...DEFAULT_TEXTS, ...options.texts };
+  const texts: NotificationTexts = resolveTexts(options.texts);
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const fetchFn = options.fetch ?? scope.fetch?.bind(scope) ?? globalThis.fetch.bind(globalThis);
   let storeInstance = options.store;
@@ -217,7 +221,7 @@ export const createNostrPushWorker = (
   };
 
   const postToClients = async (message: unknown) => {
-    const clients = await bounded<WindowClientLike[]>(
+    const clients = await bounded<readonly WindowClientLike[]>(
       "clients",
       scope.clients.matchAll({ type: "window", includeUncontrolled: true }),
       storeTimeout,
@@ -432,7 +436,7 @@ export const createNostrPushWorker = (
           }
           case "wake":
             title = texts.wakeTitle;
-            body = texts.wakeBody(typeof p.count === "number" ? p.count : undefined);
+            body = wakeBodyText(texts, typeof p.count === "number" ? p.count : undefined);
             break;
           case "activation":
             title = texts.activationTitle;
@@ -485,7 +489,7 @@ export const createNostrPushWorker = (
     }
   };
 
-  const pickClient = (clients: WindowClientLike[]): WindowClientLike | undefined =>
+  const pickClient = (clients: readonly WindowClientLike[]): WindowClientLike | undefined =>
     clients.find((c) => c.focused) ??
     clients.find((c) => c.visibilityState === "visible") ??
     clients[0];
@@ -497,7 +501,7 @@ export const createNostrPushWorker = (
     if (!routing) {
       return;
     }
-    const clients = await bounded<WindowClientLike[]>(
+    const clients = await bounded<readonly WindowClientLike[]>(
       "clients",
       scope.clients.matchAll({ type: "window", includeUncontrolled: true }),
       storeTimeout,
@@ -506,8 +510,19 @@ export const createNostrPushWorker = (
     const msg = { type: MESSAGE_CLICK, notification: routing };
     const client = pickClient(clients);
     if (client) {
+      // Warm tap: the message carries the full routing, so the stored tap record is not
+      // needed. Post and focus first (focus needs the click's user activation), then delete
+      // it even if focus failed. The app must not call takeNotificationTap for warm clicks.
       client.postMessage(msg);
-      await client.focus?.();
+      try {
+        await client.focus?.();
+      } catch (e) {
+        report("focus", e);
+      }
+      const tap = routing.tap;
+      if (tap) {
+        await idb("tap-delete", () => store().deleteValue(tapKey(tap)), undefined);
+      }
       return;
     }
     // Cold tap: the full routing is in IndexedDB under the opaque tap id; the URL carries only
@@ -546,16 +561,20 @@ export const createNostrPushWorker = (
         null,
       );
     }
-    const records = (await idb("list", () => store().listRecords(), [] as RoutingRecord[])).filter(
-      (r) => r.gateway === selected.api && !r.retired,
-    );
+    const all = await idb("list", () => store().listRecords(), [] as RoutingRecord[]);
+    // Newest first: with two records of one account, the newer one takes the endpoint and the
+    // older one meets `409 endpoint_exists` below.
+    const records = all
+      .filter((r) => r.gateway === selected.api && !r.retired)
+      .sort((a, b) => b.createdAt - a.createdAt);
     const p256dh = keyB64(next?.getKey("p256dh"));
     const auth = keyB64(next?.getKey("auth"));
     const vapid = keyB64(next?.options?.applicationServerKey) ?? selected.vapidPublicKey;
+    const removed = new Set<string>();
     for (const r of records) {
-      let ok = false;
+      let res: { status: number; error?: string; id?: string } = { status: 0 };
       if (next && p256dh && auth && vapid) {
-        const res = await net(
+        res = await net(
           "replace-endpoint",
           api.replaceEndpoint(r.gateway, r.sub, r.token, {
             endpoint: next.endpoint,
@@ -564,8 +583,41 @@ export const createNostrPushWorker = (
           }),
           { status: 0 },
         );
-        ok = res.status === 200;
       }
+      if (res.status === 409 && res.error === "endpoint_exists") {
+        // The account already has the new endpoint under another subscription. Drop this one
+        // only when this device holds a current record of the other; otherwise keep it
+        // flagged so the page re-creates (create() then retires this one).
+        const other = res.id;
+        const known =
+          other !== undefined &&
+          !removed.has(other) &&
+          all.some(
+            (o) => o.gateway === r.gateway && o.sub === other && o.to === r.to && !o.retired,
+          );
+        if (known) {
+          removed.add(r.sub);
+          if (await net("endpoint-exists-delete", api.remove(r.gateway, r.sub, r.token), false)) {
+            await idb(
+              "endpoint-exists-store",
+              () => store().deleteRecord(r.gateway, r.sub, r.to),
+              undefined,
+            );
+          } else {
+            // Left to the page's retryRetiredDeletes.
+            await idb(
+              "endpoint-exists-store",
+              () =>
+                store().updateRecord(r.gateway, r.sub, r.to, (cur) =>
+                  cur && cur.token === r.token ? { ...cur, retired: true } : undefined,
+                ),
+              undefined,
+            );
+          }
+          continue;
+        }
+      }
+      const ok = res.status === 200;
       // Origin changes need NIP-98 and a missing subscription is re-created only in the
       // foreground: leave both to the page. Written only if the record kept that token.
       await idb(
@@ -573,7 +625,14 @@ export const createNostrPushWorker = (
         () =>
           store().updateRecord(r.gateway, r.sub, r.to, (cur) =>
             cur && !cur.retired && cur.token === r.token
-              ? { ...cur, endpointNeedsUpdate: !ok }
+              ? ok && next && vapid
+                ? {
+                    ...cur,
+                    endpointNeedsUpdate: false,
+                    endpoint: next.endpoint,
+                    vapidPublicKey: vapid,
+                  }
+                : { ...cur, endpointNeedsUpdate: true }
               : undefined,
           ),
         undefined,
@@ -591,15 +650,14 @@ export const installNostrPush = (
   options: NostrPushWorkerOptions = {},
 ): NostrPushWorker => {
   const w = createNostrPushWorker(scope, options);
-  scope.addEventListener("push", ((e: PushEventLike) => {
-    e.waitUntil(w.handlePush(e));
-  }) as (event: never) => void);
-  scope.addEventListener("notificationclick", ((e: NotificationEventLike) => {
-    e.waitUntil(w.handleNotificationClick(e));
-  }) as (event: never) => void);
-  scope.addEventListener("pushsubscriptionchange", ((e: PushSubscriptionChangeEventLike) => {
-    e.waitUntil(w.handleSubscriptionChange(e));
-  }) as (event: never) => void);
+  const on = <E extends ExtendableEventLike>(type: string, handle: (e: E) => Promise<void>) =>
+    scope.addEventListener(type, (event) => {
+      const e = event as unknown as E;
+      e.waitUntil(handle(e));
+    });
+  on<PushEventLike>("push", w.handlePush);
+  on<NotificationEventLike>("notificationclick", w.handleNotificationClick);
+  on<PushSubscriptionChangeEventLike>("pushsubscriptionchange", w.handleSubscriptionChange);
   return w;
 };
 

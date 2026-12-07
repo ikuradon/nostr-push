@@ -587,6 +587,35 @@ describe("NIP-11 back-link (confirmAttachedRelays)", () => {
       await expect(f("https://relay.example/")).rejects.toThrow("NIP-11");
       expect(cancelled).toBe(true);
     });
+
+    it.each<[string, number]>([
+      ["a non-OK answer", 503],
+      ["an oversized body", 200],
+    ])("%s whose cancel never settles still fails at once", async (_name, status) => {
+      const body = new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.enqueue(new Uint8Array(16 * 1024));
+        },
+        cancel: () => new Promise<never>(() => {}),
+      });
+      const f = nip11Fetch(async () => new Response(body, { status }), 2000);
+      const outcome = await Promise.race([
+        f("https://relay.example/").then(
+          () => "confirmed",
+          () => "refused",
+        ),
+        new Promise((r) => setTimeout(() => r("hung"), 500)),
+      ]);
+      expect(outcome).toBe("refused");
+    });
+
+    it("a cancel that rejects is not an unhandled rejection", async () => {
+      const body = new ReadableStream<Uint8Array>({
+        cancel: () => Promise.reject(new Error("cancel failed")),
+      });
+      const f = nip11Fetch(async () => new Response(body, { status: 503 }), 2000);
+      await expect(f("https://relay.example/")).rejects.toThrow("NIP-11");
+    });
   });
 
   it("normalizeRelays drops invalid entries", () => {

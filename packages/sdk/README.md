@@ -32,10 +32,31 @@ What the client implements:
   `list`, `read`, `remove`, `renew` (never for a retired record), `replaceEndpoint`
   (bearer, NIP-98 on `origin_change_requires_nip98`), `updateLists`, `activate`, `test`,
   `suppress`, `rotateToken`, `diagnostics`, `resumePendingActivations`, and `reconcile()`
-  (start-up upkeep: early activation codes, due renewals, endpoint repair).
+  (start-up upkeep: early activation codes, due renewals, endpoint repair; per-record
+  `failures` with stage, status and code).
+- Bearer operations (`remove`, `renew`, `rotateToken`, `updateLists`, `activate`, `test`,
+  `suppress`, `diagnostics`, bearer `replaceEndpoint`, `record`) find the record by gateway
+  and subscription id, of whichever account, and never call the signer. `remove` returns
+  `"deleted"` or `"not_found"` (bearer `404`); a NIP-98 `404` throws.
+- One device, one endpoint: `create` retires the account's earlier records at that gateway
+  (`CreateResult.retired`) and DELETEs them with their own tokens, best effort. Records keep
+  the endpoint and VAPID key (unpadded base64url).
+- `replaceEndpoint` answered `409 endpoint_exists` throws `EndpointExistsError`
+  (`existingId`, `removed`): the replaced subscription is dropped only when this device holds
+  a record of `existingId`; otherwise it is kept flagged, and `create()` with the new endpoint
+  resolves it (`reconcile({ subscription })` does this itself).
+- Timeouts and cancellation: `timeoutMs` (default 30 s per attempt, NIP-98 signing not timed)
+  and `signal` on the client, `{ signal }` on every network method, and both on
+  `retryRetiredDeletes(store, fetch, opts)` and `switchGateway`.
+- `hasWindowNostr()` tells whether `window.nostr` exists without calling it (`getPublicKey`
+  may open a login UI); `reconcile({ pubkey })` skips the signer when the app knows the
+  account.
 - Cold taps: `tapIdFromHash(location.hash)`, `takeNotificationTap(store, id)`, then fetch the
   event by `id` from approved relays and `checkTappedEvent(tap, event, {fetchedFrom,
-  approvedRelays})` before any in-app use.
+  approvedRelays})` before any in-app use. Warm taps arrive as a `nostr-push:click` message
+  with the full routing; the worker has already deleted the tap record, so do not call
+  `takeNotificationTap` for them. `tapKey`, `TAP_TTL_SECONDS` and `NotificationRouting` are
+  exported.
 - `create` stores the selected gateway before sending, so an activation push that beats the
   create response is kept and posted once the response arrives.
 - Routing records `(gateway api, sub, to) → token, retired` in a `RecordStore`
@@ -44,5 +65,7 @@ What the client implements:
   losses confirmed before the endpoint is released, new endpoint, creates with the client's
   own settings and lists, retire + best-effort bearer DELETE at the old gateway;
   `retryRetiredDeletes` on later starts). NIP-9A republishing (step 5) arrives with stage 2.
+
+Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 
 Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script.

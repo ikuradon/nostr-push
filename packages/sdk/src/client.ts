@@ -1069,9 +1069,16 @@ export class NostrPushClient {
           }
           // A pending create for this endpoint may be this device's own later create whose
           // response was lost (or only a POST that failed): decided from the answer below.
-          const pending = await this.store.getValue<PendingCreate>(
-            pendingCreateKey(r.gateway, r.to, opts.subscription.endpoint),
-          );
+          // Unreadable: not re-created without knowing it, and the other records go on.
+          let pending: PendingCreate | undefined;
+          try {
+            pending = await this.store.getValue<PendingCreate>(
+              pendingCreateKey(r.gateway, r.to, opts.subscription.endpoint),
+            );
+          } catch (se) {
+            endpointExists(se);
+            continue;
+          }
           const carry = r.preferences;
           const recreate = (preferences: Preferences | undefined) =>
             this.#create(

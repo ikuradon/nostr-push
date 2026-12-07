@@ -157,12 +157,48 @@ export const classifyError = (e: unknown): FailOutcome => {
   return fail("failed", { cause: e });
 };
 
-/** A short token: anything else in `detail` is left out of logs. */
-const TOKEN = /^[A-Za-z0-9_-]{1,40}$/;
+/**
+ * The SDK's own `detail` sub-codes. `safeSummary` prints a `detail` only when it is one of
+ * these, so text an app or a caller put there never reaches a log.
+ */
+export const OUTCOME_DETAILS = [
+  // classifyError
+  "auth",
+  "timeout",
+  "network",
+  // unsupported
+  "browser",
+  "installRequired",
+  // refused
+  "gatewayInUse",
+  "notEnabled",
+  "noGateway",
+  "invalidGateway",
+  // signer
+  "readOnlySigner",
+  "notSilent",
+  // cancelled
+  "staleConsent",
+  // needsUserGesture
+  "gatewayLoaded",
+  "signerNotReady",
+  "subscriptionGone",
+  "resubscribe",
+  // failed
+  "serviceWorker",
+  "pushService",
+  // needsRepair
+  "noRecord",
+] as const;
+
+export type OutcomeDetail = (typeof OUTCOME_DETAILS)[number];
+
+const isOwnDetail = (d: unknown): d is OutcomeDetail =>
+  (OUTCOME_DETAILS as readonly unknown[]).includes(d);
 
 /**
  * A log-safe one-liner such as `refused gateway 429 limit` or `retryLater timeout`: never
- * error messages, bodies, tokens or endpoints.
+ * error messages, bodies, tokens or endpoints; `detail` only if it is in `OUTCOME_DETAILS`.
  */
 export const safeSummary = (o: FailOutcome): string => {
   const parts: string[] = [o.reason];
@@ -173,7 +209,7 @@ export const safeSummary = (o: FailOutcome): string => {
       parts.push(code);
     }
   }
-  if (o.detail !== undefined && o.detail !== code && TOKEN.test(o.detail)) {
+  if (isOwnDetail(o.detail) && o.detail !== code) {
     parts.push(o.detail);
   }
   return parts.join(" ");

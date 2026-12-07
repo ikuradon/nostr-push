@@ -84,7 +84,8 @@ Helpers for code built on the client:
   `getPublicKey` and throws `NeedsSignerError` instead of signing, so nothing prompts.
 - `classifyError(error)` turns an error into `{ ok: false, reason, action, ... }` (type
   `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
-  such as `refused gateway 429 limit`; do not log `cause`. A plain `TypeError` counts as a
+  such as `refused gateway 429 limit` (a `detail` is printed only when it is one of the SDK's
+  own codes, `OUTCOME_DETAILS`); do not log `cause`. A plain `TypeError` counts as a
   network failure because `fetch` throws one.
 - `RecordStore.updateValue?(key, fn)` is an atomic read-modify-write of a stored value, with a
   synchronous `fn` (`undefined` writes nothing). The shipped stores implement it.

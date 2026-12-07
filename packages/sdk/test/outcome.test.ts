@@ -8,6 +8,7 @@ import {
   fail,
   NeedsSignerError,
   NostrPushError,
+  OUTCOME_DETAILS,
   type OutcomeAction,
   ok,
   SignerMismatchError,
@@ -181,5 +182,14 @@ describe("safeSummary", () => {
       ),
     ).toBe("failed gateway 400");
     expect(safeSummary(fail("refused", { detail: "gatewayInUse" }))).toBe("refused gatewayInUse");
+  });
+
+  it("prints only the SDK's own detail codes", () => {
+    // A short token that is not one of the SDK's codes (set by a caller) never reaches a log.
+    expect(safeSummary(fail("failed", { detail: "alice" }))).toBe("failed");
+    expect(safeSummary(fail("failed", { detail: "npub1secret" }))).toBe("failed");
+    for (const d of OUTCOME_DETAILS) {
+      expect(safeSummary(fail("failed", { detail: d }))).toBe(`failed ${d}`);
+    }
   });
 });

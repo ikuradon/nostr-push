@@ -73,12 +73,17 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     checkpoint does not advance while an AUTH challenge is outstanding or failed, or after an
     `auth-required:` CLOSED: such an EOSE may cover only what anyone sees, and advancing on
     it would lose restricted events after a restart. A relay that never challenges is the
-    NIP's `unverified` mode: its results are taken as they are and the checkpoint advances
-    (a relay that challenges only after the first EOSE is not detected). Advancement is
+    NIP's `unverified` mode: its results are taken as they are and the checkpoint advances.
+    If a challenge then arrives on that socket (after the gateway's AUTH wait), the
+    privileged REQs lose their coverage and their checkpoints go back to the values they had
+    when the socket's first REQs were sent; the authenticated REQs replay from there. Advancement is
     decided when the commit runs: work queued for a REQ that was closed or replaced
     meanwhile does not move its checkpoint, and a privileged REQ whose EOSE did not count is
     reported `subscribed`, not `caught-up`. An optional REQ (the anonymous public REQ when
-    the privileged one covers every public kind) records no `gap`.
+    the privileged one covers every public kind) records no `gap`. Every REQ attempt uses a fresh
+    wire subscription id, so a late EOSE of an earlier attempt is never taken for the retry.
+    A liveness probe answered with `CLOSED` (a gated relay's `auth-required:`) counts as a
+    live answer but advances nothing.
 17. **`gap`.** Reported when a catch-up window was clamped to the retention bound, or when an
     event was dropped as stale after a disconnection. The NIP defines `gap` as "the latest
     window the gateway could not cover" and makes `readiness` `ok` require `gap: null`, but

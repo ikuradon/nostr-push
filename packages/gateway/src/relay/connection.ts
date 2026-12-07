@@ -19,6 +19,8 @@ export interface ConnectionHandlers {
   /** REQs may be sent: open, and authenticated or no AUTH challenge arrived in time. */
   onReady(): void;
   onAuthFailed(message: string): void;
+  /** An AUTH challenge arrived (privileged connections; `ready`: REQs were already sent). */
+  onChallenge?(ready: boolean): void;
   onEvent(subId: string, event: unknown): void;
   onEose(subId: string): void;
   onClosed(subId: string, message: string): void;
@@ -278,6 +280,7 @@ export class RelayConnection {
       return;
     }
     this.challenged = true;
+    this.#handlers.onChallenge?.(this.#ready);
     const ev = sign({
       kind: KIND.clientAuth,
       created_at: unixNow(),

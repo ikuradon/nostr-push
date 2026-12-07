@@ -93,6 +93,11 @@ export class TestRelay {
   noChallenge = false;
   /** Send challenges but never answer an AUTH event (the challenge stays outstanding). */
   ignoreAuth = false;
+  /** Send the AUTH challenge only after this many ms (0: at once). */
+  challengeDelayMs = 0;
+  /** REQs whose answer (stored events and EOSE) is held until `releaseHeld()`. */
+  holdReqs: ((subId: string) => boolean) | undefined;
+  readonly held: { subId: string; send: () => void }[] = [];
   /** Connections accepted so far. */
   connections = 0;
   #wss: WebSocketServer | undefined;
@@ -124,6 +129,22 @@ export class TestRelay {
   /** Number of open connections. */
   get openConnections(): number {
     return this.#clients.size;
+  }
+
+  /** Sends the held answers matching `filter` (all by default), oldest first. */
+  releaseHeld(filter: (subId: string) => boolean = () => true): number {
+    let n = 0;
+    for (let i = 0; i < this.held.length; ) {
+      const h = this.held[i] as { subId: string; send: () => void };
+      if (filter(h.subId)) {
+        this.held.splice(i, 1);
+        h.send();
+        n++;
+      } else {
+        i++;
+      }
+    }
+    return n;
   }
 
   /** Sends `CLOSED` for every open subscription whose id starts with `prefix`. */
@@ -169,7 +190,15 @@ export class TestRelay {
     this.connections++;
     ws.on("close", () => this.#clients.delete(c));
     if (!this.noChallenge) {
-      ws.send(JSON.stringify(["AUTH", c.challenge]));
+      if (this.challengeDelayMs > 0) {
+        setTimeout(() => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify(["AUTH", c.challenge]));
+          }
+        }, this.challengeDelayMs);
+      } else {
+        ws.send(JSON.stringify(["AUTH", c.challenge]));
+      }
     }
     ws.on("message", (data) => {
       let msg: unknown[];
@@ -210,10 +239,20 @@ export class TestRelay {
           .filter((e) => filters.some((f) => matches(f, e)) && this.#mayRead(c, e))
           .sort((a, b) => b.created_at - a.created_at);
         const limit = Math.min(...filters.map((f) => f.limit ?? Number.POSITIVE_INFINITY));
-        for (const e of out.slice(0, limit)) {
-          ws.send(JSON.stringify(["EVENT", subId, e]));
+        const answer = () => {
+          if (ws.readyState !== ws.OPEN) {
+            return;
+          }
+          for (const e of out.slice(0, limit)) {
+            ws.send(JSON.stringify(["EVENT", subId, e]));
+          }
+          ws.send(JSON.stringify(["EOSE", subId]));
+        };
+        if (this.holdReqs?.(subId)) {
+          this.held.push({ subId, send: answer });
+        } else {
+          answer();
         }
-        ws.send(JSON.stringify(["EOSE", subId]));
       } else if (type === "CLOSE") {
         c.subs.delete(rest[0] as string);
       } else if (type === "AUTH") {

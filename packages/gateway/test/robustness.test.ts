@@ -194,7 +194,7 @@ describe("review round 2: privileged checkpoints and coverage", () => {
     const sub = await h.subscribe(alice, dev);
     // The privileged REQs go out after the AUTH wait and reach EOSE unauthenticated.
     await waitFor(
-      () => h.relay.reqs.some((r) => r.subId === `pp:${sub.id}`),
+      () => h.relay.reqs.some((r) => r.subId.startsWith(`pp:${sub.id}:`)),
       8000,
       "privileged REQ sent",
     );
@@ -254,5 +254,87 @@ describe("review round 2: privileged checkpoints and coverage", () => {
     expect(h.relay.closeSubs(`pp:${sub.id}`, "error: shutting down")).toBe(1);
     await waitFor(() => pushes("phone").some((p) => p.id === restricted.id), 8000, "push");
     expect(h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "priv")).toBe(before);
+  });
+});
+
+describe("review round 3: retries, late AUTH, probes", () => {
+  it("a late EOSE of an earlier attempt does not mark the retried REQ caught up", async () => {
+    await h.start({ timing: { reqTimeoutSeconds: 1, probeIntervalSeconds: 3600 } });
+    const dev = await h.push.device("phone");
+    h.relay.holdReqs = (id) => id.startsWith("pa:");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["reply"] } });
+    const attempts = () => h.relay.held.filter((x) => x.subId.startsWith(`pa:${sub.id}:`));
+    // The first attempt times out and is retried on the same socket with a new wire id.
+    await waitFor(() => attempts().length >= 2, 8000, "retried REQ");
+    const [first, second] = attempts();
+    expect(first?.subId).not.toBe(second?.subId);
+    // The first attempt's EOSE arrives late.
+    h.relay.releaseHeld((id) => id === first?.subId);
+    await sleep(300);
+    expect(h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "anon")).toBeUndefined();
+    expect(h.gateway.health().ok).toBe(false);
+    h.relay.holdReqs = undefined;
+    h.relay.releaseHeld();
+    await h.ready();
+  });
+
+  it("a challenge after REQs went out unauthenticated rolls back and replays restricted events", async () => {
+    const over = {
+      privilegedPublicKinds: [1],
+      timing: { marginSeconds: 1, probeIntervalSeconds: 1, reqTimeoutSeconds: 2 },
+    };
+    await h.start(over);
+    const dev = await h.push.device("phone");
+    // Default categories: the test note (a `p` tag, no `e`) is a mention.
+    const sub = await h.subscribe(alice, dev);
+    await h.ready();
+    const before = h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "priv");
+    expect(before).toBeDefined();
+
+    await h.gateway.stop();
+    const restricted = reply(unixNow(), "members only", [["acl", A]]);
+    h.relay.store(restricted);
+    await sleep(2500); // an outage longer than the margin
+
+    // Now the relay challenges only after the gateway's 2 s wait: the privileged REQs go out
+    // unauthenticated first and get EOSE without the restricted event.
+    h.relay.challengeDelayMs = 3000;
+    await h.start(over);
+    await waitFor(
+      () => pushes("phone").some((p) => p.id === restricted.id),
+      15000,
+      "restricted event replayed after the late AUTH",
+    );
+  });
+
+  it("a late challenge withdraws coverage recorded before it", async () => {
+    h.relay.challengeDelayMs = 3000;
+    h.relay.ignoreAuth = true;
+    await h.start({ privilegedPublicKinds: [1], timing: { probeIntervalSeconds: 1 } });
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["reply"] } });
+    // Unchallenged so far: the privileged REQ counts (unverified mode).
+    await waitFor(() => h.gateway.health().ok, 8000, "covered before the challenge");
+    await sleep(2000); // the challenge arrives and is never answered
+    expect(h.gateway.health().ok).toBe(false);
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    const relays = diag.body?.relays as { state: Record<string, string> }[];
+    expect(relays[0]?.state.public).toBe("subscribed");
+  });
+
+  it("an auth-required CLOSED answer to a probe keeps a gated relay connected", async () => {
+    const kinds = [...new Set([...CATEGORY_KINDS.reply, ...CATEGORY_KINDS.mention])];
+    h.relay.authRequiredForAll = true;
+    await h.start({
+      privilegedPublicKinds: kinds,
+      timing: { probeIntervalSeconds: 1, reqTimeoutSeconds: 2 },
+    });
+    const dev = await h.push.device("phone");
+    await h.subscribe(alice, dev, { preferences: { categories: ["reply", "mention"] } });
+    await h.ready();
+    const before = h.relay.connections;
+    await sleep(6000);
+    expect(h.relay.connections).toBe(before);
+    expect(h.gateway.health().ok).toBe(true);
   });
 });

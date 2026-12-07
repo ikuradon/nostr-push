@@ -722,3 +722,48 @@ describe("review round 2: sender fairness", () => {
     ]);
   });
 });
+
+describe("review round 3: per-host key", () => {
+  it("keys endpoints by URL host: query, fragment and default port do not split a host", () => {
+    const store = new Store(":memory:");
+    const endpoints = [
+      "https://push.example.net?token=1",
+      "https://push.example.net?token=2",
+      "https://PUSH.example.net:443/x",
+      "https://push.example.net#frag",
+      "https://push.example.net:8443/y",
+    ];
+    endpoints.forEach((endpoint, i) => {
+      store.insertSubscription(subRow({ id: `s${i}`, endpoint }));
+      store.enqueue({
+        sub_id: `s${i}`,
+        endpoint_rev: 1,
+        payload: "{}",
+        kind: "event",
+        category: "reply",
+        ttl: 60,
+        urgency: "high",
+        deadline: NOW + 60,
+        next_at: NOW + i,
+        created_at: NOW,
+      });
+    });
+    // One host (cap 2) plus the explicit non-default port as a second host.
+    const due = store.dueQueueFair(NOW + 100, 10, 2, [], []);
+    expect(due.map((r) => r.host)).toEqual([
+      "push.example.net",
+      "push.example.net:8443",
+      "push.example.net",
+    ]);
+    expect(
+      store.dueQueueFair(NOW + 100, 10, 2, [], ["push.example.net"]).map((r) => r.sub_id),
+    ).toEqual(["s4"]);
+    // Replacing the endpoint moves the row to the new host.
+    store.updateSubscription("s0", { endpoint: "https://other.example.org/z" });
+    expect(store.dueQueueFair(NOW + 100, 10, 1, [], []).map((r) => r.host)).toEqual([
+      "other.example.org",
+      "push.example.net",
+      "push.example.net:8443",
+    ]);
+  });
+});

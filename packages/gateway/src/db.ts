@@ -60,7 +60,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "priv";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   expiring_sent INTEGER NOT NULL DEFAULT 0,
   activation_code TEXT,
   auth_failures INTEGER NOT NULL DEFAULT 0,
-  last_test_at INTEGER
+  last_test_at INTEGER,
+  push_host TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_pubkey_endpoint ON subscriptions(pubkey, endpoint);
 CREATE TABLE IF NOT EXISTS lists (
@@ -144,11 +145,18 @@ const toSub = (r: Row | undefined): SubscriptionRow | undefined =>
       } as SubscriptionRow)
     : undefined;
 
-/** Authority of `s.endpoint` (scheme://HOST/...) in SQL; the sender's per-host key. */
-const HOST_SQL = `CASE WHEN instr(substr(s.endpoint, instr(s.endpoint, '://') + 3), '/') > 0
-  THEN substr(substr(s.endpoint, instr(s.endpoint, '://') + 3), 1,
-    instr(substr(s.endpoint, instr(s.endpoint, '://') + 3), '/') - 1)
-  ELSE substr(s.endpoint, instr(s.endpoint, '://') + 3) END`;
+/**
+ * The sender's per-host key for an endpoint: the WHATWG URL `host` (lower case, default port
+ * dropped, no path, query or fragment). Stored in `subscriptions.push_host` whenever the
+ * endpoint is written, so SQL never parses URLs.
+ */
+export const pushHostOf = (endpoint: string): string => {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return "invalid";
+  }
+};
 
 export class Store {
   readonly db: DatabaseSync;
@@ -166,6 +174,7 @@ export class Store {
    * was kept per (sub, relay, group) and advanced by the anonymous REQ for `public` and the
    * privileged REQ for `dm`, so it moves to that role; privileged public REQs start without
    * one (baseline, reported as a gap), never from the anonymous one.
+   * 1 → 2: subscriptions gain `push_host` (the sender's per-host key), filled from `endpoint`.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -188,6 +197,19 @@ export class Store {
             FROM checkpoints_v0;
           DROP TABLE checkpoints_v0;
         `);
+      }
+      const subCols = this.db.prepare("PRAGMA table_info(subscriptions)").all() as {
+        name: string;
+      }[];
+      if (!subCols.some((c) => c.name === "push_host")) {
+        this.db.exec("ALTER TABLE subscriptions ADD COLUMN push_host TEXT NOT NULL DEFAULT ''");
+      }
+      const set = this.db.prepare("UPDATE subscriptions SET push_host = ? WHERE id = ?");
+      for (const r of this.db.prepare("SELECT id, endpoint FROM subscriptions").all() as {
+        id: string;
+        endpoint: string;
+      }[]) {
+        set.run(pushHostOf(r.endpoint), r.id);
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
@@ -217,8 +239,9 @@ export class Store {
       .prepare(
         `INSERT INTO subscriptions (id, pubkey, endpoint, endpoint_rev, p256dh, auth, vapid_key, label,
          status, generation, create_id, created_at, expires_at, preferences, relays, private_mutes,
-         token_hash, last_delivery_at, expiring_sent, activation_code, auth_failures, last_test_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         token_hash, last_delivery_at, expiring_sent, activation_code, auth_failures, last_test_at,
+         push_host)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         s.id,
@@ -243,13 +266,19 @@ export class Store {
         s.activation_code,
         s.auth_failures,
         s.last_test_at,
+        pushHostOf(s.endpoint),
       );
   }
 
   updateSubscription(id: string, fields: Partial<SubscriptionRow>): void {
-    const entries = Object.entries(fields).filter(([k]) => k !== "id");
+    const entries: [string, unknown][] = Object.entries(fields).filter(
+      ([k]) => k !== "id" && k !== "push_host",
+    );
     if (entries.length === 0) {
       return;
+    }
+    if (typeof fields.endpoint === "string") {
+      entries.push(["push_host", pushHostOf(fields.endpoint)]);
     }
     const sets = entries.map(([k]) => `${k} = ?`).join(", ");
     const values = entries.map(([k, v]) =>
@@ -427,6 +456,31 @@ export class Store {
       .run(subId, relay, grp, conn, ts);
   }
 
+  /**
+   * Puts a checkpoint back to an earlier value (or removes it): used when advances made on
+   * an unchallenged privileged socket turn out not to prove coverage (a late AUTH challenge).
+   */
+  resetCheckpoint(
+    subId: string,
+    relay: string,
+    grp: string,
+    conn: ConnRole,
+    ts: number | undefined,
+  ): void {
+    if (ts === undefined) {
+      this.db
+        .prepare("DELETE FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ? AND conn = ?")
+        .run(subId, relay, grp, conn);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint) VALUES (?,?,?,?,?)
+         ON CONFLICT(sub_id, relay, grp, conn) DO UPDATE SET checkpoint = excluded.checkpoint`,
+      )
+      .run(subId, relay, grp, conn, ts);
+  }
+
   allCheckpoints(): CheckpointRow[] {
     return this.db.prepare("SELECT * FROM checkpoints").all() as unknown as CheckpointRow[];
   }
@@ -496,7 +550,7 @@ export class Store {
     return this.db
       .prepare(
         `WITH due AS (
-           SELECT q.*, COALESCE(lower(${HOST_SQL}), '') AS host
+           SELECT q.*, COALESCE(s.push_host, '') AS host
            FROM queue q LEFT JOIN subscriptions s ON s.id = q.sub_id
            WHERE q.next_at <= ? AND q.id NOT IN (SELECT value FROM json_each(?))
          ), ranked AS (

@@ -28,7 +28,10 @@ node --env-file=.env packages/gateway/dist/main.js
   the anonymous connection or an anonymous read by id on the anonymous socket finds it;
   otherwise previews are omitted. Relays must be `wss:` on public addresses (checked on the
   resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
-  probes have a deadline; a missed one reconnects the socket (half-open detection).
+  probes have a deadline; a missed one reconnects the socket (half-open detection), while a
+  `CLOSED` answer counts as alive. Each REQ attempt gets a fresh wire id; failed REQs retry
+  with backoff (`reqTimeout · 2^n`, at most 10 minutes). A late AUTH challenge rolls the
+  privileged checkpoints back to their values at connect time.
 - **Read policy** (`src/read-policy.ts`): `may_read(recipient | anonymous, event)`. Default
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and

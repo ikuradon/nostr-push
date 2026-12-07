@@ -28,6 +28,10 @@ const TWO_DAYS = 2 * 86400;
 type Role = "anon" | "priv";
 
 interface ReqState {
+  /** Logical REQ: (group, connection, subscription). */
+  key: string;
+  /** Wire subscription id, fresh for every attempt (a late answer to an earlier attempt is
+   * never taken for this one). */
   reqId: string;
   subId: string;
   group: FilterGroup;
@@ -118,10 +122,19 @@ export class RelayWatcher {
   readonly priv: RelayConnection;
   readonly #d: WatcherDeps;
   readonly #subs = new Map<string, SubscriptionRow>();
+  /** Current REQ per logical key, and by wire id. */
   readonly #reqs = new Map<string, ReqState>();
+  readonly #wire = new Map<string, ReqState>();
+  /**
+   * Checkpoints the privileged REQs had when first sent on the current socket. If a challenge
+   * arrives after REQs went out unauthenticated, advances made meanwhile proved nothing and
+   * are rolled back to these before the authenticated REQs replay.
+   */
+  #privBase: { gen: number; cps: Map<string, { subId: string; group: FilterGroup; cp?: number }> } =
+    { gen: -1, cps: new Map() };
   readonly #chains = new Map<string, Promise<unknown>>();
   readonly #lookups = new Map<string, Lookup>();
-  /** Consecutive non-auth CLOSED answers per REQ id (retry backoff). */
+  /** Consecutive failed attempts per logical REQ (non-auth CLOSED, policy errors): backoff. */
   readonly #closedRetries = new Map<string, number>();
   #probeTimer: NodeJS.Timeout | undefined;
   #probes: Probe[] = [];
@@ -184,7 +197,7 @@ export class RelayWatcher {
     const c = this.#conn(r.conn);
     if (
       this.#stopped ||
-      this.#reqs.get(r.reqId) !== r ||
+      this.#reqs.get(r.key) !== r ||
       r.gen !== c.generation ||
       !c.ready ||
       r.closed !== null ||
@@ -222,6 +235,11 @@ export class RelayWatcher {
           this.#subscribe(sub, c);
         }
       },
+      onChallenge: (ready: boolean) => {
+        if (c === "priv" && ready) {
+          this.#lateChallenge();
+        }
+      },
       onAuthFailed: (message: string) => {
         this.#d.logger.warn("relay auth failed", { relay: this.url, reason: message.slice(0, 60) });
       },
@@ -230,11 +248,12 @@ export class RelayWatcher {
       onClosed: (subId: string, message: string) => this.#onClosed(c, subId, message),
       onDisconnect: () => {
         this.#d.logger.warn("relay disconnected", { relay: this.url, conn: c });
-        for (const [id, r] of this.#reqs) {
+        for (const [key, r] of this.#reqs) {
           if (r.conn === c) {
             clearTimeout(r.timer);
             clearTimeout(r.retryTimer);
-            this.#reqs.delete(id);
+            this.#reqs.delete(key);
+            this.#wire.delete(r.reqId);
           }
         }
         this.#probes = this.#probes.filter((p) => p.conn !== c);
@@ -269,13 +288,14 @@ export class RelayWatcher {
 
   removeSubscription(subId: string): void {
     this.#subs.delete(subId);
-    for (const [id, r] of this.#reqs) {
+    for (const [key, r] of this.#reqs) {
       if (r.subId === subId) {
         clearTimeout(r.timer);
         clearTimeout(r.retryTimer);
-        this.#conn(r.conn).close(id);
-        this.#reqs.delete(id);
-        this.#closedRetries.delete(id);
+        this.#conn(r.conn).close(r.reqId);
+        this.#reqs.delete(key);
+        this.#wire.delete(r.reqId);
+        this.#closedRetries.delete(key);
       }
     }
   }
@@ -353,14 +373,31 @@ export class RelayWatcher {
         since = floor;
       }
     }
-    const reqId = this.#reqId(group, conn, sub.id);
-    const prev = this.#reqs.get(reqId);
+    const key = this.#reqId(group, conn, sub.id);
+    const c = this.#conn(conn);
+    const prev = this.#reqs.get(key);
     if (prev) {
       clearTimeout(prev.timer);
       clearTimeout(prev.retryTimer);
+      this.#wire.delete(prev.reqId);
+      if (prev.gen === c.generation) {
+        c.close(prev.reqId);
+      }
     }
-    const c = this.#conn(conn);
+    if (conn === "priv") {
+      if (this.#privBase.gen !== c.generation) {
+        this.#privBase = { gen: c.generation, cps: new Map() };
+      }
+      if (!this.#privBase.cps.has(key)) {
+        this.#privBase.cps.set(
+          key,
+          cp === undefined ? { subId: sub.id, group } : { subId: sub.id, group, cp },
+        );
+      }
+    }
+    const reqId = `${key}:${++this.#seq}`;
     const state: ReqState = {
+      key,
       reqId,
       subId: sub.id,
       group,
@@ -379,12 +416,13 @@ export class RelayWatcher {
       timer: undefined,
       retryTimer: undefined,
     };
-    this.#reqs.set(reqId, state);
+    this.#reqs.set(key, state);
+    this.#wire.set(reqId, state);
     const filter: Filter = { kinds, "#p": [sub.pubkey], since };
     c.req(reqId, [filter]);
     // A REQ with neither EOSE nor CLOSED in time has failed: retry it.
     state.timer = setTimeout(() => {
-      if (this.#reqs.get(reqId) === state && !state.eose && state.closed === null) {
+      if (this.#reqs.get(key) === state && !state.eose && state.closed === null) {
         this.#d.metrics.inc("nostr_push_req_timeouts_total", { relay: this.url });
         this.#retryReq(state);
       }
@@ -392,9 +430,42 @@ export class RelayWatcher {
     state.timer.unref();
   }
 
+  /** Retries a REQ with backoff per logical REQ: reqTimeout · 2^n, at most 10 minutes. */
+  #scheduleRetry(r: ReqState): void {
+    const n = this.#closedRetries.get(r.key) ?? 0;
+    this.#closedRetries.set(r.key, n + 1);
+    const delay = Math.min(600, this.#d.config.timing.reqTimeoutSeconds * 2 ** n);
+    clearTimeout(r.retryTimer);
+    r.retryTimer = setTimeout(() => this.#retryReq(r), delay * 1000);
+    r.retryTimer.unref();
+  }
+
+  /**
+   * A challenge on a privileged socket whose REQs already went out unauthenticated: what
+   * those REQs saw may be only what anyone sees. Their coverage is withdrawn, and checkpoints
+   * they advanced go back to their values at connect time, so the authenticated replay
+   * (after AUTH, `onReady` re-sends every REQ) starts from there.
+   */
+  #lateChallenge(): void {
+    const gen = this.priv.generation;
+    for (const r of this.#reqs.values()) {
+      if (r.conn === "priv" && r.gen === gen) {
+        r.covered = false;
+      }
+    }
+    if (this.priv.state !== "open" || this.#privBase.gen !== gen) {
+      // Already authenticated: earlier advances were made with the read grant.
+      return;
+    }
+    for (const b of this.#privBase.cps.values()) {
+      this.#d.store.resetCheckpoint(b.subId, this.url, b.group, "priv", b.cp);
+    }
+    this.#d.logger.warn("relay challenged late", { relay: this.url });
+  }
+
   /** Re-sends a REQ (catch-up from its own checkpoint) if it is still current. */
   #retryReq(r: ReqState): void {
-    if (this.#stopped || this.#reqs.get(r.reqId) !== r) {
+    if (this.#stopped || this.#reqs.get(r.key) !== r) {
       return;
     }
     const sub = this.#subs.get(r.subId);
@@ -437,8 +508,13 @@ export class RelayWatcher {
       }
       return;
     }
-    const r = this.#reqs.get(reqId);
-    if (!r || r.conn !== conn || r.gen !== this.#conn(conn).generation) {
+    const r = this.#wire.get(reqId);
+    if (
+      !r ||
+      this.#reqs.get(r.key) !== r ||
+      r.conn !== conn ||
+      r.gen !== this.#conn(conn).generation
+    ) {
       return;
     }
     const sub = this.#subs.get(r.subId);
@@ -477,11 +553,7 @@ export class RelayWatcher {
         // Keep the checkpoint frozen and replay from it shortly.
         if (!r.failed) {
           r.failed = true;
-          r.retryTimer = setTimeout(
-            () => this.#retryReq(r),
-            this.#d.config.timing.reqTimeoutSeconds * 1000,
-          );
-          r.retryTimer.unref();
+          this.#scheduleRetry(r);
         }
       };
       try {
@@ -535,15 +607,14 @@ export class RelayWatcher {
       }
       return;
     }
-    const r = this.#reqs.get(reqId);
-    if (!r || r.conn !== conn || r.gen !== c.generation) {
+    const r = this.#wire.get(reqId);
+    if (!r || this.#reqs.get(r.key) !== r || r.conn !== conn || r.gen !== c.generation) {
       return;
     }
     clearTimeout(r.timer);
     r.eoseReceived = true;
-    this.#closedRetries.delete(reqId);
     void this.#chain(r.subId, () => {
-      if (this.#reqs.get(reqId) !== r) {
+      if (this.#reqs.get(r.key) !== r) {
         return;
       }
       // The checkpoint advances only after all preceding results have committed, and only
@@ -551,6 +622,7 @@ export class RelayWatcher {
       if (this.#mayAdvance(r)) {
         this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, r.sentAt);
         r.covered = true;
+        this.#closedRetries.delete(r.key);
       }
       r.eose = true;
       r.phase = "live";
@@ -567,8 +639,18 @@ export class RelayWatcher {
       }
       return;
     }
-    const r = this.#reqs.get(reqId);
-    if (!r || r.conn !== conn) {
+    const probe = this.#probes.find((p) => p.id === reqId && p.conn === conn);
+    if (probe) {
+      // Any CLOSED is an answer: the socket is alive (a gated relay answers the anonymous
+      // probe with `auth-required:`). It proves nothing about coverage, so no checkpoint moves.
+      this.#probes = this.#probes.filter((p) => p !== probe);
+      if (probe.gen === this.#conn(conn).generation) {
+        this.liveAt[conn] = Math.max(this.liveAt[conn], this.#d.now());
+      }
+      return;
+    }
+    const r = this.#wire.get(reqId);
+    if (!r || this.#reqs.get(r.key) !== r || r.conn !== conn) {
       return;
     }
     clearTimeout(r.timer);
@@ -580,11 +662,7 @@ export class RelayWatcher {
     });
     if (!auth) {
       // rate-limited:, error:, … : retry with backoff (auth-required waits for a new AUTH).
-      const n = this.#closedRetries.get(reqId) ?? 0;
-      this.#closedRetries.set(reqId, n + 1);
-      const delay = Math.min(600, this.#d.config.timing.reqTimeoutSeconds * 2 ** n);
-      r.retryTimer = setTimeout(() => this.#retryReq(r), delay * 1000);
-      r.retryTimer.unref();
+      this.#scheduleRetry(r);
     }
   }
 

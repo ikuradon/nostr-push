@@ -118,6 +118,26 @@ describe("schema migrations", () => {
     again.close();
   });
 
+  it("fills push_host for subscriptions written before it existed", () => {
+    const old = new DatabaseSync(path);
+    old.exec(PREVIOUS_SCHEMA);
+    old
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, p256dh, auth, vapid_key, status,
+           generation, created_at, expires_at, preferences, relays, token_hash)
+         VALUES ('s1', 'pk', 'https://Push.example.net:443?x=1', 'p', 'a', 'v', 'active', 1, 1, 2,
+           '{}', '{}', 'h')`,
+      )
+      .run();
+    old.close();
+    const store = new Store(path);
+    const row = store.db.prepare("SELECT push_host FROM subscriptions WHERE id = 's1'").get() as {
+      push_host: string;
+    };
+    expect(row.push_host).toBe("push.example.net");
+    store.close();
+  });
+
   it("creates the current schema on a new file", () => {
     const store = new Store(path);
     store.advanceCheckpoint("s1", "wss://relay.example.com/", "dm", "priv", 5);

@@ -1,6 +1,7 @@
 /** The injectable verifier (design §17): fetch verification, checkTappedEvent, bindSigner. */
 import { finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { verifyEvent as nostrToolsVerify } from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
 import {
   bindSigner,
@@ -214,6 +215,23 @@ describe("@nostr-push/sdk/verify", () => {
     expect(verifyEvent(note)).toBe(true);
     expect(verifyEvent({ ...note, sig: sign("x").sig })).toBe(false);
     expect(verifyEvent(null as unknown as NostrEvent)).toBe(false);
+  });
+});
+
+describe("a library's verifier (nostr-tools, which caches results on the event object)", () => {
+  it("is a Verifier; its cache never lets a tampered copy through", async () => {
+    const verify: Verifier = nostrToolsVerify;
+    expect(await verifyFetched({ event: note, relay: R1 }, {}, [R1], verify)).toEqual({
+      event: note,
+      relay: R1,
+    });
+    // A copy carrying the cache mark of a checked event, with another signature.
+    const marked = { ...note };
+    nostrToolsVerify(marked);
+    const badSig = Object.assign(marked, { sig: sign("x").sig });
+    expect(nostrToolsVerify(badSig)).toBe(true); // its own cache says so
+    expect(await verifyFetched({ event: badSig, relay: R1 }, {}, [R1], verify)).toBe(undefined);
+    createCorePush({ gateway: "https://push.example.com", verifier: nostrToolsVerify }).dispose();
   });
 });
 

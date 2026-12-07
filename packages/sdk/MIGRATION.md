@@ -83,3 +83,19 @@ resolved is refused before sending), `CallOptions` (`{ signal }` on every networ
 `timeoutMs` and `signal` client options, `reconcile({ pubkey, signal, vapidPublicKey })`,
 `retryRetiredDeletes(store, fetch, { signal, timeoutMs })`, `switchGateway({ signal, timeoutMs })`,
 and the re-exports `tapKey`, `TAP_TTL_SECONDS`, `NotificationRouting`.
+
+Additive, optional parameters (existing calls are unchanged):
+
+- `checkTappedEvent(routing, event, { fetchedFrom, approvedRelays, verify? })`: with `verify`
+  (a `Verifier`) the signature is checked by it and the result is a promise; without it the
+  call is synchronous and uses the built-in verifier as before.
+- `bindSigner(signer, account, activeAccount?, { verify? })`: signed events are checked with
+  `verify` (default: the built-in verifier).
+
+New entry points: `@nostr-push/sdk/verify` (`verifyEvent`, the built-in `Verifier`),
+`@nostr-push/sdk/manager` and `@nostr-push/sdk/manager/core` (the managed API, see the
+README), `@nostr-push/sdk/nostr-login` (`trackNostrLogin`). New in the main entry: `Verifier`,
+`checkTappedEventWith`, `bindSignerWith`, `tapTarget`, the fetch helpers (`EventFetcher`,
+`builtinFetcher`, `queryVerified`, `verifyFetched`, `normalizeRelays`, `nip65ReadRelays`,
+`nip11Url`, `confirmAttachedRelays`, `nip11Fetch`), and `ndkFetcher`, `nostrToolsFetcher`,
+`rxNostrFetcher` in the adapter entries.

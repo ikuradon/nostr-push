@@ -18,9 +18,21 @@ Adapters (separate entry points, optional peer dependencies):
 
 | Library | Import |
 | --- | --- |
-| NDK | `import { ndkSigner } from "@nostr-push/sdk/ndk"` — `ndkSigner(ndk.signer)` |
-| nostr-tools | `import { nostrToolsSigner } from "@nostr-push/sdk/nostr-tools"` — `nostrToolsSigner(secretKey)` |
-| rx-nostr | `import { rxNostrSigner } from "@nostr-push/sdk/rx-nostr"` — `rxNostrSigner(seckeySigner(sk))` |
+| NDK | `import { ndkSigner, ndkFetcher } from "@nostr-push/sdk/ndk"` — `ndkSigner(ndk.signer)`, `ndkFetcher(ndk)` (after `ndk.connect()`) |
+| nostr-tools | `import { nostrToolsSigner, nostrToolsFetcher } from "@nostr-push/sdk/nostr-tools"` — `nostrToolsSigner(secretKey)`, `nostrToolsFetcher(pool?)` |
+| rx-nostr | `import { rxNostrSigner, rxNostrFetcher } from "@nostr-push/sdk/rx-nostr"` — `rxNostrSigner(seckeySigner(sk))`, `rxNostrFetcher(rxNostr)` |
+| nostr-login | `import { trackNostrLogin } from "@nostr-push/sdk/nostr-login"` — signer presence for the manager (`presence: trackNostrLogin()`), from its `nlAuth` events; imports nothing |
+
+A fetcher (`EventFetcher`) only fetches: it queries the relays it is given and reports each
+candidate with the relay it came from. The SDK checks every candidate itself (relay asked,
+shape, recomputed id, filter, then the signature), so a library's own verification may be off.
+`builtinFetcher()` is a plain-WebSocket one (REQ / EOSE / CLOSE, a bounded number of sockets,
+no NIP-42 AUTH: a relay that requires it is skipped).
+
+**Signature verification** is injectable (`Verifier = (event) => boolean | Promise<boolean>`;
+anything but `true`, a throw or a rejection means invalid). `verifyEvent` from
+`@nostr-push/sdk/verify` is the built-in one; pass your library's to avoid bundling a second
+copy of the curve code. The SDK still recomputes the id and does every other check itself.
 
 What the client implements:
 
@@ -62,8 +74,10 @@ What the client implements:
   may open a login UI); `reconcile({ pubkey })` skips the signer when the app knows the
   account.
 - Cold taps: `tapIdFromHash(location.hash)`, `takeNotificationTap(store, id)`, then fetch the
-  event by `id` from approved relays and `checkTappedEvent(tap, event, {fetchedFrom,
-  approvedRelays})` before any in-app use. Warm taps arrive as a `nostr-push:click` message
+  event by `id` from approved relays (`queryVerified(fetcher, { ids: [id] }, relays,
+  { verify, timeoutMs, first: true })`) and `checkTappedEvent(tap, event, {fetchedFrom,
+  approvedRelays})` before any in-app use (with `verify` in the options it uses that verifier
+  and returns a promise; `tapTarget(event, category)` gives the event to open). Warm taps arrive as a `nostr-push:click` message
   with the full routing; the worker has already deleted the tap record, so do not call
   `takeNotificationTap` for them. `tapKey`, `TAP_TTL_SECONDS` and `NotificationRouting` are
   exported.
@@ -78,8 +92,9 @@ What the client implements:
 
 Helpers for code built on the client:
 
-- `bindSigner(signer, account, activeAccount?)` keeps an operation on one account: the key and
-  every signed event are checked (`SignerMismatchError`), and the signer's own errors become
+- `bindSigner(signer, account, activeAccount?, { verify? })` keeps an operation on one
+  account: the key and every signed event are checked (`SignerMismatchError`; signatures with
+  `verify`, default the built-in verifier), and the signer's own errors become
   `SignerUnavailableError`. `neverSigner(account)` is for background work: it answers
   `getPublicKey` and throws `NeedsSignerError` instead of signing, so nothing prompts.
 - `classifyError(error)` turns an error into `{ ok: false, reason, action, ... }` (type
@@ -144,9 +159,52 @@ if (!result.ok) showError(result.reason, result.action);
   records on first run.
 - Apps that load the manager lazily set `listen: { serviceWorkerMessages: false }` and forward
   messages that pass `isNostrPushMessage` (from `@nostr-push/sw/messages`) to
-  `push.handleMessage(data)`. Notification taps (routing a click to the event) come in a
-  later release; click messages are kept until then.
+  `push.handleMessage(data)`.
+- **Signatures** (NIP-98 events of the bound signer, fetched events) are checked with
+  `verifier`. `@nostr-push/sdk/manager` uses the built-in one unless you pass yours;
+  `@nostr-push/sdk/manager/core` is the same API with `verifier` required and no curve code in
+  its bundle:
+
+  ```ts
+  import { createNostrPush } from "@nostr-push/sdk/manager"; // built-in verifier
+  const push = createNostrPush({ gateway });
+
+  import { createNostrPush } from "@nostr-push/sdk/manager/core"; // your library's
+  import { verifyEvent } from "nostr-tools/pure";
+  const push = createNostrPush({ gateway, verifier: verifyEvent });
+  ```
+
+### Notification taps
+
+```ts
+push.onNotificationClick((click) => {
+  if (click.verified && click.forActiveAccount) router.go(`/e/${click.target?.id ?? click.verified.event.id}`);
+  else router.go("/notifications"); // generic: never trust click.category alone
+});
+```
+
+- **Cold** (the app was opened by the click, `#nostr-push-tap=<id>`): `start()` removes the
+  fragment first (`clearTapFragment`, default `history.replaceState`), then takes the stored
+  tap. With a router that must be ready first, set `listen: { coldTap: false }` and call
+  `push.handleColdTap()`. **Warm** (an open window): the Service Worker's click message.
+- Clicks wait for the first handler (at most 32) and are delivered once. The SDK never
+  navigates.
+- Only an `event` click of a public category is fetched; test, wake, activation, DM and other
+  clicks are delivered as they are. It waits for its account (`tapTimeouts.account`, default
+  10 s; else `failure: "otherAccount"`), then fetches by id from the **approved relays** only:
+  `relays` when the app gives it (an array or `(account) => relays`; authoritative, also when
+  `[]`), otherwise the account's NIP-65 read relays (newest verified `kind:10002`, looked up on
+  them and the gateway's `fallback_relays`, cached 24 h), its `extra` relays at the gateway
+  and, when its `attached` source is on, the gateway's attached relays whose NIP-11 document
+  names this gateway as `push_gateway`. Never the payload's relay hint; fallback relays are
+  never approved.
+- `click.verified` (`{ event, relay }`) and `click.target` are set only after every check and
+  `checkTappedEvent`. On `noRelays`, `notFound` or `invalid` the manager also emits `sync`
+  for the account (refresh its notifications). `fetcher` replaces the built-in WebSocket
+  fetcher (`ndkFetcher`, `nostrToolsFetcher`, `rxNostrFetcher`); `tapTimeouts.relays` and
+  `.fetch` (default 8 s each) bound the rest.
 
 Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 
-Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script.
+Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script,
+NIP-42 AUTH for fetching.

@@ -49,8 +49,11 @@ export interface Ctx {
   gatewayTarget(): string | undefined;
   /** The Service Worker's push manager (bounded wait for `ready`). */
   pushManager(): Promise<PushManagerLike>;
-  /** A client of `gw` (the gateway the operation started with) signing with `signer`. */
-  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient;
+  /**
+   * A client of `gw` (the gateway the operation started with) signing with `signer`. With
+   * `account`, every request is refused (`SignerMismatchError`) unless it is still active.
+   */
+  client(signer: Nip07Signer, gw: LoadedGateway, account?: string): NostrPushClient;
   /** The app's signer bound to `account` and bounded by `signTimeoutMs`; undefined if none. */
   boundSigner(account: string): Nip07Signer | undefined;
   /**

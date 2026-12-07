@@ -360,7 +360,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       dm: input.dm === undefined ? (a?.desired?.dm ?? false) : input.dm !== false,
     };
     const wire = wireOf(wanted, loaded, consent, false);
-    const client = ctx.client(signer, loaded);
+    const client = ctx.client(signer, loaded, account);
     let result: CreateResult;
     try {
       result = await client.create({
@@ -494,7 +494,7 @@ export const applyEdit = async (
   const consent = consentGateway !== undefined || consentFor(a, loaded.origin);
   let settings: Settings;
   try {
-    settings = await ctx.client(signer, loaded).modify(live.sub, (cur) => {
+    settings = await ctx.client(signer, loaded, account).modify(live.sub, (cur) => {
       const merged = mergeFields(cur, wanted, pendingFields);
       const wire = wireOf(merged, loaded, consent, cur.preferences.categories.includes("dm"));
       return categoryChange(cur, wire.categories);
@@ -531,7 +531,7 @@ const alreadyOn = async (
   subscription: PushSubscriptionJson,
   input: EnableInput,
 ): Promise<Outcome<PushSettings>> => {
-  const client = ctx.client(signer, gw);
+  const client = ctx.client(signer, gw, account);
   // Explicit input first: it is recorded (desired + pending (a)) before anything can fail.
   const change = enableEdit(input);
   let edited: Outcome<PushSettings | null> | undefined;
@@ -714,7 +714,7 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
     }
     let settings: Settings;
     try {
-      settings = await ctx.client(signer, on.gw).read(on.record.sub);
+      settings = await ctx.client(signer, on.gw, account).read(on.record.sub);
     } catch (e) {
       return flagRepair(ctx, account, epoch, e);
     }
@@ -790,7 +790,7 @@ export const withClient = async <T>(
         }),
     };
     try {
-      return ok(await fn(ctx.client(signer, gw), low));
+      return ok(await fn(ctx.client(signer, gw, account), low));
     } catch (e) {
       return classifyError(e);
     }

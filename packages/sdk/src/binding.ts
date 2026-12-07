@@ -46,10 +46,11 @@ const plainEvent = (e: NostrEvent): NostrEvent => ({
 /**
  * `signer` bound to `account`: `getPublicKey` must answer `account`, and every signed event
  * must be a valid event (id and signature) of `account`, else `SignerMismatchError`. With
- * `activeAccount` (the account logged in now), it must still be `account` before and after
- * signing. Errors of the signer itself become `SignerUnavailableError`. `nip44` has only
- * `encrypt`, and only if `signer` has it. `opts.verify` replaces the built-in signature check
- * (design §17); the id is still recomputed by the SDK.
+ * `activeAccount` (the account logged in now), it must still be `account` before signing,
+ * after signing and after the (possibly asynchronous) verification. Errors of the signer
+ * itself become `SignerUnavailableError`. `nip44` has only `encrypt`, and only if `signer`
+ * has it. `opts.verify` replaces the built-in signature check (design §17); the id is still
+ * recomputed by the SDK.
  */
 export const bindSigner = (
   signer: Nip07Signer,
@@ -98,6 +99,8 @@ export const bindSignerWith = (
       if (event?.pubkey !== account || !(await checkEvent(verify, event))) {
         throw new SignerMismatchError(account, event?.pubkey ?? "");
       }
+      // The verifier may be asynchronous: the account can have changed meanwhile.
+      checkActive();
       return event;
     },
     ...(nip44

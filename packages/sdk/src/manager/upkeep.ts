@@ -371,7 +371,7 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     if (ctx.platform.notification?.permission !== "granted") {
       return fail("permissionDenied");
     }
-    const client = ctx.client(signer, gw);
+    const client = ctx.client(signer, gw, account);
     const resubscribe = async (): Promise<PushSubscriptionJson | FailOutcome> => {
       if (!opts.allowSubscribe) {
         return fail("needsUserGesture", { detail: "resubscribe" });

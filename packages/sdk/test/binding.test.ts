@@ -107,6 +107,24 @@ describe("bindSigner", () => {
     await expect(s.signEvent(template)).rejects.toBeInstanceOf(SignerMismatchError);
   });
 
+  it("gate G3: refuses an event whose asynchronous verification ended after an account change", async () => {
+    let active: string | null = A;
+    const pending: ((v: boolean) => void)[] = [];
+    const s = bindSigner(keySigner(keyA), A, () => active, {
+      verify: () => new Promise<boolean>((r) => pending.push(r)),
+    });
+    for (const next of [B, null]) {
+      active = A;
+      const p = s.signEvent(template);
+      while (pending.length === 0) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      active = next;
+      pending.shift()?.(true);
+      await expect(p).rejects.toBeInstanceOf(SignerMismatchError);
+    }
+  });
+
   it("treats a failing activeAccount callback as no active account", async () => {
     const sign = vi.fn(keySigner(keyA).signEvent);
     const s = bindSigner({ getPublicKey: async () => A, signEvent: sign }, A, () => {

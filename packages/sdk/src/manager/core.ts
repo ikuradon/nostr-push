@@ -407,21 +407,35 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return this.#pm;
   }
 
-  /** Requests of `gw`'s operation clients get its loaded metadata without another round trip. */
-  #opFetch(gw: LoadedGateway): typeof fetch {
-    const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
-    return (input, init) =>
-      (init?.method ?? "GET") === "GET" && String(input) === wellKnown
-        ? Promise.resolve(new Response(JSON.stringify(gw.meta)))
-        : this.platform.fetch(input, init);
+  /** Throws `SignerMismatchError` unless `account` is the active account. */
+  #active(account: string): void {
+    if (this.#account !== account) {
+      throw new SignerMismatchError(account, this.#account ?? "");
+    }
   }
 
-  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient {
+  /**
+   * Requests of `gw`'s operation clients get its loaded metadata without another round trip.
+   * With `account`, nothing is sent once another account is active (design §4).
+   */
+  #opFetch(gw: LoadedGateway, account?: string): typeof fetch {
+    const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
+    return async (input, init) => {
+      if (account !== undefined) {
+        this.#active(account);
+      }
+      return (init?.method ?? "GET") === "GET" && String(input) === wellKnown
+        ? new Response(JSON.stringify(gw.meta))
+        : this.platform.fetch(input, init);
+    };
+  }
+
+  client(signer: Nip07Signer, gw: LoadedGateway, account?: string): NostrPushClient {
     return new NostrPushClient({
       gateway: gw.origin,
       store: this.store(),
       signer,
-      fetch: this.#opFetch(gw),
+      fetch: this.#opFetch(gw, account),
       now: () => Math.floor(this.now() / 1000),
     });
   }
@@ -484,9 +498,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     }
     return {
       getPublicKey: async () => {
-        if (this.#account !== account) {
-          throw new SignerMismatchError(account, this.#account ?? "");
-        }
+        this.#active(account);
         return account;
       },
       signEvent: (t) => bound.signEvent(t),

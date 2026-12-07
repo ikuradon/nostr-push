@@ -15,6 +15,7 @@ import { nostrToolsFetcher } from "../src/adapters/nostr-tools.ts";
 import { rxNostrFetcher } from "../src/adapters/rx-nostr.ts";
 import { type EventFetcher, type FetchCandidate, queryVerified } from "../src/index.ts";
 import { FakeRelays } from "../src/testing/fake-relays.ts";
+import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";
 const R2 = "wss://relay.two.example/";
@@ -132,6 +133,7 @@ describe.each(libs)("$name fetcher", ({ make, closeAfterEose }) => {
     const { fetcher, dispose } = await make(net);
     try {
       const out = await queryVerified(fetcher, { ids: [note.id] }, [R1, R2], {
+        verify: verifyEvent,
         timeoutMs: 3000,
         first: true,
       });
@@ -149,6 +151,7 @@ describe.each(libs)("$name fetcher", ({ make, closeAfterEose }) => {
     const { fetcher, dispose } = await make(net);
     try {
       const out = await queryVerified(fetcher, { ids: [note.id] }, [R1, R2], {
+        verify: verifyEvent,
         timeoutMs: 3000,
         first: true,
       });
@@ -162,7 +165,10 @@ describe.each(libs)("$name fetcher", ({ make, closeAfterEose }) => {
     const net = new FakeRelays().set(R1, { events: [forged] }).set(R2, { events: [forged] });
     const { fetcher, dispose } = await make(net);
     try {
-      const out = await queryVerified(fetcher, { ids: [note.id] }, [R1, R2], { timeoutMs: 3000 });
+      const out = await queryVerified(fetcher, { ids: [note.id] }, [R1, R2], {
+        verify: verifyEvent,
+        timeoutMs: 3000,
+      });
       expect(out).toEqual([]);
     } finally {
       dispose?.();

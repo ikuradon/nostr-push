@@ -14,6 +14,7 @@ import {
   tapTarget,
   verifyFetched,
 } from "../src/index.ts";
+import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";
 const R2 = "wss://relay.two.example/";
@@ -62,59 +63,79 @@ const listFetcher = (
   return { fetcher, calls };
 };
 
-describe("verifyFetched", () => {
-  it("accepts a valid event from an asked relay and returns a normalised relay and a copy", () => {
+describe("verifyFetched", async () => {
+  it("accepts a valid event from an asked relay and returns a normalised relay and a copy", async () => {
     const candidate = { event: structuredClone(note), relay: "WSS://Relay.One.Example:443" };
-    const v = verifyFetched(candidate, byId, [R1]);
+    const v = await verifyFetched(candidate, byId, [R1], verifyEvent);
     expect(v).toEqual({ event: note, relay: R1 });
     (candidate.event as NostrEvent).content = "changed later";
     (candidate.event as NostrEvent).tags[0]?.push("x");
     expect(v?.event).toEqual(note);
   });
 
-  it("rejects a forged signature", () => {
+  it("rejects a forged signature", async () => {
     const other = sign({ content: "other" });
-    expect(verifyFetched({ event: { ...note, sig: other.sig }, relay: R1 }, byId, [R1])).toBe(
-      undefined,
-    );
+    expect(
+      await verifyFetched(
+        { event: { ...note, sig: other.sig }, relay: R1 },
+        byId,
+        [R1],
+        verifyEvent,
+      ),
+    ).toBe(undefined);
   });
 
-  it("rejects a wrong id (hash of another event)", () => {
+  it("rejects a wrong id (hash of another event)", async () => {
     const other = sign({ content: "other" });
     const forged = { ...note, id: other.id };
-    expect(verifyFetched({ event: forged, relay: R1 }, { ids: [other.id] }, [R1])).toBe(undefined);
+    expect(
+      await verifyFetched({ event: forged, relay: R1 }, { ids: [other.id] }, [R1], verifyEvent),
+    ).toBe(undefined);
   });
 
-  it("rejects mutated content, tags, kind or created_at", () => {
+  it("rejects mutated content, tags, kind or created_at", async () => {
     for (const change of [
       { content: "mutated" },
       { tags: [["p", TEST_PUBKEYS.alice]] },
       { kind: 7 },
       { created_at: note.created_at + 1 },
     ]) {
-      expect(verifyFetched({ event: { ...note, ...change }, relay: R1 }, byId, [R1])).toBe(
-        undefined,
-      );
+      expect(
+        await verifyFetched({ event: { ...note, ...change }, relay: R1 }, byId, [R1], verifyEvent),
+      ).toBe(undefined);
     }
   });
 
-  it("rejects a kind:10002 by another pubkey (authors filter)", () => {
+  it("rejects a kind:10002 by another pubkey (authors filter)", async () => {
     const list = sign({ kind: KIND.relayList, tags: [["r", R1]] }, TEST_SECRET_KEYS.bob);
     const filter = { kinds: [KIND.relayList], authors: [TEST_PUBKEYS.alice] };
-    expect(verifyFetched({ event: list, relay: R1 }, filter, [R1])).toBe(undefined);
+    expect(await verifyFetched({ event: list, relay: R1 }, filter, [R1], verifyEvent)).toBe(
+      undefined,
+    );
     const own = sign({ kind: KIND.relayList, tags: [["r", R1]] }, TEST_SECRET_KEYS.alice);
-    expect(verifyFetched({ event: own, relay: R1 }, filter, [R1])?.event).toEqual(own);
-    expect(verifyFetched({ event: own, relay: R1 }, { kinds: [1] }, [R1])).toBe(undefined);
+    expect(
+      (await verifyFetched({ event: own, relay: R1 }, filter, [R1], verifyEvent))?.event,
+    ).toEqual(own);
+    expect(await verifyFetched({ event: own, relay: R1 }, { kinds: [1] }, [R1], verifyEvent)).toBe(
+      undefined,
+    );
   });
 
-  it("rejects a relay that was not asked", () => {
-    expect(verifyFetched({ event: note, relay: R2 }, byId, [R1])).toBe(undefined);
+  it("rejects a relay that was not asked", async () => {
+    expect(await verifyFetched({ event: note, relay: R2 }, byId, [R1], verifyEvent)).toBe(
+      undefined,
+    );
   });
 
-  it("compares relays normalised: equal variants pass, different paths/ports/schemes do not", () => {
+  it("compares relays normalised: equal variants pass, different paths/ports/schemes do not", async () => {
     for (const same of ["wss://relay.one.example", "wss://RELAY.one.example:443/", R1]) {
       expect(
-        verifyFetched({ event: note, relay: same }, byId, ["wss://relay.one.example"]),
+        await verifyFetched(
+          { event: note, relay: same },
+          byId,
+          ["wss://relay.one.example"],
+          verifyEvent,
+        ),
       ).toEqual({
         event: note,
         relay: R1,
@@ -127,11 +148,13 @@ describe("verifyFetched", () => {
       "https://relay.one.example/",
       "wss://relay.one.example/?x=1",
     ]) {
-      expect(verifyFetched({ event: note, relay: other }, byId, [R1])).toBe(undefined);
+      expect(await verifyFetched({ event: note, relay: other }, byId, [R1], verifyEvent)).toBe(
+        undefined,
+      );
     }
   });
 
-  it("rejects malformed candidates", () => {
+  it("rejects malformed candidates", async () => {
     for (const c of [
       null,
       undefined,
@@ -143,7 +166,7 @@ describe("verifyFetched", () => {
       { event: { ...note, tags: [[1]] }, relay: R1 },
       { event: JSON.stringify(note), relay: R1 },
     ]) {
-      expect(verifyFetched(c, {}, [R1])).toBe(undefined);
+      expect(await verifyFetched(c, {}, [R1], verifyEvent)).toBe(undefined);
     }
   });
 });
@@ -152,6 +175,7 @@ describe("queryVerified", () => {
   it("asks only the normalised, deduplicated relays with a copy of the filter", async () => {
     const { fetcher, calls } = listFetcher([]);
     await queryVerified(fetcher, byId, ["wss://relay.one.example", R1, "bad", R2], {
+      verify: verifyEvent,
       timeoutMs: 1000,
     });
     expect(calls[0]?.relays).toEqual([R1, R2]);
@@ -161,7 +185,9 @@ describe("queryVerified", () => {
 
   it("does not call the fetcher without relays", async () => {
     const { fetcher, calls } = listFetcher([{ event: note, relay: R1 }]);
-    expect(await queryVerified(fetcher, byId, ["bad"], { timeoutMs: 1000 })).toEqual([]);
+    expect(
+      await queryVerified(fetcher, byId, ["bad"], { verify: verifyEvent, timeoutMs: 1000 }),
+    ).toEqual([]);
     expect(calls).toHaveLength(0);
   });
 
@@ -171,9 +197,9 @@ describe("queryVerified", () => {
       { event: note, relay: R2 },
       { event: note, relay: R1 },
     ]);
-    expect(await queryVerified(fetcher, byId, [R1, R2], { timeoutMs: 1000 })).toEqual([
-      { event: note, relay: R1 },
-    ]);
+    expect(
+      await queryVerified(fetcher, byId, [R1, R2], { verify: verifyEvent, timeoutMs: 1000 }),
+    ).toEqual([{ event: note, relay: R1 }]);
   });
 
   it("a bad candidate before a good one: the good one wins and the search continues", async () => {
@@ -183,9 +209,13 @@ describe("queryVerified", () => {
       { event: note, relay: "wss://foreign.example/" },
       { event: note, relay: R2 },
     ]);
-    expect(await queryVerified(fetcher, byId, [R1, R2], { timeoutMs: 1000, first: true })).toEqual([
-      { event: note, relay: R2 },
-    ]);
+    expect(
+      await queryVerified(fetcher, byId, [R1, R2], {
+        verify: verifyEvent,
+        timeoutMs: 1000,
+        first: true,
+      }),
+    ).toEqual([{ event: note, relay: R2 }]);
   });
 
   it("first: stops at the first valid event and aborts the fetcher", async () => {
@@ -194,7 +224,11 @@ describe("queryVerified", () => {
       { event: note, relay: R1 },
       { event: later, relay: R1 },
     ]);
-    const out = await queryVerified(fetcher, {}, [R1], { timeoutMs: 1000, first: true });
+    const out = await queryVerified(fetcher, {}, [R1], {
+      verify: verifyEvent,
+      timeoutMs: 1000,
+      first: true,
+    });
     expect(out).toEqual([{ event: note, relay: R1 }]);
     expect(calls[0]?.signal.aborted).toBe(true);
   });
@@ -203,7 +237,7 @@ describe("queryVerified", () => {
     vi.useFakeTimers();
     try {
       const { fetcher, calls } = listFetcher([{ event: note, relay: R1 }], { ignoreAbort: true });
-      const p = queryVerified(fetcher, {}, [R1], { timeoutMs: 500 });
+      const p = queryVerified(fetcher, {}, [R1], { verify: verifyEvent, timeoutMs: 500 });
       await vi.advanceTimersByTimeAsync(500);
       expect(await p).toEqual([{ event: note, relay: R1 }]);
       expect(calls[0]?.signal.aborted).toBe(true);
@@ -218,7 +252,9 @@ describe("queryVerified", () => {
         throw new Error("no");
       },
     };
-    expect(await queryVerified(throwing, {}, [R1], { timeoutMs: 1000 })).toEqual([]);
+    expect(
+      await queryVerified(throwing, {}, [R1], { verify: verifyEvent, timeoutMs: 1000 }),
+    ).toEqual([]);
     const { fetcher } = listFetcher(
       [
         { event: note, relay: R1 },
@@ -226,9 +262,9 @@ describe("queryVerified", () => {
       ],
       { throwAt: 1 },
     );
-    expect(await queryVerified(fetcher, {}, [R1], { timeoutMs: 1000 })).toEqual([
-      { event: note, relay: R1 },
-    ]);
+    expect(
+      await queryVerified(fetcher, {}, [R1], { verify: verifyEvent, timeoutMs: 1000 }),
+    ).toEqual([{ event: note, relay: R1 }]);
   });
 
   it("an endless synchronous fetcher is bounded", async () => {
@@ -239,13 +275,19 @@ describe("queryVerified", () => {
         }),
       }),
     };
-    expect(await queryVerified(endless, {}, [R1], { timeoutMs: 60_000 })).toEqual([]);
+    expect(
+      await queryVerified(endless, {}, [R1], { verify: verifyEvent, timeoutMs: 60_000 }),
+    ).toEqual([]);
   });
 
   it("stops when the caller's signal aborts", async () => {
     const ctl = new AbortController();
     const { fetcher } = listFetcher([{ event: note, relay: R1 }], { delayMs: 50 });
-    const p = queryVerified(fetcher, {}, [R1], { timeoutMs: 10_000, signal: ctl.signal });
+    const p = queryVerified(fetcher, {}, [R1], {
+      verify: verifyEvent,
+      timeoutMs: 10_000,
+      signal: ctl.signal,
+    });
     ctl.abort();
     expect(await p).toEqual([]);
   });

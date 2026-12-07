@@ -4,6 +4,7 @@ import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { builtinFetcher, type FetchCandidate, queryVerified } from "../src/index.ts";
 import { FakeRelays } from "../src/testing/fake-relays.ts";
+import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";
 const R2 = "wss://relay.two.example/";
@@ -210,6 +211,7 @@ describe("built-in fetcher", () => {
       { ids: [note.id] },
       [R1, R2],
       {
+        verify: verifyEvent,
         timeoutMs: 1000,
         first: true,
       },

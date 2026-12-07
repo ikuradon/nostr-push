@@ -3,13 +3,8 @@
  * verification every candidate goes through whatever the fetcher, NIP-65 read relays and the
  * NIP-11 back-link check of attached relays (NIP-WP "Discovery").
  */
-import {
-  isEventShape,
-  KIND,
-  type NostrEvent,
-  tryNormalizeRelayUrl,
-  verifyEvent,
-} from "@nostr-push/protocol";
+import { isEventShape, KIND, type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
+import { checkEvent, type Verifier } from "./verifier.ts";
 
 /** The only filter fields the SDK sends. */
 export interface FetchFilter {
@@ -60,14 +55,16 @@ const matches = (f: FetchFilter, e: NostrEvent): boolean =>
 
 /**
  * Checks one candidate: its relay (normalised) is one of `asked`, the event has the NIP-01
- * shape, matches `filter`, and its id and signature verify. Returns a copy of the event (later
- * changes to the candidate object cannot reach it), or `undefined`.
+ * shape and matches `filter`, its id is recomputed, and `verify` accepts its signature.
+ * Returns a copy of the event (later changes to the candidate object cannot reach it), or
+ * `undefined`. Never throws.
  */
-export const verifyFetched = (
+export const verifyFetched = async (
   candidate: unknown,
   filter: FetchFilter,
   asked: readonly string[],
-): FetchedEvent | undefined => {
+  verify: Verifier,
+): Promise<FetchedEvent | undefined> => {
   if (typeof candidate !== "object" || candidate === null) {
     return undefined;
   }
@@ -85,23 +82,26 @@ export const verifyFetched = (
     content: e.content,
     sig: e.sig,
   };
-  return matches(filter, event) && verifyEvent(event) ? { event, relay: from } : undefined;
+  return matches(filter, event) && (await checkEvent(verify, event))
+    ? { event, relay: from }
+    : undefined;
 };
 
 /** At most this many candidates are looked at per query (a fetcher that never ends). */
 const MAX_CANDIDATES = 1000;
 
 /**
- * Queries `fetcher` and returns the verified events, deduplicated by id in arrival order
- * (an invalid candidate is dropped and the search continues). With `first`, stops at the first
- * valid one. Always ends: after `timeoutMs`, when `signal` aborts, when the fetcher ends or
- * throws (what was verified until then is kept). The fetcher's signal is aborted at the end.
+ * Queries `fetcher` and returns the events that pass `verifyFetched` (with `opts.verify`),
+ * deduplicated by id in arrival order (an invalid candidate is dropped and the search
+ * continues). With `first`, stops at the first valid one. Always ends: after `timeoutMs`
+ * (also while the fetcher or the verifier hangs), when `signal` aborts, when the fetcher ends
+ * or throws (what was verified until then is kept). The fetcher's signal is aborted at the end.
  */
 export const queryVerified = async (
   fetcher: EventFetcher,
   filter: FetchFilter,
   relays: readonly string[],
-  opts: { timeoutMs: number; first?: boolean; signal?: AbortSignal },
+  opts: { timeoutMs: number; verify: Verifier; first?: boolean; signal?: AbortSignal },
 ): Promise<FetchedEvent[]> => {
   const asked = normalizeRelays(relays);
   const out: FetchedEvent[] = [];
@@ -130,7 +130,7 @@ export const queryVerified = async (
       }
       const v = seen.has((r.value?.event as { id?: unknown } | undefined)?.id as string)
         ? undefined
-        : verifyFetched(r.value, filter, asked);
+        : await Promise.race([verifyFetched(r.value, filter, asked, opts.verify), stopped]);
       if (v) {
         seen.add(v.event.id);
         out.push(v);

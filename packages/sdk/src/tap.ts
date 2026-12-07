@@ -16,6 +16,7 @@ import {
   TAP_TTL_SECONDS,
   tapKey,
 } from "@nostr-push/sw/store";
+import { checkEvent, type Verifier } from "./verifier.ts";
 
 export const TAP_FRAGMENT_PARAM = "nostr-push-tap";
 
@@ -49,39 +50,92 @@ export const takeNotificationTap = async (
 };
 
 export type TapCheckFailure = "relay" | "id" | "signature" | "recipient" | "kind" | "category";
+export type TapCheckResult = { ok: true } | { ok: false; reason: TapCheckFailure };
+
+type TapRouting = Pick<NotificationRouting, "id" | "to" | "kind" | "category">;
+interface TapCheckOptions {
+  fetchedFrom: string;
+  approvedRelays: readonly string[];
+}
+
+/** The checks around the signature: relay and id before it, recipient, kind, category after. */
+const tapChecks = (
+  routing: TapRouting,
+  event: NostrEvent,
+  opts: TapCheckOptions,
+): [TapCheckFailure | undefined, () => TapCheckFailure | undefined] => {
+  const from = tryNormalizeRelayUrl(opts.fetchedFrom);
+  const before =
+    !from || !opts.approvedRelays.some((r) => tryNormalizeRelayUrl(r) === from)
+      ? "relay"
+      : !routing.id || event.id !== routing.id
+        ? "id"
+        : undefined;
+  const after = (): TapCheckFailure | undefined =>
+    !routing.to || !event.tags.some((t) => t[0] === "p" && t[1] === routing.to)
+      ? "recipient"
+      : routing.kind !== undefined && routing.kind !== event.kind
+        ? "kind"
+        : !routing.category || !kindMatchesCategory(event.kind, routing.category)
+          ? "category"
+          : undefined;
+  return [before, after];
+};
+
+const result = (reason: TapCheckFailure | undefined): TapCheckResult =>
+  reason ? { ok: false, reason } : { ok: true };
+
+/**
+ * `checkTappedEvent` with an injected verifier (always asynchronous; the id is recomputed
+ * by the SDK, `verify` checks the signature). Uses no curve code itself.
+ */
+export const checkTappedEventWith = async (
+  routing: TapRouting,
+  event: NostrEvent,
+  opts: TapCheckOptions,
+  verify: Verifier,
+): Promise<TapCheckResult> => {
+  const [before, after] = tapChecks(routing, event, opts);
+  if (before) {
+    return result(before);
+  }
+  return result((await checkEvent(verify, event)) ? after() : "signature");
+};
 
 /**
  * Checks a fetched event against the tapped notification: fetched from an approved relay
  * (`relay` in routing is only a hint), same id, valid signature, a `p` tag for `to`, the
  * notified kind, and a kind that belongs to `category` (`reply` and `mention` are one class).
- * On failure show generic text and sync notifications for `to`.
+ * On failure show generic text and sync notifications for `to`. Without `verify` the
+ * built-in verifier is used and the result is immediate; with `verify` (design §17) the
+ * result is a promise.
  */
-export const checkTappedEvent = (
-  routing: Pick<NotificationRouting, "id" | "to" | "kind" | "category">,
+export function checkTappedEvent(
+  routing: TapRouting,
   event: NostrEvent,
-  opts: { fetchedFrom: string; approvedRelays: readonly string[] },
-): { ok: true } | { ok: false; reason: TapCheckFailure } => {
-  const from = tryNormalizeRelayUrl(opts.fetchedFrom);
-  if (!from || !opts.approvedRelays.some((r) => tryNormalizeRelayUrl(r) === from)) {
-    return { ok: false, reason: "relay" };
+  opts: TapCheckOptions & { verify?: undefined },
+): TapCheckResult;
+export function checkTappedEvent(
+  routing: TapRouting,
+  event: NostrEvent,
+  opts: TapCheckOptions & { verify: Verifier },
+): Promise<TapCheckResult>;
+export function checkTappedEvent(
+  routing: TapRouting,
+  event: NostrEvent,
+  opts: TapCheckOptions & { verify?: Verifier | undefined },
+): TapCheckResult | Promise<TapCheckResult>;
+export function checkTappedEvent(
+  routing: TapRouting,
+  event: NostrEvent,
+  opts: TapCheckOptions & { verify?: Verifier | undefined },
+): TapCheckResult | Promise<TapCheckResult> {
+  if (opts.verify) {
+    return checkTappedEventWith(routing, event, opts, opts.verify);
   }
-  if (!routing.id || event.id !== routing.id) {
-    return { ok: false, reason: "id" };
-  }
-  if (!verifyEvent(event)) {
-    return { ok: false, reason: "signature" };
-  }
-  if (!routing.to || !event.tags.some((t) => t[0] === "p" && t[1] === routing.to)) {
-    return { ok: false, reason: "recipient" };
-  }
-  if (routing.kind !== undefined && routing.kind !== event.kind) {
-    return { ok: false, reason: "kind" };
-  }
-  if (!routing.category || !kindMatchesCategory(event.kind, routing.category)) {
-    return { ok: false, reason: "category" };
-  }
-  return { ok: true };
-};
+  const [before, after] = tapChecks(routing, event, opts);
+  return result(before ?? (verifyEvent(event) ? after() : "signature"));
+}
 
 /** What a checked tapped event leads to: the event itself, or the event it refers to. */
 export interface TapTarget {

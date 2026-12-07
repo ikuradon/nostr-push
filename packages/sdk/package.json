@@ -35,6 +35,11 @@
       "@nostr-push/source": "./src/adapters/rx-nostr.ts",
       "types": "./dist/adapters/rx-nostr.d.ts",
       "default": "./dist/adapters/rx-nostr.js"
+    },
+    "./verify": {
+      "@nostr-push/source": "./src/verify.ts",
+      "types": "./dist/verify.d.ts",
+      "default": "./dist/verify.js"
     }
   },
   "files": [

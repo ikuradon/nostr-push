@@ -18,7 +18,7 @@ import {
   tagValues,
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "./config.ts";
-import type { Store, SubscriptionRow } from "./db.ts";
+import type { ConnRole, Store, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
@@ -35,19 +35,25 @@ export interface IntakeContext {
   /**
    * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
    * after a failed commit on the REQ, which keeps the checkpoint frozen. A function is
-   * evaluated inside the commit transaction (the REQ may have been closed or replaced while
-   * the event waited on the read policy).
+   * evaluated inside the commit transaction (the REQ may have been closed or replaced, or the
+   * relay may have challenged, while the event waited on the read policy) and names the
+   * checkpoint role to advance (`priv` or `priv-u` on the privileged connection).
    */
-  primary: boolean | (() => boolean);
+  primary: boolean | (() => ConnRole | false);
   phase: Phase;
   /** Frozen checkpoint T during catch-up. */
   checkpoint: number | undefined;
   receivedAt: number;
 }
 
-/** A live event that may advance its REQ's checkpoint, decided at commit time. */
-const advances = (ctx: IntakeContext): boolean =>
-  ctx.phase === "live" && (typeof ctx.primary === "function" ? ctx.primary() : ctx.primary);
+/** The checkpoint a live event advances, if any, decided at commit time. */
+const advances = (ctx: IntakeContext): ConnRole | false => {
+  if (ctx.phase !== "live") {
+    return false;
+  }
+  const p = typeof ctx.primary === "function" ? ctx.primary() : ctx.primary;
+  return p === true ? ctx.conn : p;
+};
 
 export type Outcome =
   | "duplicate"
@@ -110,8 +116,9 @@ export class Intake {
     const { store } = this.#d;
     store.tx(() => {
       store.markSeen(ctx.sub.id, eventId, ctx.receivedAt);
-      if (advances(ctx)) {
-        store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, ctx.conn, ctx.receivedAt);
+      const role = advances(ctx);
+      if (role) {
+        store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, role, ctx.receivedAt);
       }
     });
   }
@@ -188,8 +195,9 @@ export class Intake {
           // Drops after a disconnection are reported as a gap.
           store.setGap(sub.id, Math.min(event.created_at, T - M), ctx.receivedAt);
         }
-        if (advances(ctx)) {
-          store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.conn, ctx.receivedAt);
+        const role = advances(ctx);
+        if (role) {
+          store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, ctx.receivedAt);
         }
       });
       return "stale";
@@ -293,8 +301,9 @@ export class Intake {
         return "expired";
       }
       store.markSeen(sub.id, eventId, now);
-      if (advances(ctx)) {
-        store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.conn, now);
+      const role = advances(ctx);
+      if (role) {
+        store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, now);
       }
       const storm = store.getStorm(sub.id);
       const inWindow = storm !== undefined && now < storm.window_start + burstWindowSeconds;

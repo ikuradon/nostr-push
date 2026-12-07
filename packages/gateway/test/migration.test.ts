@@ -98,6 +98,14 @@ describe("schema migrations", () => {
     );
     ins.run("s1", "wss://relay.example.com/", "public", 1000);
     ins.run("s1", "wss://relay.example.com/", "dm", 2000);
+    old
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, p256dh, auth, vapid_key, status,
+           generation, created_at, expires_at, preferences, relays, token_hash)
+         VALUES ('s1', 'pk', 'https://push.example.net/x', 'p', 'a', 'v', 'active', 1, 1, 2,
+           '{}', '{}', 'h')`,
+      )
+      .run();
     old.close();
 
     const store = new Store(path);
@@ -138,10 +146,27 @@ describe("schema migrations", () => {
     store.close();
   });
 
-  it("creates the current schema on a new file", () => {
+  it("creates the current schema on a new file, writing checkpoints only for subscriptions", () => {
     const store = new Store(path);
-    store.advanceCheckpoint("s1", "wss://relay.example.com/", "dm", "priv", 5);
-    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "dm", "priv")).toBe(5);
+    const relay = "wss://relay.example.com/";
+    // No such subscription (deleted, say): nothing is recorded.
+    store.advanceCheckpoint("s1", relay, "dm", "priv", 5);
+    store.initCheckpoint("s1", relay, "dm", "priv-b", 5);
+    expect(store.allCheckpoints()).toHaveLength(0);
+    store.db
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, push_host, p256dh, auth, vapid_key,
+           status, generation, created_at, expires_at, preferences, relays, token_hash)
+         VALUES ('s1', 'pk', 'https://push.example.net/x', 'push.example.net', 'p', 'a', 'v',
+           'active', 1, 1, 2, '{}', '{}', 'h')`,
+      )
+      .run();
+    store.advanceCheckpoint("s1", relay, "dm", "priv", 5);
+    expect(store.getCheckpoint("s1", relay, "dm", "priv")).toBe(5);
+    // The baseline boundary is kept from the first write.
+    store.initCheckpoint("s1", relay, "dm", "priv-b", 7);
+    store.initCheckpoint("s1", relay, "dm", "priv-b", 9);
+    expect(store.getCheckpoint("s1", relay, "dm", "priv-b")).toBe(7);
     store.close();
   });
 });

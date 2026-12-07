@@ -5,7 +5,19 @@
  * (subscription, filter group, connection), each with its own durable checkpoint; baseline,
  * frozen-checkpoint catch-up, live events, liveness probes with deadlines (a probe that gets
  * no EOSE in time forces a reconnect), and per-group diagnostic states computed from every
- * REQ the group needs.
+ * REQs the group needs.
+ *
+ * NIP-42 follows rx-nostr (penpenpng/rx-nostr, MIT; see `connection.ts`): privileged REQs
+ * go out at once, a challenge may come at any time, and every privileged REQ is sent again
+ * after the AUTH's `OK`. What a privileged REQ proves depends on the socket when it was
+ * sent and when its results commit, and goes to separate durable checkpoints, so no rollback
+ * is needed and nothing depends on which socket recorded what:
+ * - sent and committed while authenticated with no challenge pending: `priv` (verified);
+ * - sent and committed on a socket that never challenged: `priv-u` (unverified, NIP-WP);
+ * - anything else (a challenge pending, failed, or answered after the REQ): nothing.
+ * The first privileged REQ also records its send time (`priv-b`): a REQ with no `priv`
+ * checkpoint replays from there once authenticated, so a late challenge loses nothing that
+ * can be dated.
  */
 import {
   CATEGORY_KINDS,
@@ -13,11 +25,12 @@ import {
   DM_KINDS,
   type FilterGroup,
   finalizeEvent,
+  KIND,
   type NostrEvent,
   verifyEvent,
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
-import type { Store, SubscriptionRow } from "../db.ts";
+import type { ConnRole, Store, SubscriptionRow } from "../db.ts";
 import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
@@ -39,6 +52,19 @@ interface ReqState {
   kinds: number[];
   /** Connection generation the REQ was sent on. */
   gen: number;
+  /**
+   * What the privileged socket was when the REQ was sent: authenticated with no challenge
+   * pending (`auth`), never challenged (`unverified`), or neither (`none`: replaced after
+   * the pending AUTH, never advances). Always `auth` on the anonymous connection.
+   */
+  trust: "auth" | "unverified" | "none";
+  /** The socket's `authEpoch` at send time: a later challenge makes the REQ stale. */
+  epoch: number;
+  /**
+   * Set when the REQ replays from the first baseline boundary (no verified checkpoint yet):
+   * replayed events dated before it, and gift wraps (undatable), are baseline.
+   */
+  boundary: number | undefined;
   phase: Phase;
   frozen: number | undefined;
   sentAt: number;
@@ -51,7 +77,7 @@ interface ReqState {
   failed: boolean;
   /**
    * EOSE was received while this REQ's results could be trusted for coverage (see
-   * `#mayAdvance`): only then does the REQ count as caught up and its checkpoint move.
+   * `#advanceRole`): only then does the REQ count as caught up and its checkpoint move.
    */
   covered: boolean;
   closed: string | null;
@@ -125,13 +151,6 @@ export class RelayWatcher {
   /** Current REQ per logical key, and by wire id. */
   readonly #reqs = new Map<string, ReqState>();
   readonly #wire = new Map<string, ReqState>();
-  /**
-   * Checkpoints the privileged REQs had when first sent on the current socket. If a challenge
-   * arrives after REQs went out unauthenticated, advances made meanwhile proved nothing and
-   * are rolled back to these before the authenticated REQs replay.
-   */
-  #privBase: { gen: number; cps: Map<string, { subId: string; group: FilterGroup; cp?: number }> } =
-    { gen: -1, cps: new Map() };
   readonly #chains = new Map<string, Promise<unknown>>();
   readonly #lookups = new Map<string, Lookup>();
   /** Consecutive failed attempts per logical REQ (non-auth CLOSED, policy errors): backoff. */
@@ -187,13 +206,14 @@ export class RelayWatcher {
   }
 
   /**
-   * Whether this REQ may advance its checkpoint now: it is still the current REQ, sent on the
-   * current socket, open (no CLOSED) and without a failed commit. On the privileged
-   * connection an unauthenticated EOSE proves nothing while an AUTH challenge is outstanding
-   * or has failed, or after an `auth-required:` CLOSED; a relay that never challenged is in
-   * the NIP's `unverified` mode and its results are taken as they are.
+   * The checkpoint this REQ may advance now, if any: it must still be the current REQ, sent
+   * on the current socket, open (no CLOSED) and without a failed commit. On the privileged
+   * connection, results count only if the socket's AUTH standing is the one the REQ was sent
+   * under and still holds: authenticated with no challenge since (`priv`), or never
+   * challenged at all (`priv-u`, the NIP's `unverified` mode). While a challenge is pending
+   * nothing advances.
    */
-  #mayAdvance(r: ReqState): boolean {
+  #advanceRole(r: ReqState): ConnRole | false {
     const c = this.#conn(r.conn);
     if (
       this.#stopped ||
@@ -206,14 +226,31 @@ export class RelayWatcher {
     ) {
       return false;
     }
-    return r.conn === "anon" || this.#privTrusted();
+    if (r.conn === "anon") {
+      return "anon";
+    }
+    if (r.epoch !== c.authEpoch || c.authPending) {
+      return false;
+    }
+    if (r.trust === "auth" && c.state === "authenticated") {
+      return "priv";
+    }
+    if (r.trust === "unverified" && c.state === "open" && !c.challenged) {
+      return "priv-u";
+    }
+    return false;
   }
 
-  /** The privileged connection is authenticated, or open with no challenge at all. */
-  #privTrusted(): boolean {
-    return (
-      this.priv.state === "authenticated" || (this.priv.state === "open" && !this.priv.challenged)
-    );
+  /** The privileged socket's AUTH standing for a REQ sent now. */
+  #privTrust(): ReqState["trust"] {
+    const c = this.priv;
+    if (c.authPending) {
+      return "none";
+    }
+    if (c.state === "authenticated") {
+      return "auth";
+    }
+    return c.state === "open" && !c.challenged ? "unverified" : "none";
   }
 
   #resolveLookups(): void {
@@ -235,9 +272,25 @@ export class RelayWatcher {
           this.#subscribe(sub, c);
         }
       },
-      onChallenge: (ready: boolean) => {
-        if (c === "priv" && ready) {
-          this.#lateChallenge();
+      onChallenge: () => {
+        // Whatever the privileged REQs returned so far is not known to be authenticated
+        // (or, on a re-challenge, still authorised): no coverage until they are re-sent.
+        let late = false;
+        for (const r of this.#reqs.values()) {
+          if (r.conn === "priv") {
+            late ||= r.eoseReceived;
+            r.covered = false;
+          }
+        }
+        if (late) {
+          this.#d.logger.info("relay challenged after EOSE", { relay: this.url });
+        }
+      },
+      onAuthenticated: () => {
+        // As rx-nostr re-sends its auth-required REQs after a successful AUTH.
+        this.liveAt[c] = this.#d.now();
+        for (const sub of this.#subs.values()) {
+          this.#subscribe(sub, c);
         }
       },
       onAuthFailed: (message: string) => {
@@ -254,6 +307,8 @@ export class RelayWatcher {
             clearTimeout(r.retryTimer);
             this.#reqs.delete(key);
             this.#wire.delete(r.reqId);
+            // A new socket starts the backoff afresh.
+            this.#closedRetries.delete(key);
           }
         }
         this.#probes = this.#probes.filter((p) => p.conn !== c);
@@ -348,15 +403,51 @@ export class RelayWatcher {
     const now = this.#d.now();
     const M = config.timing.marginSeconds;
     const R = config.timing.seenRetentionSeconds;
-    const cp = store.getCheckpoint(sub.id, this.url, group, conn);
+    const trust = conn === "anon" ? "auth" : this.#privTrust();
+    let cp: number | undefined;
+    let boundary: number | undefined;
+    if (conn === "anon") {
+      cp = store.getCheckpoint(sub.id, this.url, group, "anon");
+    } else {
+      // Durable per role, so the recovery point survives any socket: verified coverage
+      // only, except on a relay that has not challenged (then also unverified coverage).
+      const verified = store.getCheckpoint(sub.id, this.url, group, "priv");
+      const unverified = store.getCheckpoint(sub.id, this.url, group, "priv-u");
+      cp =
+        trust === "unverified" && unverified !== undefined
+          ? Math.max(verified ?? unverified, unverified)
+          : verified;
+      if (cp === undefined) {
+        boundary = store.getCheckpoint(sub.id, this.url, group, "priv-b");
+        if (
+          boundary !== undefined &&
+          trust === "auth" &&
+          group === "dm" &&
+          unverified !== undefined
+        ) {
+          // Unverified coverage was claimed since the boundary: gift wraps the relay withheld
+          // meanwhile cannot be told from older ones (their dates are randomised).
+          store.setGap(sub.id, boundary, now);
+        }
+      }
+    }
     // An optional REQ (the anonymous public REQ when the privileged one covers every public
     // kind) adds readability, not coverage: what it misses is no gap.
     const needed = this.required(sub).some((n) => n.group === group && n.conn === conn);
     let phase: Phase;
     let since: number;
-    if (cp === undefined) {
+    if (boundary !== undefined) {
+      // Authenticated (or retried) replay of a REQ whose first baseline never got verified
+      // coverage: catch up from that baseline's boundary.
+      phase = "catchup";
+      since = group === "dm" ? boundary - TWO_DAYS - M : boundary;
+      cp = boundary;
+    } else if (cp === undefined) {
       phase = "baseline";
       since = group === "dm" ? now - TWO_DAYS - M : now;
+      if (conn === "priv") {
+        store.initCheckpoint(sub.id, this.url, group, "priv-b", now);
+      }
       if (needed && sub.created_at < now - M) {
         // An older subscription without a checkpoint on this REQ (its first REQ never
         // reached EOSE, or the REQ is new): events before now are not covered.
@@ -365,6 +456,8 @@ export class RelayWatcher {
     } else {
       phase = "catchup";
       since = group === "dm" ? cp - TWO_DAYS - M : cp - M;
+    }
+    if (phase === "catchup") {
       const floor = now - R + M;
       if (since < floor) {
         if (needed) {
@@ -384,17 +477,6 @@ export class RelayWatcher {
         c.close(prev.reqId);
       }
     }
-    if (conn === "priv") {
-      if (this.#privBase.gen !== c.generation) {
-        this.#privBase = { gen: c.generation, cps: new Map() };
-      }
-      if (!this.#privBase.cps.has(key)) {
-        this.#privBase.cps.set(
-          key,
-          cp === undefined ? { subId: sub.id, group } : { subId: sub.id, group, cp },
-        );
-      }
-    }
     const reqId = `${key}:${++this.#seq}`;
     const state: ReqState = {
       key,
@@ -404,6 +486,9 @@ export class RelayWatcher {
       conn,
       kinds,
       gen: c.generation,
+      trust,
+      epoch: c.authEpoch,
+      boundary,
       phase,
       frozen: cp,
       sentAt: now,
@@ -435,32 +520,11 @@ export class RelayWatcher {
     const n = this.#closedRetries.get(r.key) ?? 0;
     this.#closedRetries.set(r.key, n + 1);
     const delay = Math.min(600, this.#d.config.timing.reqTimeoutSeconds * 2 ** n);
+    // The no-answer timeout must not re-send ahead of the backoff.
+    clearTimeout(r.timer);
     clearTimeout(r.retryTimer);
     r.retryTimer = setTimeout(() => this.#retryReq(r), delay * 1000);
     r.retryTimer.unref();
-  }
-
-  /**
-   * A challenge on a privileged socket whose REQs already went out unauthenticated: what
-   * those REQs saw may be only what anyone sees. Their coverage is withdrawn, and checkpoints
-   * they advanced go back to their values at connect time, so the authenticated replay
-   * (after AUTH, `onReady` re-sends every REQ) starts from there.
-   */
-  #lateChallenge(): void {
-    const gen = this.priv.generation;
-    for (const r of this.#reqs.values()) {
-      if (r.conn === "priv" && r.gen === gen) {
-        r.covered = false;
-      }
-    }
-    if (this.priv.state !== "open" || this.#privBase.gen !== gen) {
-      // Already authenticated: earlier advances were made with the read grant.
-      return;
-    }
-    for (const b of this.#privBase.cps.values()) {
-      this.#d.store.resetCheckpoint(b.subId, this.url, b.group, "priv", b.cp);
-    }
-    this.#d.logger.warn("relay challenged late", { relay: this.url });
   }
 
   /** Re-sends a REQ (catch-up from its own checkpoint) if it is still current. */
@@ -530,8 +594,17 @@ export class RelayWatcher {
       r.delivered = true;
     }
     const receivedAt = this.#d.now();
-    // Phase as of arrival: events before EOSE belong to the replay.
-    const phase: Phase = r.eoseReceived ? "live" : r.phase;
+    // Phase as of arrival: events before EOSE belong to the replay. Replaying from a first
+    // baseline boundary, what predates it (and every gift wrap, which cannot be dated) is
+    // baseline.
+    let phase: Phase = r.eoseReceived ? "live" : r.phase;
+    if (
+      phase === "catchup" &&
+      r.boundary !== undefined &&
+      (event.kind === KIND.sealedGiftWrap || event.created_at < r.boundary)
+    ) {
+      phase = "baseline";
+    }
     void this.#chain(sub.id, async () => {
       const current = this.#subs.get(sub.id);
       if (!current || this.#stopped) {
@@ -544,7 +617,7 @@ export class RelayWatcher {
         conn,
         // Checked when the queued work runs: the REQ must still be current and open, and
         // after a failed commit the checkpoint stays frozen.
-        primary: () => this.#mayAdvance(r),
+        primary: () => this.#advanceRole(r),
         phase,
         checkpoint: r.frozen,
         receivedAt,
@@ -599,8 +672,9 @@ export class RelayWatcher {
           r.sentAt <= probe.sentAt
         ) {
           void this.#chain(r.subId, () => {
-            if (r.covered && this.#mayAdvance(r)) {
-              this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, probe.sentAt);
+            const role = r.covered && this.#advanceRole(r);
+            if (role) {
+              this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, role, probe.sentAt);
             }
           });
         }
@@ -619,8 +693,9 @@ export class RelayWatcher {
       }
       // The checkpoint advances only after all preceding results have committed, and only
       // for an EOSE that proves coverage.
-      if (this.#mayAdvance(r)) {
-        this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, r.sentAt);
+      const role = this.#advanceRole(r);
+      if (role) {
+        this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, role, r.sentAt);
         r.covered = true;
         this.#closedRetries.delete(r.key);
       }
@@ -762,12 +837,13 @@ export class RelayWatcher {
       return { state: "subscribed", message: null };
     }
     if (!r.covered) {
-      // EOSE arrived while a challenge was outstanding: the checkpoint is frozen and the
-      // REQ is sent again after AUTH, so it is not caught up yet.
+      // EOSE arrived while a challenge was pending (or one came after it): the checkpoint is
+      // frozen and the REQ is sent again after the AUTH's OK, so it is not caught up yet. A
+      // relay that never answers the AUTH leaves it so until the socket reconnects.
       return { state: "subscribed", message: null };
     }
     if (group === "dm" && !r.delivered) {
-      return conn.state === "authenticated"
+      return r.trust === "auth"
         ? { state: "quiet", message: null }
         : { state: "unverified", message: null };
     }

@@ -30,8 +30,10 @@ node --env-file=.env packages/gateway/dist/main.js
   resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
   probes have a deadline; a missed one reconnects the socket (half-open detection), while a
   `CLOSED` answer counts as alive. Each REQ attempt gets a fresh wire id; failed REQs retry
-  with backoff (`reqTimeout · 2^n`, at most 10 minutes). A late AUTH challenge rolls the
-  privileged checkpoints back to their values at connect time.
+  with backoff (`reqTimeout · 2^n`, at most 10 minutes; reset on reconnect). NIP-42 follows
+  rx-nostr: REQs are sent at once, an AUTH challenge is answered whenever it arrives, and the
+  privileged REQs are re-sent after its `OK`. A relay that re-challenges and never answers
+  stays not caught up until the socket reconnects.
 - **Read policy** (`src/read-policy.ts`): `may_read(recipient | anonymous, event)`. Default
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
@@ -40,7 +42,9 @@ node --env-file=.env packages/gateway/dist/main.js
   mutes (explicit and public `kind:10000`), suppress ids, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
-  privileged ones do not advance while an AUTH challenge is outstanding or failed (a relay that never challenges is `unverified`). Baseline on first REQ, frozen
+  privileged ones are verified (authenticated), unverified (a relay that never challenged)
+  or the first baseline's boundary, and none advances while an AUTH challenge is pending or
+  failed (`docs/spec-notes.md` 16). Baseline on first REQ, frozen
   checkpoint during catch-up (a failed commit keeps it frozen), liveness probes advance quiet
   checkpoints, clamped catch-up windows are reported as `gap`.
 - **Delivery** (`src/delivery/sender.ts`): RFC 8291 `aes128gcm`, padding to 256-byte steps within

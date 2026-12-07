@@ -52,12 +52,21 @@ export interface CheckpointRow {
   sub_id: string;
   relay: string;
   grp: string;
-  /** Connection role that owns the checkpoint: `anon` or `priv`. */
+  /** Connection role that owns the checkpoint (see `ConnRole`). */
   conn: string;
   checkpoint: number;
 }
 
-export type ConnRole = "anon" | "priv";
+/**
+ * Durable checkpoint roles per (subscription, relay, group):
+ * - `anon`: the anonymous REQ.
+ * - `priv`: the privileged REQ, advanced only while authenticated (verified coverage).
+ * - `priv-u`: the privileged REQ on a relay that never challenged (NIP-WP `unverified`);
+ *   never used once the relay asks for AUTH.
+ * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
+ *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
+ */
+export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
 export const SCHEMA_VERSION = 2;
@@ -445,40 +454,30 @@ export class Store {
     return r?.checkpoint;
   }
 
-  /** Advances (never moves back) a checkpoint. */
+  /**
+   * Advances (never moves back) a checkpoint. Nothing is written for a subscription that no
+   * longer exists (a deletion removes every checkpoint for good).
+   */
   advanceCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
     this.db
       .prepare(
-        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint) VALUES (?,?,?,?,?)
+        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
          ON CONFLICT(sub_id, relay, grp, conn)
          DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
       )
-      .run(subId, relay, grp, conn, ts);
+      .run(subId, relay, grp, conn, ts, subId);
   }
 
-  /**
-   * Puts a checkpoint back to an earlier value (or removes it): used when advances made on
-   * an unchallenged privileged socket turn out not to prove coverage (a late AUTH challenge).
-   */
-  resetCheckpoint(
-    subId: string,
-    relay: string,
-    grp: string,
-    conn: ConnRole,
-    ts: number | undefined,
-  ): void {
-    if (ts === undefined) {
-      this.db
-        .prepare("DELETE FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ? AND conn = ?")
-        .run(subId, relay, grp, conn);
-      return;
-    }
+  /** Records a checkpoint only if none exists (the first baseline boundary); same guard. */
+  initCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
     this.db
       .prepare(
-        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint) VALUES (?,?,?,?,?)
-         ON CONFLICT(sub_id, relay, grp, conn) DO UPDATE SET checkpoint = excluded.checkpoint`,
+        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
+         ON CONFLICT(sub_id, relay, grp, conn) DO NOTHING`,
       )
-      .run(subId, relay, grp, conn, ts);
+      .run(subId, relay, grp, conn, ts, subId);
   }
 
   allCheckpoints(): CheckpointRow[] {

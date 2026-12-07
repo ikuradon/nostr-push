@@ -346,10 +346,20 @@ export class Gateway {
       });
     }
     const active = new Set(this.store.listSubscriptions("active").map((s) => s.id));
-    const cps = this.store.allCheckpoints().filter((c) => active.has(c.sub_id));
+    // One cursor per REQ: the privileged REQ's is its verified or unverified checkpoint,
+    // whichever is newer; the fixed baseline boundary is no cursor.
+    const cursors = new Map<string, number>();
+    for (const c of this.store.allCheckpoints()) {
+      if (!active.has(c.sub_id) || c.conn === "priv-b") {
+        continue;
+      }
+      const key = `${c.sub_id} ${c.relay} ${c.grp} ${c.conn === "anon" ? "anon" : "priv"}`;
+      cursors.set(key, Math.max(cursors.get(key) ?? 0, c.checkpoint));
+    }
+    const cps = [...cursors.values()];
     gauges.push({
       name: "nostr_push_cursor_lag_seconds",
-      value: cps.length > 0 ? now - Math.min(...cps.map((c) => c.checkpoint)) : 0,
+      value: cps.length > 0 ? now - Math.min(...cps) : 0,
       help: "Age of the oldest checkpoint of an active subscription",
     });
     gauges.push({ name: "nostr_push_queue_depth", value: this.store.queueDepth() });

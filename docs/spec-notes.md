@@ -69,14 +69,25 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     the limit applies.
 16. **Checkpoints with two connections.** The freshness checkpoint is kept per (subscription,
     relay, filter group, connection), because the privileged and anonymous REQs on one relay
-    reach EOSE independently. The NIP speaks of one checkpoint per relay. A privileged
-    checkpoint does not advance while an AUTH challenge is outstanding or failed, or after an
-    `auth-required:` CLOSED: such an EOSE may cover only what anyone sees, and advancing on
-    it would lose restricted events after a restart. A relay that never challenges is the
-    NIP's `unverified` mode: its results are taken as they are and the checkpoint advances.
-    If a challenge then arrives on that socket (after the gateway's AUTH wait), the
-    privileged REQs lose their coverage and their checkpoints go back to the values they had
-    when the socket's first REQs were sent; the authenticated REQs replay from there. Advancement is
+    reach EOSE independently. The NIP speaks of one checkpoint per relay. NIP-42 is handled
+    as rx-nostr does it: privileged REQs go out as soon as the socket opens, a challenge is
+    answered whenever it comes (also again on an authenticated socket), and every privileged
+    REQ is sent again after the AUTH's `OK`. The privileged REQ keeps three durable values:
+    a verified checkpoint, advanced only by results of a REQ sent and committed while
+    authenticated with no challenge pending; an unverified one, advanced only on a socket
+    that never challenged (the NIP's `unverified` mode; it is used for catch-up only while
+    the relay still has not challenged, so a relay that never challenges keeps catching up
+    across restarts); and the send time of its first baseline. Nothing advances while a
+    challenge is pending or failed, or after an `auth-required:` CLOSED, and a challenge
+    withdraws the privileged REQs' coverage until they are re-sent. Once authenticated, a REQ
+    catches up from its verified checkpoint, or, if it has none yet, from its first baseline:
+    replayed events dated after it are notified, earlier ones (and every gift wrap, whose
+    date is randomised) are baseline; if unverified DM coverage was claimed meanwhile, the
+    window since the baseline is reported as a `gap`. No value is ever rolled back, so a
+    late challenge, a reconnect before it, or a deletion cannot lose or restore anything; no
+    checkpoint is written for a subscription that no longer exists. A relay that challenges
+    and never answers the AUTH leaves the privileged REQs `subscribed` (not caught up) until
+    the socket reconnects. Advancement is
     decided when the commit runs: work queued for a REQ that was closed or replaced
     meanwhile does not move its checkpoint, and a privileged REQ whose EOSE did not count is
     reported `subscribed`, not `caught-up`. An optional REQ (the anonymous public REQ when

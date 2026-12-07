@@ -2,6 +2,14 @@
  * One WebSocket connection to a relay (NIP-01), optionally authenticating with NIP-42 as
  * the gateway key. Reconnects with backoff.
  *
+ * NIP-42 handling follows rx-nostr (penpenpng/rx-nostr, MIT: its `AuthProxy` and
+ * `SubscribeProxy`): REQs go out as soon as the socket opens, with no wait for a challenge;
+ * an AUTH challenge is answered whenever it arrives, also on an already authenticated socket;
+ * the AUTH's `OK` settles it. After a successful AUTH the owner re-sends its REQs (rx-nostr
+ * re-sends those that were `CLOSED` with `auth-required:`; the watcher re-sends all
+ * privileged REQs, since a relay may also filter silently). While a challenge is pending,
+ * nothing the socket returned counts as authenticated (`authPending`).
+ *
  * Network policy (as for push endpoints): `wss:` only, and the socket connects to an address
  * resolved and checked against the private ranges. `allowPrivate` is the operator's explicit
  * exception for a colocated relay (`ALLOW_PRIVATE_RELAYS=1`); it also permits `ws:`.
@@ -16,11 +24,13 @@ export type Filter = Record<string, unknown>;
 
 export interface ConnectionHandlers {
   onOpen(): void;
-  /** REQs may be sent: open, and authenticated or no AUTH challenge arrived in time. */
+  /** The socket is open: REQs may be sent (privileged ones may be answered unauthenticated). */
   onReady(): void;
+  /** An AUTH challenge arrived and was answered (privileged connections). */
+  onChallenge?(): void;
+  /** The relay accepted the AUTH for the latest challenge: re-send the REQs. */
+  onAuthenticated?(): void;
   onAuthFailed(message: string): void;
-  /** An AUTH challenge arrived (privileged connections; `ready`: REQs were already sent). */
-  onChallenge?(ready: boolean): void;
   onEvent(subId: string, event: unknown): void;
   onEose(subId: string): void;
   onClosed(subId: string, message: string): void;
@@ -33,8 +43,6 @@ export interface ConnectionOptions {
   signAuth?: (t: EventTemplate) => NostrEvent;
   logger: Logger;
   label: "anon" | "priv";
-  /** How long a privileged connection waits for an AUTH challenge before REQs (ms). */
-  authWaitMs?: number;
   /** Operator exception: allow `ws:` and private addresses (colocated relay). */
   allowPrivate?: boolean;
 }
@@ -63,7 +71,7 @@ export class RelayConnection {
   /** Gateway clock of the last message received. */
   lastMessageAt = 0;
   lastEventAt = 0;
-  /** Gateway clock when the connection last became ready. */
+  /** Gateway clock when the socket last opened. */
   readyAt = 0;
   /** Incremented on every (re)connect: state bound to an older socket is ignored. */
   generation = 0;
@@ -72,6 +80,10 @@ export class RelayConnection {
   authMessage: string | null = null;
   /** An AUTH challenge arrived on the current socket (privileged connections only). */
   challenged = false;
+  /** A challenge was answered and its `OK` has not arrived yet. */
+  authPending = false;
+  /** Challenges answered on the current socket: a REQ sent before the latest is stale. */
+  authEpoch = 0;
   #ws: WebSocket | undefined;
   #handlers: ConnectionHandlers;
   #opts: ConnectionOptions;
@@ -88,7 +100,7 @@ export class RelayConnection {
     this.#handlers = handlers;
   }
 
-  /** True when REQs may be sent (open, and authenticated or no challenge came). */
+  /** True when REQs may be sent (the socket is open). */
   get ready(): boolean {
     return this.#ready;
   }
@@ -103,6 +115,7 @@ export class RelayConnection {
     clearTimeout(this.#timer);
     this.#ready = false;
     this.state = "disconnected";
+    this.authPending = false;
     try {
       this.#ws?.close();
     } catch {
@@ -171,14 +184,15 @@ export class RelayConnection {
       this.refused = null;
       this.state = "open";
       this.challenged = false;
+      this.authPending = false;
+      this.authEpoch = 0;
       this.authMessage = null;
+      this.#authEventId = undefined;
       this.#handlers.onOpen();
-      if (this.#opts.signAuth) {
-        // Wait briefly for a challenge; relays that never challenge still get REQs.
-        this.#timer = setTimeout(() => this.#markReady(), this.#opts.authWaitMs ?? 2000);
-      } else {
-        this.#markReady();
-      }
+      // As in rx-nostr, REQs are not held back waiting for a challenge.
+      this.#ready = true;
+      this.readyAt = unixNow();
+      this.#handlers.onReady();
     };
     ws.onmessage = (m) => this.#onMessage(typeof m.data === "string" ? m.data : String(m.data));
     ws.onclose = () => {
@@ -188,6 +202,7 @@ export class RelayConnection {
       this.#ws = undefined;
       this.#ready = false;
       this.state = "disconnected";
+      this.authPending = false;
       clearTimeout(this.#timer);
       this.#handlers.onDisconnect();
       this.#scheduleReconnect();
@@ -198,15 +213,6 @@ export class RelayConnection {
       }
       // onclose follows
     };
-  }
-
-  #markReady(): void {
-    if (this.#ready || !this.#ws) {
-      return;
-    }
-    this.#ready = true;
-    this.readyAt = unixNow();
-    this.#handlers.onReady();
   }
 
   #scheduleReconnect(): void {
@@ -253,14 +259,14 @@ export class RelayConnection {
         }
         break;
       case "OK":
-        if (a === this.#authEventId) {
+        // Only the OK for the AUTH answering the latest challenge settles it.
+        if (this.#authEventId !== undefined && a === this.#authEventId) {
           this.#authEventId = undefined;
+          this.authPending = false;
           if (b === true) {
             this.state = "authenticated";
             this.authMessage = null;
-            clearTimeout(this.#timer);
-            this.#ready = false;
-            this.#markReady();
+            this.#handlers.onAuthenticated?.();
           } else {
             this.state = "auth-failed";
             this.authMessage = typeof c === "string" ? c : "auth failed";
@@ -280,7 +286,9 @@ export class RelayConnection {
       return;
     }
     this.challenged = true;
-    this.#handlers.onChallenge?.(this.#ready);
+    this.authPending = true;
+    this.authEpoch++;
+    this.#handlers.onChallenge?.();
     const ev = sign({
       kind: KIND.clientAuth,
       created_at: unixNow(),

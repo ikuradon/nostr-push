@@ -95,6 +95,8 @@ export class TestRelay {
   ignoreAuth = false;
   /** Send the AUTH challenge only after this many ms (0: at once). */
   challengeDelayMs = 0;
+  /** Send each REQ's EOSE this many ms after its stored events (0: at once). */
+  eoseDelayMs = 0;
   /** REQs whose answer (stored events and EOSE) is held until `releaseHeld()`. */
   holdReqs: ((subId: string) => boolean) | undefined;
   readonly held: { subId: string; send: () => void }[] = [];
@@ -160,6 +162,14 @@ export class TestRelay {
       }
     }
     return n;
+  }
+
+  /** Sends a fresh AUTH challenge on every open connection (an earlier AUTH still stands). */
+  rechallenge(): void {
+    for (const c of this.#clients) {
+      c.challenge = randomBytes(16).toString("hex");
+      c.ws.send(JSON.stringify(["AUTH", c.challenge]));
+    }
   }
 
   /** Drops every connection (clients reconnect). */
@@ -246,7 +256,16 @@ export class TestRelay {
           for (const e of out.slice(0, limit)) {
             ws.send(JSON.stringify(["EVENT", subId, e]));
           }
-          ws.send(JSON.stringify(["EOSE", subId]));
+          const eose = () => {
+            if (ws.readyState === ws.OPEN) {
+              ws.send(JSON.stringify(["EOSE", subId]));
+            }
+          };
+          if (this.eoseDelayMs > 0) {
+            setTimeout(eose, this.eoseDelayMs).unref();
+          } else {
+            eose();
+          }
         };
         if (this.holdReqs?.(subId)) {
           this.held.push({ subId, send: answer });

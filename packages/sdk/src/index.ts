@@ -27,3 +27,4 @@ export * from "./relays.ts";
 export * from "./signer.ts";
 export * from "./switch.ts";
 export * from "./tap.ts";
+export * from "./ws-fetcher.ts";

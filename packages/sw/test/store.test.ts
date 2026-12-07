@@ -63,3 +63,79 @@ describe.each<[string, () => RecordStore]>([
     expect((await s.getRecord("g", "s", "t"))?.createdAt).toBe(10);
   });
 });
+
+describe.each<[string, () => RecordStore]>([
+  ["IndexedDB", () => new IndexedDbRecordStore({ indexedDB: new IDBFactory() })],
+  ["memory", () => new MemoryRecordStore()],
+])("updateValue (%s)", (_name, make) => {
+  const update = <T>(s: RecordStore, key: string, fn: (cur: T | undefined) => T | undefined) => {
+    if (!s.updateValue) {
+      throw new Error("store has no updateValue");
+    }
+    return s.updateValue<T>(key, fn);
+  };
+
+  it("writes what fn returns, starting from a missing value", async () => {
+    const s = make();
+    expect(await update<{ n: number }>(s, "k", (cur) => ({ n: (cur?.n ?? 0) + 1 }))).toEqual({
+      written: true,
+      value: { n: 1 },
+    });
+    expect(await update<{ n: number }>(s, "k", (cur) => ({ n: (cur?.n ?? 0) + 1 }))).toEqual({
+      written: true,
+      value: { n: 2 },
+    });
+    expect(await s.getValue("k")).toEqual({ n: 2 });
+  });
+
+  it("writes nothing when fn returns undefined, even if it changed its argument", async () => {
+    const s = make();
+    expect(await update(s, "missing", () => undefined)).toEqual({
+      written: false,
+      value: undefined,
+    });
+    expect(await s.listValues("missing")).toEqual([]);
+    await s.setValue("k", { n: 1 });
+    const result = await update<{ n: number }>(s, "k", (cur) => {
+      if (cur) {
+        cur.n = 99;
+      }
+      return undefined;
+    });
+    expect(result).toEqual({ written: false, value: { n: 1 } });
+    expect(await s.getValue("k")).toEqual({ n: 1 });
+  });
+
+  it("rejects with fn's error and keeps the stored value", async () => {
+    const s = make();
+    await s.setValue("k", 1);
+    await expect(
+      update(s, "k", () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(await s.getValue("k")).toBe(1);
+  });
+
+  it("does not lose a concurrent increment", async () => {
+    const s = make();
+    await s.setValue("k", 0);
+    const inc = () => update<number>(s, "k", (cur) => (cur ?? 0) + 1);
+    await Promise.all([inc(), inc()]);
+    expect(await s.getValue("k")).toBe(2);
+  });
+});
+
+describe("updateValue across IndexedDB connections", () => {
+  it("is atomic between two stores on one database (page and worker)", async () => {
+    const indexedDB = new IDBFactory();
+    const a = new IndexedDbRecordStore({ indexedDB });
+    const b = new IndexedDbRecordStore({ indexedDB });
+    await a.setValue("k", 0);
+    const inc = (s: IndexedDbRecordStore) => s.updateValue<number>("k", (cur) => (cur ?? 0) + 1);
+    await Promise.all([inc(a), inc(b)]);
+    expect(await a.getValue("k")).toBe(2);
+    a.close();
+    b.close();
+  });
+});

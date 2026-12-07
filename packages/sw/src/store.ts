@@ -66,6 +66,15 @@ export interface PendingCreate {
  */
 export type RecordUpdate = (current: RoutingRecord | undefined) => RoutingRecord | undefined;
 
+/**
+ * Result of `RecordStore.updateValue`: whether `fn`'s answer was written, and what is stored
+ * under the key afterwards.
+ */
+export interface ValueUpdateResult<T> {
+  written: boolean;
+  value: T | undefined;
+}
+
 export interface RecordStore {
   getRecord(gateway: string, sub: string, to: string): Promise<RoutingRecord | undefined>;
   putRecord(record: RoutingRecord): Promise<void>;
@@ -82,6 +91,17 @@ export interface RecordStore {
   setValue<T>(key: string, value: T): Promise<void>;
   deleteValue(key: string): Promise<void>;
   listValues<T>(prefix: string): Promise<{ key: string; value: T }[]>;
+  /**
+   * Atomic read-modify-write of one value: no other writer can interleave. `fn` gets the
+   * stored value and returns the new one, or `undefined` to write nothing. `fn` MUST be
+   * synchronous (an IndexedDB transaction commits once control returns to the event loop);
+   * if it throws, nothing is written and the call rejects with that error. Optional so that
+   * existing custom stores stay valid; the shipped stores implement it.
+   */
+  updateValue?<T>(
+    key: string,
+    fn: (current: T | undefined) => T | undefined,
+  ): Promise<ValueUpdateResult<T>>;
 }
 
 export const SELECTED_KEY = "selected";
@@ -163,6 +183,18 @@ export class MemoryRecordStore implements RecordStore {
     return [...this.#values.entries()]
       .filter(([k]) => k.startsWith(prefix))
       .map(([key, value]) => ({ key, value: clone(value as T) }));
+  }
+  async updateValue<T>(
+    key: string,
+    fn: (current: T | undefined) => T | undefined,
+  ): Promise<ValueUpdateResult<T>> {
+    const cur = this.#values.get(key) as T | undefined;
+    const next = fn(clone(cur));
+    if (next === undefined) {
+      return { written: false, value: clone(cur) };
+    }
+    this.#values.set(key, clone(next));
+    return { written: true, value: clone(next) };
   }
 }
 
@@ -289,6 +321,40 @@ export class IndexedDbRecordStore implements RecordStore {
   }
   async deleteValue(key: string): Promise<void> {
     await this.#run(VALUES, "readwrite", (s) => s.delete(key));
+  }
+  async updateValue<T>(
+    key: string,
+    fn: (current: T | undefined) => T | undefined,
+  ): Promise<ValueUpdateResult<T>> {
+    const db = await this.#open();
+    const tx = db.transaction(VALUES, "readwrite");
+    const store = tx.objectStore(VALUES);
+    let result: ValueUpdateResult<T> = { written: false, value: undefined };
+    let failure: unknown;
+    // get and put in one readwrite transaction: no other writer can interleave.
+    const get = store.get(key);
+    get.onsuccess = () => {
+      const cur = get.result as T | undefined;
+      try {
+        const next = fn(clone(cur));
+        if (next === undefined) {
+          result = { written: false, value: cur };
+          return;
+        }
+        const stored = clone(next);
+        store.put(stored, key);
+        result = { written: true, value: stored };
+      } catch (e) {
+        failure = e;
+        tx.abort();
+      }
+    };
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(failure ?? tx.error);
+    });
+    return result;
   }
   async listValues<T>(prefix: string): Promise<{ key: string; value: T }[]> {
     const db = await this.#open();

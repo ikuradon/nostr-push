@@ -179,9 +179,12 @@ if (!result.ok) showError(result.reason, result.action);
   `repair()`; `refresh()` and `autoRepair` never apply it.
 - **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
-  `signTimeoutMs` (`signerUnavailable`). After an account change every further request of that
-  operation is refused (`accountMismatch`), bearer ones included (for example the follow-ups of
-  a create, or `suppress`, `updateLists` and `test` in `withClient`). Background work
+  `signTimeoutMs` (`signerUnavailable`). In an operation that signs (`enable`, `setCategories`,
+  `setDm`, `refresh`, `repair`, `withClient`), every request after an account change is refused
+  (`accountMismatch`), bearer ones included (for example the follow-ups of a create, or
+  `suppress`, `updateLists` and `test` in `withClient`). `sendTest()` and `updateLists()` use
+  only the stored token of the account that was active when they started and are not
+  re-checked. Background work
   (`start`, visibility and online triggers, Service Worker messages) never calls the signer: a
   step that needs it sets `attention: "repair"`. `presence` tells whether the signer can sign
   without UI; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it

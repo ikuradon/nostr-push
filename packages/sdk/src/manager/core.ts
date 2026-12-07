@@ -532,7 +532,8 @@ export class Manager implements NostrPush, Ctx {
     this.#account = next;
     this.#emit();
     if (this.#started && typeof next === "string") {
-      await this.#upkeep();
+      // Not awaited: the upkeep may wait for the lock behind a user's operation.
+      void this.#upkeep();
     }
   }
 

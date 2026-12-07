@@ -95,3 +95,20 @@ export const createTestPush = (over: TestPushOverrides = {}): TestPush => {
     clock,
   };
 };
+
+/** Resolves once nothing runs in this manager's tab (`state.busy === null`). */
+export const idle = (push: NostrPush): Promise<void> =>
+  new Promise((resolve) => {
+    let done = false;
+    let unsubscribe: (() => void) | undefined;
+    unsubscribe = push.subscribe((s) => {
+      if (!done && s.busy === null) {
+        done = true;
+        resolve();
+        unsubscribe?.();
+      }
+    });
+    if (done) {
+      unsubscribe();
+    }
+  });

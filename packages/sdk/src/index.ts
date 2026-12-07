@@ -21,6 +21,7 @@ export {
 export * from "./binding.ts";
 export * from "./client.ts";
 export * from "./errors.ts";
+export * from "./outcome.ts";
 export * from "./push.ts";
 export * from "./signer.ts";
 export * from "./switch.ts";

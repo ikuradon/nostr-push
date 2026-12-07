@@ -10,9 +10,12 @@ export type {
 export {
   IndexedDbRecordStore,
   MemoryRecordStore,
+  type NotificationRouting,
   type RecordStore,
   type RoutingRecord,
   type SelectedGateway,
+  TAP_TTL_SECONDS,
+  tapKey,
 } from "@nostr-push/sw/store";
 export * from "./client.ts";
 export * from "./errors.ts";

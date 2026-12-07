@@ -25,3 +25,23 @@ export class UnsupportedGatewayError extends Error {
     this.name = "UnsupportedGatewayError";
   }
 }
+
+/**
+ * `409 endpoint_exists` from `replaceEndpoint`: the account already has the new endpoint under
+ * another subscription (`existingId`), so the one being replaced is stale. `removed` tells
+ * whether the SDK dropped it: it does so only when this device holds a current record of
+ * `existingId` (deleted with its own token, or retired for `retryRetiredDeletes` if that
+ * failed). Otherwise it is kept with `endpointNeedsUpdate`, and the app calls `create()` with
+ * the new endpoint, which answers with `existingId` and a token and retires the stale one.
+ */
+export class EndpointExistsError extends NostrPushError {
+  readonly existingId: string | undefined;
+  readonly removed: boolean;
+
+  constructor(cause: NostrPushError, removed: boolean) {
+    super(cause.status, cause.body, cause.retryAfter);
+    this.name = "EndpointExistsError";
+    this.existingId = cause.body?.id;
+    this.removed = removed;
+  }
+}

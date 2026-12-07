@@ -8,6 +8,7 @@ import {
   type NDKEvent,
   type NDKRelay,
   type NDKSigner,
+  type NDKSubscription,
   type NDKSubscriptionCacheUsage,
   NDKUser,
   normalizeRelayUrl,
@@ -58,12 +59,16 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * Only the approved endpoint is asked. NDK connects to its own form of a URL (it adds a `/`
  * after a path: `wss://r.example/nostr` becomes `wss://r.example/nostr/`, another endpoint
  * under NIP-WP); a relay that NDK's form changes is skipped (nothing is sent to it). Each event
- * is reported with the URL NDK gives for the relay it came from.
+ * is reported with the URL NDK gives for the relay it came from. A subscription is created
+ * unstarted and started only if it targets exactly the asked relay, so no REQ goes anywhere
+ * else: up to NDK 2.13 (which ignores `relayUrls`) nothing is sent at all. Two NDK features
+ * that would send these filters to other relays are off for these subscriptions: the pool
+ * monitor (it subscribes open subscriptions to relays that connect later, whatever their relay
+ * set) and the outbox model's lookup of the filter's authors on the outbox relays.
  *
- * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). Up to 2.13 the REQ goes to
- * the app's other relays instead of the approved one; 2.14 and 2.15 ask the approved relay but
- * return nothing; 2.16 lets a forged first copy hide the genuine one. All fail closed (nothing
- * is accepted unverified), but taps end as not found.
+ * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). 2.14 and 2.15 ask the
+ * approved relay but return nothing; 2.16 lets a forged first copy hide the genuine one. All
+ * fail closed (nothing is accepted unverified), but taps end as not found.
  */
 export const ndkFetcher = (ndk: NDK): EventFetcher => ({
   query: (filter, relays, { signal }) =>
@@ -98,23 +103,48 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
             push({ event: "rawEvent" in e ? e.rawEvent() : e, relay: from.url });
           }
         };
-        return ndk.subscribe(
-          { ...filter },
-          {
-            relayUrls: [relay],
-            exclusiveRelay: true,
-            closeOnEose: true,
-            groupable: false,
-            cacheUsage: "ONLY_RELAY" as NDKSubscriptionCacheUsage,
-            dontSaveToCache: true,
-            skipVerification: true,
-            skipValidation: true,
-            onEvent: (e, r, _sub, cached) => take(e, r, cached),
-            onEventDup: (e, r, _ms, _sub, cached) => take(e, r, cached),
-            onEose: done,
-            onClose: done,
-          },
-        );
+        // NDK's outbox model looks up the relay lists of a filter's authors on its outbox relays
+        // (a REQ with the account's pubkey to relays that are not approved). Off for this call:
+        // `subscribe` is synchronous, so nothing else of the app runs meanwhile.
+        const app = ndk as unknown as { outboxTracker?: unknown };
+        const tracker = app.outboxTracker;
+        app.outboxTracker = undefined;
+        let sub: NDKSubscription;
+        try {
+          // Not started (up to NDK 2.13 the third argument is the relay set, the fourth autoStart).
+          sub = ndk.subscribe(
+            { ...filter },
+            {
+              relayUrls: [relay],
+              exclusiveRelay: true,
+              closeOnEose: true,
+              groupable: false,
+              cacheUsage: "ONLY_RELAY" as NDKSubscriptionCacheUsage,
+              dontSaveToCache: true,
+              skipVerification: true,
+              skipValidation: true,
+              onEvent: (e, r, _sub, cached) => take(e, r, cached),
+              onEventDup: (e, r, _ms, _sub, cached) => take(e, r, cached),
+              onEose: done,
+              onClose: done,
+            },
+            false,
+            false,
+          );
+        } finally {
+          app.outboxTracker = tracker;
+        }
+        const targets = (sub.relaySet as { relayUrls?: unknown } | undefined)?.relayUrls;
+        if (!Array.isArray(targets) || targets.length !== 1 || targets[0] !== ndkUrl) {
+          sub.stop();
+          done();
+          return undefined;
+        }
+        // NDK's pool monitor would add every relay that connects to the pool later on to this
+        // subscription (it ignores the relay set), sending it the REQ: it is never started.
+        (sub as unknown as { startPoolMonitor: () => void }).startPoolMonitor = () => {};
+        sub.start();
+        return sub;
       });
       return () => {
         for (const sub of subs) {

@@ -55,9 +55,10 @@ const rxNostrUrl = (url: string): string => {
  *
  * Only the approved endpoint is asked. rx-nostr connects to its own form of a URL (no `/` at
  * the end of a path, a sorted and decoded query), which can be another endpoint under NIP-WP;
- * such a relay is skipped (nothing is sent to it). Needs rx-nostr >= 3.4.0
- * (`use(req, { on: { relays } })`; before it the app's default relays would be queried, so
- * nothing is found).
+ * such a relay is skipped (nothing is sent to it). The relays are given both as
+ * `on: { relays }` (rx-nostr >= 3.4) and as the older `relays` option (3.0 to 3.3), so no
+ * version queries the app's default relays. Needs rx-nostr >= 3.4.0: older versions ask the
+ * approved relays but the query ends before their events arrive (nothing is found).
  */
 export const rxNostrFetcher = (rxNostr: RxNostr | (() => RxNostr | undefined)): EventFetcher => ({
   query: (filter, relays, { signal }) =>
@@ -78,7 +79,7 @@ export const rxNostrFetcher = (rxNostr: RxNostr | (() => RxNostr | undefined)): 
         return undefined;
       }
       const req = createRxBackwardReq();
-      const sub = rx.use(req, { on: { relays: targets } }).subscribe({
+      const sub = rx.use(req, { on: { relays: targets }, relays: targets }).subscribe({
         next: (packet) => push({ event: packet.event, relay: packet.from }),
         complete: end,
         error: end,

@@ -315,24 +315,159 @@ describe.each(libs)("gate G1: $name fetcher and the URL form it connects to", ({
 });
 
 describe("NDK fetcher: attribution", () => {
-  it("an event from another relay than the subscription's keeps NDK's name (not approved)", async () => {
+  it("each event is reported with the URL NDK gives (another relay is not approved)", async () => {
     type Opts = {
       onEvent: (e: object, r: { url: string } | undefined) => void;
       onEose: () => void;
     };
     // A stand-in NDK whose subscription reports an event from a relay it was not asked for.
     const fake = {
-      subscribe: (_f: unknown, o: Opts) => {
-        queueMicrotask(() => {
-          o.onEvent(note, { url: "wss://other.example/" });
-          o.onEvent(note, { url: "wss://relay.one.example/" });
-          o.onEvent(note, undefined);
-          o.onEose();
-        });
-        return { stop: () => {} };
-      },
+      subscribe: (_f: unknown, o: Opts) => ({
+        relaySet: { relayUrls: [R1] },
+        start: () =>
+          queueMicrotask(() => {
+            o.onEvent(note, { url: "wss://other.example/" });
+            o.onEvent(note, { url: "wss://relay.one.example/" });
+            o.onEvent(note, undefined);
+            o.onEose();
+          }),
+        stop: () => {},
+      }),
     };
     const got = await collect(ndkFetcher(fake as never), [R1]);
     expect(got.map((c) => c.relay)).toEqual(["wss://other.example/", R1]);
+  });
+});
+
+describe("gate G2: a library version that cannot target the asked relay sends nothing", () => {
+  it("NDK up to 2.13 (relayUrls ignored, no relay set): the subscription is never started", async () => {
+    const calls: unknown[][] = [];
+    let started = 0;
+    let stopped = 0;
+    // As NDK <= 2.13: subscribe(filters, opts, relaySet, autoStart), opts.relayUrls ignored.
+    const old = {
+      subscribe: (...args: unknown[]) => {
+        calls.push(args);
+        if (args[3] !== false) {
+          started++; // autoStart
+        }
+        return {
+          relaySet: args[2],
+          start: () => {
+            started++;
+          },
+          stop: () => {
+            stopped++;
+          },
+        };
+      },
+    };
+    expect(await collect(ndkFetcher(old as never), [R1, R2])).toEqual([]);
+    expect(calls).toHaveLength(2);
+    expect(calls.map((c) => [c[2], c[3]])).toEqual([
+      [false, false],
+      [false, false],
+    ]);
+    expect(started).toBe(0);
+    expect(stopped).toBe(2);
+  });
+
+  it("NDK: a relay set with other relays than the asked one is not started", async () => {
+    let started = 0;
+    const odd = {
+      subscribe: () => ({
+        relaySet: { relayUrls: [R1, "wss://app-default.example/"] },
+        start: () => {
+          started++;
+        },
+        stop: () => {},
+      }),
+    };
+    expect(await collect(ndkFetcher(odd as never), [R1])).toEqual([]);
+    expect(started).toBe(0);
+  });
+
+  it("nostr-tools before 2.12 (no subscribeEose): nothing is subscribed", async () => {
+    const used: string[] = [];
+    const old = new Proxy(
+      {},
+      {
+        get: (_t, key) => {
+          used.push(String(key));
+          return undefined;
+        },
+      },
+    );
+    expect(await collect(nostrToolsFetcher(old as never), [R1])).toEqual([]);
+    expect(used).toEqual(["subscribeEose"]);
+  });
+
+  it("rx-nostr: the relays go both as on.relays (>= 3.4) and as the older relays option (3.0-3.3)", async () => {
+    const options: unknown[] = [];
+    const rx = {
+      use: (_req: unknown, o: unknown) => {
+        options.push(o);
+        return {
+          subscribe: (h: { complete: () => void }) => {
+            queueMicrotask(h.complete);
+            return { unsubscribe: () => {} };
+          },
+        };
+      },
+    };
+    expect(await collect(rxNostrFetcher(rx as never), [R1, "wss://relay.example/a"])).toEqual([]);
+    const targets = ["wss://relay.one.example", "wss://relay.example/a"];
+    expect(options).toEqual([{ on: { relays: targets }, relays: targets }]);
+  });
+});
+
+describe("gate G2: NDK's pool monitor", () => {
+  it("a relay that connects to the app's pool during the fetch gets no REQ", async () => {
+    const LATE = "wss://late.example/";
+    const net = new FakeRelays()
+      .set(R1, { events: [note], delayMs: 300 })
+      .set(LATE, { events: [note] });
+    vi.stubGlobal("WebSocket", net.WebSocket);
+    const ndk = new NDK({ enableOutboxModel: false });
+    await ndk.connect(10);
+    const p = collect(ndkFetcher(ndk), [R1]);
+    for (let i = 0; i < 100 && net.reqs(R1).length === 0; i++) {
+      await settle(5);
+    }
+    // The app connects another relay while the REQ is open (NDK subscribes open subscriptions
+    // to relays that connect later, whatever their relay set).
+    ndk.addExplicitRelay(LATE);
+    for (let i = 0; i < 100 && !net.opened.includes(LATE); i++) {
+      await settle(5);
+    }
+    await settle(50);
+    expect(await p).toEqual([{ event: note, relay: R1 }]);
+    expect(net.reqs(LATE)).toEqual([]);
+  });
+});
+
+describe("gate G2: NDK's outbox model", () => {
+  it("an authors filter (kind:10002 lookup) is not sent to NDK's outbox relays", async () => {
+    const OUTBOX = ["wss://purplepag.es/", "wss://nos.lol/", "wss://purplerelay.com/"];
+    const net = new FakeRelays().set(R1, { events: [] });
+    for (const u of OUTBOX) {
+      net.set(u, { events: [] });
+    }
+    vi.stubGlobal("WebSocket", net.WebSocket);
+    // Outbox model on (NDK's default), with the app's own outbox relays.
+    const ndk = new NDK({ enableOutboxModel: true, outboxRelayUrls: OUTBOX });
+    await ndk.connect(10);
+    const filter = { kinds: [10002], authors: [TEST_PUBKEYS.recipient] };
+    const out: FetchCandidate[] = [];
+    for await (const c of ndkFetcher(ndk).query(filter, [R1], {
+      signal: new AbortController().signal,
+    })) {
+      out.push(c);
+    }
+    await settle(200);
+    expect(out).toEqual([]);
+    expect(new Set(net.frames("REQ").map((r) => r.relay))).toEqual(new Set([R1]));
+    // The app's NDK is left as it was.
+    expect(ndk.outboxTracker).toBeDefined();
   });
 });

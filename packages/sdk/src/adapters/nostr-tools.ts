@@ -40,7 +40,7 @@ export const nostrToolsSigner = (secretKey: Uint8Array): Nip07Signer => ({
  * (`normalizeURL`: no `/` at the end of a path, a sorted query, one `/` for `//`), which can be
  * another endpoint under NIP-WP; such a relay is skipped (nothing is sent to it). Events are
  * reported with the URL the pool subscribes to. Needs nostr-tools >= 2.12.0 (`subscribeEose`;
- * before it the query throws and ends with nothing).
+ * before it nothing is sent and the query ends with nothing).
  */
 export const nostrToolsFetcher = (pool?: AbstractSimplePool): EventFetcher => ({
   query: (filter, relays, { signal }) =>
@@ -56,7 +56,7 @@ export const nostrToolsFetcher = (pool?: AbstractSimplePool): EventFetcher => ({
       });
       const p = pool ?? new SimplePool();
       let open = targets.length;
-      if (open === 0) {
+      if (open === 0 || typeof p.subscribeEose !== "function") {
         end();
         return undefined;
       }

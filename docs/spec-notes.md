@@ -80,12 +80,22 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     across restarts); and the send time of its first baseline. Nothing advances while a
     challenge is pending or failed, or after an `auth-required:` CLOSED, and a challenge
     withdraws the privileged REQs' coverage until they are re-sent. Once authenticated, a REQ
-    catches up from its verified checkpoint, or, if it has none yet, from its first baseline:
-    replayed events dated after it are notified, earlier ones (and every gift wrap, whose
-    date is randomised) are baseline; if unverified DM coverage was claimed meanwhile, the
-    window since the baseline is reported as a `gap`. No value is ever rolled back, so a
+    catches up from its verified checkpoint, or, if it has none yet, from its first baseline
+    less the margin: replayed events dated after that (and not before the subscription) are
+    notified, earlier ones (and every gift wrap, whose date is randomised) are baseline; a DM
+    replay from a baseline older than the margin reports the window since it as a `gap`,
+    whatever the socket's standing and whether or not an EOSE committed before the
+    challenge. A challenge string already answered on the socket is not answered again
+    (khatru repeats it with every REQ it refuses), and a challenge clears what the DM REQ
+    had delivered, so a failed re-challenge reports `auth-required`. Schema 3 moves every
+    earlier privileged checkpoint to the unverified role (its socket's standing is unknown)
+    and gives it a baseline at the subscription's creation, so an authenticated replay
+    starts there (clamped to the seen retention and reported as a `gap`). No value is ever rolled back, so a
     late challenge, a reconnect before it, or a deletion cannot lose or restore anything; no
-    checkpoint is written for a subscription that no longer exists. A relay that challenges
+    checkpoint, seen id or gap is written for a subscription that no longer exists (a read
+    decision that resolves after a deletion restores nothing). The cursor-lag metric uses
+    the point each REQ would resume from (on a relay that has challenged, the verified
+    checkpoint or else the baseline). A relay that challenges
     and never answers the AUTH leaves the privileged REQs `subscribed` (not caught up) until
     the socket reconnects. Advancement is
     decided when the commit runs: work queued for a REQ that was closed or replaced

@@ -110,7 +110,10 @@ describe("schema migrations", () => {
 
     const store = new Store(path);
     expect(store.getCheckpoint("s1", "wss://relay.example.com/", "public", "anon")).toBe(1000);
-    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "dm", "priv")).toBe(2000);
+    // The round 0 DM row is not known to be authenticated coverage (schema 3).
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "dm", "priv")).toBeUndefined();
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "dm", "priv-u")).toBe(2000);
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "dm", "priv-b")).toBe(1);
     // Never seeded from the anonymous checkpoint (it could skip restricted events).
     expect(store.getCheckpoint("s1", "wss://relay.example.com/", "public", "priv")).toBeUndefined();
     store.advanceCheckpoint("s1", "wss://relay.example.com/", "public", "priv", 3000);
@@ -122,7 +125,52 @@ describe("schema migrations", () => {
 
     // Opening again is a no-op.
     const again = new Store(path);
-    expect(again.allCheckpoints()).toHaveLength(3);
+    expect(again.allCheckpoints()).toHaveLength(4);
+    again.close();
+  });
+
+  it("moves schema 2 privileged checkpoints to unverified, with a conservative boundary", () => {
+    const relay = "wss://relay.example.com/";
+    const v2 = new Store(path);
+    for (const id of ["s1", "s2"]) {
+      v2.db
+        .prepare(
+          `INSERT INTO subscriptions (id, pubkey, endpoint, push_host, p256dh, auth, vapid_key,
+             status, generation, created_at, expires_at, preferences, relays, token_hash)
+           VALUES (?, 'pk', ?, 'push.example.net', 'p', 'a', 'v', 'active', 1, 100, 9999,
+             '{}', '{}', 'h')`,
+        )
+        .run(id, `https://push.example.net/${id}`);
+    }
+    const ins = v2.db.prepare(
+      "INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint) VALUES (?, ?, ?, ?, ?)",
+    );
+    // s1: a legacy row only. s2: also an older unverified row and a recorded boundary.
+    ins.run("s1", relay, "public", "priv", 2000);
+    ins.run("s1", relay, "public", "anon", 2100);
+    ins.run("s2", relay, "dm", "priv", 3000);
+    ins.run("s2", relay, "dm", "priv-u", 2500);
+    ins.run("s2", relay, "dm", "priv-b", 400);
+    v2.db.exec("PRAGMA user_version = 2");
+    v2.close();
+
+    const store = new Store(path);
+    expect(store.getCheckpoint("s1", relay, "public", "priv")).toBeUndefined();
+    expect(store.getCheckpoint("s1", relay, "public", "priv-u")).toBe(2000);
+    expect(store.getCheckpoint("s1", relay, "public", "priv-b")).toBe(100);
+    expect(store.getCheckpoint("s1", relay, "public", "anon")).toBe(2100);
+    expect(store.getCheckpoint("s2", relay, "dm", "priv")).toBeUndefined();
+    expect(store.getCheckpoint("s2", relay, "dm", "priv-u")).toBe(3000);
+    expect(store.getCheckpoint("s2", relay, "dm", "priv-b")).toBe(400);
+    expect(SCHEMA_VERSION).toBe(3);
+    expect(
+      (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(3);
+    // Verified coverage written from now on is kept.
+    store.advanceCheckpoint("s1", relay, "public", "priv", 4000);
+    store.close();
+    const again = new Store(path);
+    expect(again.getCheckpoint("s1", relay, "public", "priv")).toBe(4000);
     again.close();
   });
 

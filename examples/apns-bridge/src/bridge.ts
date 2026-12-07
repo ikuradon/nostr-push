@@ -33,6 +33,10 @@ const error = (status: number, code: string, headers?: Record<string, string>): 
   ...(headers ? { headers } : {}),
 });
 
+/** Possession check: lifetime of a challenge code and wrong answers before it is dropped. */
+export const CHALLENGE_TTL_SECONDS = 600;
+export const CHALLENGE_MAX_ATTEMPTS = 5;
+
 /** The generic alert shown when the Notification Service Extension cannot rewrite it. */
 export const FALLBACK_ALERT = { title: "Nostr", body: "New notification" };
 
@@ -131,11 +135,52 @@ export class Bridge {
   }
 
   /**
-   * App → bridge: issue a handle bound to one gateway VAPID key. The app authenticates by the
-   * bridge's own means (here a shared token; production bridges use App Attest or accounts).
-   * With `recipient` and `p256dh` the response also carries a `bridge_proof`.
+   * Device-possession check: a background (silent) push carrying a one-time code goes to
+   * `deviceToken`; only an app instance that receives it can complete `verify`. A background
+   * push shows nothing, so an unverified token never sees an alert from this bridge.
    */
-  issueHandle(authorization: string | undefined, body: unknown): BridgeResult {
+  async #challenge(row: HandleRow, deviceToken: string): Promise<BridgeResult | undefined> {
+    const code = randomId(128);
+    this.#store.setChallenge(
+      row.handle,
+      deviceToken === row.device_token && !row.verified ? null : deviceToken,
+      hashSecret(code),
+      this.#now() + CHALLENGE_TTL_SECONDS,
+    );
+    let res: ApnsResponse;
+    try {
+      res = await this.#apns.send({
+        environment: row.environment,
+        deviceToken,
+        headers: {
+          "apns-push-type": "background",
+          "apns-topic": this.#c.apns?.topic ?? "",
+          "apns-expiration": String(this.#now() + CHALLENGE_TTL_SECONDS),
+          "apns-priority": "5",
+        },
+        payload: JSON.stringify({ aps: { "content-available": 1 }, np_challenge: code }),
+      });
+    } catch {
+      return error(503, "vendor_unavailable", { "retry-after": "30" });
+    }
+    if (res.status === 200) {
+      return undefined;
+    }
+    if (res.status === 410 || (res.status === 400 && res.reason === "BadDeviceToken")) {
+      return error(400, "device_token");
+    }
+    return res.status >= 500 || res.status === 429
+      ? error(503, "vendor_unavailable", { "retry-after": String(res.retryAfter ?? 30) })
+      : error(502, "vendor_rejected");
+  }
+
+  /**
+   * App → bridge: issue a handle bound to one gateway VAPID key. The app authenticates by the
+   * bridge's own means (here a shared token; production bridges use App Attest or accounts),
+   * then proves it receives pushes on the device token (`verify`) before the handle forwards
+   * anything or a `bridge_proof` is issued.
+   */
+  async issueHandle(authorization: string | undefined, body: unknown): Promise<BridgeResult> {
     if (!this.#appAuthorized(authorization)) {
       return error(401, "auth");
     }
@@ -150,10 +195,6 @@ export class Bridge {
     if (!isP256Point(b.vapid_public_key)) {
       return error(400, "vapid_public_key");
     }
-    const wantsProof = b.recipient !== undefined || b.p256dh !== undefined;
-    if (wantsProof && (!isLowerHex(b.recipient, 32) || !isP256Point(b.p256dh))) {
-      return error(400, "proof_input");
-    }
     const secret = randomId(256);
     const row: HandleRow = {
       handle: randomId(128),
@@ -165,8 +206,18 @@ export class Bridge {
       secret_hash: hashSecret(secret),
       revoked: 0,
       created_at: this.#now(),
+      verified: 0,
+      pending_token: null,
+      challenge_hash: null,
+      challenge_expires: 0,
+      challenge_attempts: 0,
     };
     this.#store.insert(row);
+    const failed = await this.#challenge(row, row.device_token);
+    if (failed) {
+      this.#store.delete(row.handle);
+      return failed;
+    }
     this.#log.info("handle issued", { handle: this.#log.handle(row.handle), env: environment });
     return {
       status: 201,
@@ -175,8 +226,47 @@ export class Bridge {
         handle_secret: secret,
         endpoint: this.endpointOf(row),
         vapid_public_key: row.vapid_key,
+        verification: "pending",
+      },
+    };
+  }
+
+  /**
+   * App → bridge: the code from the challenge push. Verifies a new handle, or switches a
+   * handle to its pending device token. With `recipient` and `p256dh` the answer carries a
+   * `bridge_proof` (the app uses it for a create, or a re-create after a gateway saw `410`).
+   */
+  verify(handle: string, authorization: string | undefined, body: unknown): BridgeResult {
+    const row = this.#owned(handle, authorization);
+    if (!("handle" in row)) {
+      return row;
+    }
+    const b = (body ?? {}) as Record<string, unknown>;
+    const wantsProof = b.recipient !== undefined || b.p256dh !== undefined;
+    if (wantsProof && (!isLowerHex(b.recipient, 32) || !isP256Point(b.p256dh))) {
+      return error(400, "proof_input");
+    }
+    if (
+      typeof b.code !== "string" ||
+      row.challenge_hash === null ||
+      row.challenge_expires <= this.#now()
+    ) {
+      return error(403, "challenge");
+    }
+    if (!safeEqual(hashSecret(b.code), row.challenge_hash)) {
+      this.#store.failChallenge(handle, CHALLENGE_MAX_ATTEMPTS);
+      return error(403, "challenge");
+    }
+    this.#store.completeChallenge(handle);
+    this.#backoff.delete(handle);
+    const fresh = this.#store.get(handle) as HandleRow;
+    this.#log.info("handle verified", { handle: this.#log.handle(handle) });
+    return {
+      status: 200,
+      body: {
+        endpoint: this.endpointOf(fresh),
         ...(wantsProof
-          ? { bridge_proof: this.#proof(row, b.recipient as string, b.p256dh as string) }
+          ? { bridge_proof: this.#proof(fresh, b.recipient as string, b.p256dh as string) }
           : {}),
       },
     };
@@ -187,6 +277,9 @@ export class Bridge {
     const row = this.#owned(handle, authorization);
     if (!("handle" in row)) {
       return row;
+    }
+    if (!row.verified) {
+      return error(409, "unverified");
     }
     const b = (body ?? {}) as Record<string, unknown>;
     if (!isLowerHex(b.recipient, 32) || !isP256Point(b.p256dh)) {
@@ -201,8 +294,16 @@ export class Bridge {
     };
   }
 
-  /** App → bridge: the vendor token changed; the handle (and so the endpoint) stays. */
-  updateToken(handle: string, authorization: string | undefined, body: unknown): BridgeResult {
+  /**
+   * App → bridge: the vendor token changed; the handle (and so the endpoint) stays. The new
+   * token is held pending and a challenge push goes to it; the mapping changes only when
+   * `verify` gets the code, so a handle secret alone cannot point the handle at another device.
+   */
+  async updateToken(
+    handle: string,
+    authorization: string | undefined,
+    body: unknown,
+  ): Promise<BridgeResult> {
     const row = this.#owned(handle, authorization);
     if (!("handle" in row)) {
       return row;
@@ -211,9 +312,14 @@ export class Bridge {
     if (typeof token !== "string" || !DEVICE_TOKEN.test(token)) {
       return error(400, "device_token");
     }
-    this.#store.updateToken(handle, token.toLowerCase());
-    this.#backoff.delete(handle);
-    return { status: 204 };
+    const failed = await this.#challenge(
+      row.verified ? row : { ...row, device_token: "" },
+      token.toLowerCase(),
+    );
+    if (failed) {
+      return failed;
+    }
+    return { status: 202, body: { verification: "pending" } };
   }
 
   /** App → bridge: revoke the handle; authenticated deliveries then get `410`. */
@@ -238,6 +344,19 @@ export class Bridge {
     headers: Record<string, string | string[] | undefined>,
     body: Uint8Array,
   ): Promise<BridgeResult> {
+    const row = await this.authorizeDelivery(environment, handle, headers);
+    return "handle" in row ? this.forward(row, headers, body) : row;
+  }
+
+  /**
+   * The authentication part of a delivery, run before the body is read: VAPID JWT, known
+   * and verified handle, bound key. Returns the handle row, or the answer to send.
+   */
+  async authorizeDelivery(
+    environment: string,
+    handle: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<HandleRow | BridgeResult> {
     const auth = await verifyVapidAuthorization(header(headers, "authorization"), {
       audience: this.#c.origin,
       now: this.#now(),
@@ -246,12 +365,23 @@ export class Bridge {
       return error(401, "vapid", { "www-authenticate": "vapid" });
     }
     const row = this.#store.get(handle);
-    if (!row || row.environment !== environment) {
+    // An unverified handle was never given a proof, so no gateway can know it yet.
+    if (!row || row.environment !== environment || !row.verified) {
       return error(404, "unknown_handle");
     }
     if (canonicalBase64url(auth.key) !== row.vapid_key) {
       return error(403, "vapid_key");
     }
+    return row;
+  }
+
+  /** The rest of a delivery, for a row `authorizeDelivery` returned. */
+  async forward(
+    row: HandleRow,
+    headers: Record<string, string | string[] | undefined>,
+    body: Uint8Array,
+  ): Promise<BridgeResult> {
+    const handle = row.handle;
     const h = this.#log.handle(handle);
     if (row.revoked || row.token_invalid) {
       return error(410, "gone");

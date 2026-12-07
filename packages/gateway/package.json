@@ -13,6 +13,9 @@
       "@nostr-push/source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./testing": {
+      "@nostr-push/source": "./test/support/harness.ts"
     }
   },
   "scripts": {

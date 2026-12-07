@@ -61,7 +61,7 @@ export interface Ctx {
   close(): Promise<void>;
 }
 
-export const setup = async (over: Partial<BridgeConfig> = {}): Promise<Ctx> => {
+export const setup = async (over: Partial<BridgeConfig> = {}, port = 0): Promise<Ctx> => {
   const now = { t: NOW };
   const config = makeConfig({
     secretKey: TEST_SECRET_KEYS.bridge,
@@ -81,13 +81,13 @@ export const setup = async (over: Partial<BridgeConfig> = {}): Promise<Ctx> => {
   const log = createLogger("debug", "salt", (l) => logs.push(l));
   const bridge = new Bridge({ config, store, apns, log, now: () => now.t });
   const server = createBridgeServer(bridge, { maxBodyBytes: config.maxBodyBytes, log });
-  const port = await listen(server, 0, "127.0.0.1");
+  const bound = await listen(server, port, "127.0.0.1");
   return {
     bridge,
     store,
     apns,
     server,
-    base: `http://127.0.0.1:${port}`,
+    base: `http://127.0.0.1:${bound}`,
     vapid: await generateVapidKeys(),
     logs,
     config,
@@ -120,7 +120,7 @@ export interface Issued {
   handle_secret: string;
   endpoint: string;
   vapid_public_key: string;
-  bridge_proof?: { pubkey: string; expires_at: number; sig: string };
+  bridge_proof?: { pubkey: string; expires_at: number; sig: string } | undefined;
 }
 
 export const issue = async (ctx: Ctx, extra: Record<string, unknown> = {}): Promise<Issued> => {
@@ -139,8 +139,46 @@ export const issue = async (ctx: Ctx, extra: Record<string, unknown> = {}): Prom
   if (r.status !== 201) {
     throw new Error(`issue failed: ${r.status} ${JSON.stringify(r.body)}`);
   }
-  return r.body as Issued;
+  const issued = r.body as Issued;
+  const { recipient, p256dh } = extra;
+  const v = await verify(ctx, issued, {
+    ...(recipient !== undefined ? { recipient } : {}),
+    ...(p256dh !== undefined ? { p256dh } : {}),
+  });
+  if (v.status !== 200) {
+    throw new Error(`verify failed: ${v.status} ${JSON.stringify(v.body)}`);
+  }
+  // Tests count vendor calls from here on.
+  ctx.apns.sent.length = 0;
+  return { ...issued, ...(v.body as { bridge_proof?: Issued["bridge_proof"] }) };
 };
+
+/** The code of the latest challenge push (what the app reads from the background push). */
+export const lastChallenge = (ctx: Ctx): string => {
+  for (let i = ctx.apns.sent.length - 1; i >= 0; i--) {
+    const r = ctx.apns.sent[i] as ApnsRequest;
+    if (r.headers["apns-push-type"] === "background") {
+      return (JSON.parse(r.payload) as { np_challenge: string }).np_challenge;
+    }
+  }
+  throw new Error("no challenge sent");
+};
+
+export const verify = (
+  ctx: Ctx,
+  h: Pick<Issued, "handle" | "handle_secret">,
+  extra: Record<string, unknown> = {},
+  code = lastChallenge(ctx),
+) =>
+  call(
+    ctx,
+    "POST",
+    `/v1/handles/${h.handle}/verify`,
+    { code, ...extra },
+    {
+      authorization: `Bearer ${h.handle_secret}`,
+    },
+  );
 
 /** A gateway-style RFC 8030 delivery to the bridge endpoint (rewritten to the test port). */
 export const push = async (

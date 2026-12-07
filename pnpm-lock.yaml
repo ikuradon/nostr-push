@@ -26,6 +26,10 @@ importers:
       '@nostr-push/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+    devDependencies:
+      '@nostr-push/gateway':
+        specifier: workspace:*
+        version: link:../../packages/gateway
 
   packages/gateway:
     dependencies:

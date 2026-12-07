@@ -43,7 +43,7 @@ const json = (b: Uint8Array): unknown => {
 };
 
 const DELIVERY = /^\/v1\/apns\/([a-z]+)\/([A-Za-z0-9_-]{1,64})$/;
-const HANDLE = /^\/v1\/handles\/([A-Za-z0-9_-]{1,64})(\/proof|\/token)?$/;
+const HANDLE = /^\/v1\/handles\/([A-Za-z0-9_-]{1,64})(\/proof|\/token|\/verify)?$/;
 
 export const createBridgeServer = (
   bridge: Bridge,
@@ -75,15 +75,22 @@ export const createBridgeServer = (
         send(res, { status: 200, body: { ok: true } });
         return;
       }
-      const body = await readBody(req, opts.maxBodyBytes);
-      const auth = req.headers.authorization;
       const d = DELIVERY.exec(path);
       if (d && method === "POST") {
-        send(res, await bridge.deliver(d[1] as string, d[2] as string, req.headers, body));
+        // Authenticate (VAPID, handle, bound key) before reading or limiting the body, so an
+        // unauthenticated sender learns nothing from the size check either.
+        const row = await bridge.authorizeDelivery(d[1] as string, d[2] as string, req.headers);
+        if (!("handle" in row)) {
+          send(res, row, { connection: "close" });
+          return;
+        }
+        send(res, await bridge.forward(row, req.headers, await readBody(req, opts.maxBodyBytes)));
         return;
       }
+      const body = await readBody(req, opts.maxBodyBytes);
+      const auth = req.headers.authorization;
       if (path === "/v1/handles" && method === "POST") {
-        send(res, bridge.issueHandle(auth, json(body)));
+        send(res, await bridge.issueHandle(auth, json(body)));
         return;
       }
       const h = HANDLE.exec(path);
@@ -94,7 +101,11 @@ export const createBridgeServer = (
           return;
         }
         if (h[2] === "/token" && method === "PUT") {
-          send(res, bridge.updateToken(handle, auth, json(body)));
+          send(res, await bridge.updateToken(handle, auth, json(body)));
+          return;
+        }
+        if (h[2] === "/verify" && method === "POST") {
+          send(res, bridge.verify(handle, auth, json(body)));
           return;
         }
         if (h[2] === undefined && method === "DELETE") {

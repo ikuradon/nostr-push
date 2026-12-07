@@ -9,10 +9,12 @@ import {
   call,
   DEVICE_TOKEN,
   issue,
+  lastChallenge,
   NOW,
   newDevice,
   push,
   setup,
+  verify,
   wpOf,
 } from "./support.ts";
 
@@ -49,7 +51,6 @@ describe("key document and issuance", () => {
       [{ ...base, device_token: "xyz" }, "device_token"],
       [{ ...base, vapid_public_key: "AAAA" }, "vapid_public_key"],
       [{ ...base, environment: "staging" }, "environment"],
-      [{ ...base, recipient: "AB".repeat(32), p256dh: ctx.vapid.publicKey }, "proof_input"],
     ];
     for (const [b, code] of cases) {
       const r = await call(ctx, "POST", "/v1/handles", b, auth);
@@ -233,9 +234,12 @@ describe("APNs response mapping (GUIDE §3)", () => {
       { device_token: "cd".repeat(32) },
       { authorization: `Bearer ${h.handle_secret}` },
     );
-    expect(r.status).toBe(204);
+    expect(r.status).toBe(202);
+    // Still 410 until the new token's possession check completes.
+    expect((await push(ctx, h.endpoint)).status).toBe(410);
+    expect((await verify(ctx, h)).status).toBe(200);
     expect((await push(ctx, h.endpoint)).status).toBe(201);
-    expect(ctx.apns.sent[1]?.deviceToken).toBe("cd".repeat(32));
+    expect(ctx.apns.sent.at(-1)?.deviceToken).toBe("cd".repeat(32));
   });
 
   it("answers 503 instead of 410 when the token changed while the request was in flight", async () => {
@@ -317,5 +321,115 @@ describe("logging", () => {
     ]) {
       expect(all).not.toContain(needle);
     }
+  });
+});
+
+describe("device possession (review round 1)", () => {
+  const auth = { authorization: `Bearer ${APP_TOKEN}` };
+  const issueOnly = async () => {
+    const r = await call(
+      ctx,
+      "POST",
+      "/v1/handles",
+      { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey },
+      auth,
+    );
+    expect(r.status).toBe(201);
+    return r.body as { handle: string; handle_secret: string; endpoint: string };
+  };
+
+  it("sends a silent challenge and withholds proofs and delivery until it is answered", async () => {
+    const h = await issueOnly();
+    expect(h).not.toHaveProperty("bridge_proof");
+    const challenge = ctx.apns.sent[0];
+    expect(challenge?.deviceToken).toBe(DEVICE_TOKEN);
+    expect(challenge?.headers["apns-push-type"]).toBe("background");
+    expect(JSON.parse(challenge?.payload ?? "{}").aps).toEqual({ "content-available": 1 });
+    // Unverified: no proof, no forwarding (the handle is unknown to gateways).
+    const device = await newDevice();
+    const proofReq = { recipient: TEST_PUBKEYS.bob, p256dh: device.p256dh };
+    const bearer = { authorization: `Bearer ${h.handle_secret}` };
+    expect(
+      (await call(ctx, "POST", `/v1/handles/${h.handle}/proof`, proofReq, bearer)).status,
+    ).toBe(409);
+    expect((await push(ctx, h.endpoint)).status).toBe(404);
+    expect(ctx.apns.sent).toHaveLength(1);
+    // The answer needs the handle secret and the code.
+    expect((await verify(ctx, { ...h, handle_secret: "wrong" })).status).toBe(401);
+    expect((await verify(ctx, h, proofReq, "not-the-code")).status).toBe(403);
+    expect(
+      (await verify(ctx, h, { recipient: "AB".repeat(32), p256dh: device.p256dh })).status,
+    ).toBe(400);
+    const ok = await verify(ctx, h, proofReq);
+    expect(ok.status).toBe(200);
+    expect(ok.body).toHaveProperty("bridge_proof");
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    // Single use.
+    expect((await verify(ctx, h)).status).toBe(403);
+  });
+
+  it("drops a challenge after too many wrong codes or when it expires", async () => {
+    const h = await issueOnly();
+    const code = lastChallenge(ctx);
+    for (let i = 0; i < 5; i++) {
+      expect((await verify(ctx, h, {}, `wrong-${i}`)).status).toBe(403);
+    }
+    expect((await verify(ctx, h, {}, code)).status).toBe(403);
+    const h2 = await issueOnly();
+    ctx.now.t += 601;
+    expect((await verify(ctx, h2)).status).toBe(403);
+  });
+
+  it("refuses a device token APNs rejects and keeps no handle", async () => {
+    ctx.apns.answers.push({ status: 400, reason: "BadDeviceToken" });
+    const r = await call(
+      ctx,
+      "POST",
+      "/v1/handles",
+      { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey },
+      auth,
+    );
+    expect(r).toMatchObject({ status: 400, body: { error: "device_token" } });
+    expect(ctx.store.db.prepare("SELECT COUNT(*) AS n FROM handles").get()).toEqual({ n: 0 });
+  });
+
+  it("does not let a handle secret alone point the handle at another device", async () => {
+    const h = await issue(ctx);
+    const other = "cd".repeat(32);
+    const r = await call(
+      ctx,
+      "PUT",
+      `/v1/handles/${h.handle}/token`,
+      { device_token: other },
+      { authorization: `Bearer ${h.handle_secret}` },
+    );
+    expect(r.status).toBe(202);
+    expect(ctx.apns.sent.at(-1)).toMatchObject({
+      deviceToken: other,
+      headers: { "apns-push-type": "background" },
+    });
+    // Without the code, alerts still go to the verified device only.
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    expect(ctx.apns.sent.at(-1)?.deviceToken).toBe(DEVICE_TOKEN);
+    expect((await verify(ctx, h, {}, "guess")).status).toBe(403);
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    expect(ctx.apns.sent.at(-1)?.deviceToken).toBe(DEVICE_TOKEN);
+    // With the code (the other device received it), the mapping moves.
+    expect((await verify(ctx, h)).status).toBe(200);
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    expect(ctx.apns.sent.at(-1)?.deviceToken).toBe(other);
+  });
+});
+
+describe("authentication before body size (review round 1)", () => {
+  it("answers 401/403, not 413, to an unauthenticated oversized delivery", async () => {
+    const h = await issue(ctx);
+    const big = new Uint8Array(ctx.config.maxBodyBytes + 1024);
+    expect((await push(ctx, h.endpoint, { body: big, vapid: null })).status).toBe(401);
+    expect(
+      (await push(ctx, h.endpoint, { body: big, vapid: await generateVapidKeys() })).status,
+    ).toBe(403);
+    expect((await push(ctx, h.endpoint, { body: big })).status).toBe(413);
+    expect(ctx.apns.sent).toHaveLength(0);
   });
 });

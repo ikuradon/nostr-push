@@ -16,6 +16,14 @@ export interface HandleRow {
   secret_hash: string;
   revoked: number;
   created_at: number;
+  /** 1 once the app proved it receives pushes on `device_token` (device-possession check). */
+  verified: number;
+  /** A new device token waiting for its possession check; the current mapping stays. */
+  pending_token: string | null;
+  /** SHA-256 of the outstanding challenge code, its expiry and failed attempts. */
+  challenge_hash: string | null;
+  challenge_expires: number;
+  challenge_attempts: number;
 }
 
 export const hashSecret = (s: string): string => createHash("sha256").update(s).digest("hex");
@@ -37,7 +45,12 @@ export class HandleStore {
         vapid_key TEXT NOT NULL,
         secret_hash TEXT NOT NULL,
         revoked INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 0,
+        pending_token TEXT,
+        challenge_hash TEXT,
+        challenge_expires INTEGER NOT NULL DEFAULT 0,
+        challenge_attempts INTEGER NOT NULL DEFAULT 0
       );
     `);
   }
@@ -46,7 +59,8 @@ export class HandleStore {
     this.db
       .prepare(
         `INSERT INTO handles (handle, environment, device_token, token_rev, token_invalid,
-           vapid_key, secret_hash, revoked, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+           vapid_key, secret_hash, revoked, created_at, verified, pending_token, challenge_hash,
+           challenge_expires, challenge_attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         row.handle,
@@ -58,6 +72,11 @@ export class HandleStore {
         row.secret_hash,
         row.revoked,
         row.created_at,
+        row.verified,
+        row.pending_token,
+        row.challenge_hash,
+        row.challenge_expires,
+        row.challenge_attempts,
       );
   }
 
@@ -75,6 +94,55 @@ export class HandleStore {
          WHERE handle = ?`,
       )
       .run(deviceToken, handle);
+  }
+
+  /** Starts a possession check (for the current token, or for `pendingToken`). */
+  setChallenge(handle: string, pendingToken: string | null, hash: string, expires: number): void {
+    this.db
+      .prepare(
+        `UPDATE handles SET pending_token = ?, challenge_hash = ?, challenge_expires = ?,
+           challenge_attempts = 0 WHERE handle = ?`,
+      )
+      .run(pendingToken, hash, expires, handle);
+  }
+
+  /** Counts a wrong code; the challenge is dropped after `max` failures. */
+  failChallenge(handle: string, max: number): void {
+    this.db
+      .prepare(
+        `UPDATE handles SET challenge_attempts = challenge_attempts + 1,
+           challenge_hash = CASE WHEN challenge_attempts + 1 >= ? THEN NULL ELSE challenge_hash END
+         WHERE handle = ?`,
+      )
+      .run(max, handle);
+  }
+
+  /**
+   * The check passed: the handle is verified and a pending token (if any) becomes the
+   * mapping, which clears the invalid-token flag.
+   */
+  completeChallenge(handle: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.get(handle);
+      if (row?.pending_token) {
+        this.updateToken(handle, row.pending_token);
+      }
+      this.db
+        .prepare(
+          `UPDATE handles SET verified = 1, pending_token = NULL, challenge_hash = NULL,
+             challenge_expires = 0, challenge_attempts = 0 WHERE handle = ?`,
+        )
+        .run(handle);
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  delete(handle: string): void {
+    this.db.prepare("DELETE FROM handles WHERE handle = ?").run(handle);
   }
 
   /** Marks the token invalid only if it is still revision `rev`. Returns whether it was. */

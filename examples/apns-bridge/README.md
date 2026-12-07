@@ -6,6 +6,13 @@ still-encrypted RFC 8291 body to APNs; only the app's Notification Service Exten
 decrypt it. This is an example: the app authentication is a shared token, and there are no
 real Apple credentials in this repository.
 
+> **Not for production as is.** `APP_AUTH_TOKEN` is one static secret shipped in every copy
+> of the app, so anyone who extracts it can ask for handles, and there is no rate limit on
+> issuance. The device-possession check below keeps such a caller from binding someone
+> else's device token (they never receive its challenge), but a production bridge should
+> authenticate app instances (App Attest / DeviceCheck, or accounts) and rate-limit
+> issuance per app instance and per device token.
+
 ```sh
 cp .env.example .env   # fill in keys; never commit them
 pnpm --filter @nostr-push/example-apns-bridge build
@@ -17,14 +24,25 @@ node --env-file=.env examples/apns-bridge/dist/main.js
 | Who | Request | Auth | Result |
 | --- | --- | --- | --- |
 | anyone | `GET /.well-known/nostr-push-bridge.json` | none (CORS `*`) | `{"pubkeys": [...]}` |
-| app | `POST /v1/handles` `{environment?, device_token, vapid_public_key, recipient?, p256dh?}` | `Bearer APP_AUTH_TOKEN` | `201 {handle, handle_secret, endpoint, vapid_public_key, bridge_proof?}` |
-| app | `POST /v1/handles/<handle>/proof` `{recipient, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}` |
-| app | `PUT /v1/handles/<handle>/token` `{device_token}` | `Bearer handle_secret` | `204` (handle and endpoint unchanged) |
+| app | `POST /v1/handles` `{environment?, device_token, vapid_public_key}` | `Bearer APP_AUTH_TOKEN` | `201 {handle, handle_secret, endpoint, vapid_public_key, verification: "pending"}`; a challenge push goes to `device_token` |
+| app | `POST /v1/handles/<handle>/verify` `{code, recipient?, p256dh?}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof?}`; `403 challenge` for a wrong, used or expired code |
+| app | `POST /v1/handles/<handle>/proof` `{recipient, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}`; `409 unverified` before `verify` |
+| app | `PUT /v1/handles/<handle>/token` `{device_token}` | `Bearer handle_secret` | `202 {verification: "pending"}`; a challenge push goes to the new token |
 | app | `DELETE /v1/handles/<handle>` | `Bearer handle_secret` | `204` (handle revoked) |
 | gateway | `POST /v1/apns/<production\|sandbox>/<handle>` (RFC 8030) | VAPID | see below |
 
 - A handle is issued for **one gateway VAPID public key** (an RFC 8292 §4 restricted
   subscription). An app that uses several gateways gets one handle per gateway.
+- **Device possession.** Issuance and token changes send a background push
+  (`apns-push-type: background`, `{"aps":{"content-available":1},"np_challenge":"<code>"}`,
+  nothing shown) to the device token. The app reads `np_challenge` in
+  `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)` and posts it to
+  `verify` within 10 minutes (5 wrong codes drop the challenge). Until then a new handle
+  forwards nothing and gets no proof, and a changed token is held pending while deliveries
+  keep going to the verified token. If the challenge does not arrive (iOS may delay or drop
+  background pushes), the app repeats the issuance or the `PUT …/token`, which sends a new
+  code. An APNs `BadDeviceToken`/`410` on the challenge answers `400 device_token` (and an
+  issuance keeps no handle).
 - `bridge_proof` signs `["nostr-push-bridge-proof",1,endpoint,vapid_public_key,recipient,p256dh,expires_at]`
   with BIP-340 (`PROOF_TTL_SECONDS`, default 10 minutes). The app passes `endpoint` and
   `bridge_proof` to the gateway's create or `PUT /endpoint`. Several accounts on one device
@@ -33,10 +51,12 @@ node --env-file=.env examples/apns-bridge/dist/main.js
 ## Delivery
 
 In this order, so nothing about a handle is disclosed and nothing is forwarded to an
-unauthenticated sender:
+unauthenticated sender. Steps 1–3 run on the headers before the body is read, so an
+unauthenticated oversized request also gets `401`/`403`, never `413`:
 
 1. VAPID `Authorization` missing, malformed, badly signed, wrong `aud` or expired → `401`.
-2. Unknown handle, or the path's environment differs from the handle's → `404`.
+2. Unknown or not yet verified handle, or the path's environment differs from the handle's →
+   `404`.
 3. VAPID `k` is not the key the handle is bound to → `403`.
 4. Revoked handle, or a device token APNs already reported unregistered → `410`.
 5. `Content-Encoding` other than `aes128gcm` → `415`; missing `TTL` or bad `Urgency` → `400`.
@@ -84,5 +104,24 @@ times out (about 30 seconds).
 - **Routing.** APNs assigns the notification identifier, so store `sub` and `to` (and the event
   `id`) in `userInfo` for tap routing and dedupe; the same event can arrive twice.
 - **Token changes.** When `didRegisterForRemoteNotificationsWithDeviceToken` reports a new
-  token, call `PUT /v1/handles/<handle>/token`; the endpoint stays the same, so the gateway
-  subscriptions need no change.
+  token, call `PUT /v1/handles/<handle>/token` and answer the challenge with `verify`; the
+  endpoint stays the same, so gateway subscriptions that are still `active` need no change.
+
+## Recovery after `410`
+
+When APNs reports the old token unregistered, the bridge answers `410` and the gateway marks
+every subscription on that endpoint `gone`; it sends nothing to them again, even after the
+bridge mapping is fixed. Updating the token at the bridge is therefore not enough. In the
+foreground, after the token change is verified, the app does this **for each account** that
+used the handle:
+
+1. Get a fresh proof: `verify` with `recipient` and `p256dh` (right after the token change),
+   or `POST /v1/handles/<handle>/proof`.
+2. `PUT /subscriptions/<id>/endpoint` at the gateway with the same `endpoint`, the account's
+   `keys`, `vapid_public_key` and the fresh `bridge_proof` (bearer token; same origin). The
+   gateway answers `200` and the subscription is `active` again. A re-create (NIP-98 `POST
+   /subscriptions` with the same endpoint and the fresh proof) revives it as well.
+
+The app can tell that this is needed from `GET /subscriptions/<id>` (`status: "gone"`). The
+end-to-end test `test/through-gateway.test.ts` runs this sequence against the reference
+gateway.

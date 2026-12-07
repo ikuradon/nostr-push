@@ -23,5 +23,8 @@
   },
   "dependencies": {
     "@nostr-push/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@nostr-push/gateway": "workspace:*"
   }
 }

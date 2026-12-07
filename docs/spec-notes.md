@@ -142,5 +142,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     malformed, badly signed, wrong-audience or expired JWT and `403` for a valid JWT by another
     key, matching RFC 8292 §4.2.
 26. **Handle issuance API.** The NIP leaves the app ↔ bridge API private; the example's
-    `POST /v1/handles` and the proof re-issue for additional accounts on one device are its
-    own design.
+    `POST /v1/handles`, the device-possession challenge (`verify`) and the proof re-issue
+    for additional accounts on one device are its own design.
+27. **Recovery after a bridge `410`.** A token change keeps the bridge endpoint, but the
+    gateway already marked the subscription `gone`. The NIP's revive paths (`PUT /endpoint`
+    or a re-create) both need a fresh `bridge_proof`; nothing in the NIP lets a bridge tell
+    the gateway that a handle works again, so recovery is a client action per account.

@@ -1,0 +1,30 @@
+{
+  "name": "@nostr-push/example-apns-bridge",
+  "version": "0.1.0",
+  "description": "Example Web Push to APNs blind bridge for NIP-WP (handles, bridge_proof, response mapping)",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "nostr-push-apns-bridge": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@nostr-push/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "dev": "node --conditions=@nostr-push/source src/main.ts"
+  },
+  "dependencies": {
+    "@nostr-push/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@nostr-push/gateway": "workspace:*"
+  }
+}

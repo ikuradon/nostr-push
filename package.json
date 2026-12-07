@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "pnpm -r --filter './packages/*' run build",
+    "build": "pnpm -r run build",
     "lint": "biome ci .",
     "format": "biome format --write .",
     "fix": "biome check --write .",

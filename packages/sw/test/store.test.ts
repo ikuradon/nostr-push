@@ -117,6 +117,14 @@ describe.each<[string, () => RecordStore]>([
     expect(await s.getValue("k")).toBe(1);
   });
 
+  it("rejects an async fn and keeps the stored value", async () => {
+    const s = make();
+    await s.setValue("k", { n: 1 });
+    const asyncFn = (async () => ({ n: 2 })) as unknown as () => { n: number };
+    await expect(update(s, "k", asyncFn)).rejects.toThrow(TypeError);
+    expect(await s.getValue("k")).toEqual({ n: 1 });
+  });
+
   it("does not lose a concurrent increment", async () => {
     const s = make();
     await s.setValue("k", 0);

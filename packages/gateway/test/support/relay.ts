@@ -106,6 +106,10 @@ export class TestRelay {
   readonly held: { subId: string; send: () => void }[] = [];
   /** Connections accepted so far. */
   connections = 0;
+  /** The relay's public service URL: when set, AUTH must carry it as the `relay` tag. */
+  serviceUrl: string | undefined;
+  /** `Host` header of every accepted upgrade request. */
+  readonly hosts: string[] = [];
   #wss: WebSocketServer | undefined;
   #clients = new Set<Client>();
   port = 0;
@@ -118,7 +122,10 @@ export class TestRelay {
     this.#wss = new WebSocketServer({ host: "127.0.0.1", port });
     await new Promise<void>((resolve) => this.#wss?.once("listening", () => resolve()));
     this.port = (this.#wss.address() as AddressInfo).port;
-    this.#wss.on("connection", (ws) => this.#onConnection(ws));
+    this.#wss.on("connection", (ws, req) => {
+      this.hosts.push(req.headers.host ?? "");
+      this.#onConnection(ws);
+    });
   }
 
   async stop(): Promise<void> {
@@ -291,7 +298,9 @@ export class TestRelay {
           !this.rejectAuth &&
           verifyEvent(e) &&
           e.kind === 22242 &&
-          e.tags.some((t) => t[0] === "challenge" && t[1] === c.challenge);
+          e.tags.some((t) => t[0] === "challenge" && t[1] === c.challenge) &&
+          (this.serviceUrl === undefined ||
+            e.tags.some((t) => t[0] === "relay" && t[1] === this.serviceUrl));
         if (ok) {
           c.authed = e.pubkey;
         }

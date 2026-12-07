@@ -94,22 +94,20 @@ export type LookupFn = (
 ) => void;
 
 /**
- * A `lookup` for sockets that resolves, refuses private addresses (unless allowed) and makes
- * the socket connect to the address that was checked.
+ * A `lookup` for sockets that resolves, keeps the addresses `accept` allows and makes the
+ * socket connect to the first of them (the address that was checked).
  */
-export const checkedLookup =
-  (allowPrivate: boolean): LookupFn =>
+const filteredLookup =
+  (accept: (address: string) => boolean, refusal: string): LookupFn =>
   (hostname, options, cb) => {
     dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
       if (err) {
         cb(err, "");
         return;
       }
-      const list = addresses as LookupAddress[];
-      const ok = allowPrivate ? list : list.filter((a) => !isPrivateAddress(a.address));
-      const first = ok[0];
+      const first = (addresses as LookupAddress[]).find((a) => accept(a.address));
       if (!first) {
-        cb(new EndpointRefused("no public address"), "");
+        cb(new EndpointRefused(refusal), "");
         return;
       }
       if ((options as { all?: boolean }).all) {
@@ -119,6 +117,22 @@ export const checkedLookup =
       }
     });
   };
+
+/** A `lookup` that refuses private addresses (unless allowed). */
+export const checkedLookup = (allowPrivate: boolean): LookupFn =>
+  allowPrivate
+    ? filteredLookup(() => true, "no address")
+    : filteredLookup((a) => !isPrivateAddress(a), "no public address");
+
+/**
+ * A `lookup` for an operator's relay dial URL (trusted configuration, never user input): any
+ * address, or with `privateOnly` (a `ws:` dial URL) private addresses only, so that plain
+ * `ws:` never leaves the internal network.
+ */
+export const dialLookup = (privateOnly: boolean): LookupFn =>
+  privateOnly
+    ? filteredLookup((a) => isPrivateAddress(a), "no private address")
+    : filteredLookup(() => true, "no address");
 
 export interface HttpResponse {
   status: number;

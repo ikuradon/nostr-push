@@ -7,6 +7,7 @@ import {
   normalizeRelayUrl,
   type PushOrigin,
 } from "@nostr-push/protocol";
+import { checkDialUrl, RelayRefused } from "./relay/connection.ts";
 
 export type MayReadMode =
   | { type: "deny" }
@@ -46,6 +47,14 @@ export interface GatewayConfig {
    * relay connections. Off by default (relays need `wss:` and a public address).
    */
   allowPrivateRelays: boolean;
+  /**
+   * Socket target per attached relay (normalized canonical URL → dial URL), for a relay the
+   * gateway reaches on an internal network. The canonical URL stays the relay's identity
+   * (AUTH `relay` tag, checkpoints, diagnostics, metrics, logs); the dial URL is only where
+   * the socket goes. Trusted operator configuration: it may be private, and `ws:` only to
+   * private addresses. Never logged.
+   */
+  relayDialUrls: Record<string, string>;
   /** Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop. */
   trustProxy: boolean;
   timing: GatewayTiming;
@@ -134,6 +143,58 @@ const parseMayRead = (v: string | undefined): MayReadMode => {
   throw new Error("MAY_READ must be deny, p-tag or command:<path>");
 };
 
+/**
+ * Validates dial URLs: each key must be an attached relay with a `wss:` canonical URL (its
+ * public identity), each value a valid dial URL. Errors name the relay, never the dial URL.
+ */
+const dialUrls = (
+  raw: Record<string, string>,
+  attached: readonly string[],
+): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const [canonical, dial] of Object.entries(raw)) {
+    const key = normalizeRelayUrl(canonical);
+    if (!attached.includes(key)) {
+      throw new Error(`RELAY_DIAL_URLS: ${key} is not an attached relay`);
+    }
+    if (new URL(key).protocol !== "wss:") {
+      throw new Error(`RELAY_DIAL_URLS: the canonical URL ${key} must be wss:`);
+    }
+    if (key in out) {
+      throw new Error(`RELAY_DIAL_URLS: ${key} is listed twice`);
+    }
+    if (typeof dial !== "string") {
+      throw new Error(`RELAY_DIAL_URLS: the dial URL for ${key} must be a string`);
+    }
+    try {
+      checkDialUrl(dial);
+    } catch (e) {
+      if (e instanceof RelayRefused) {
+        throw new Error(`RELAY_DIAL_URLS: dial URL for ${key}: ${e.message}`);
+      }
+      throw e;
+    }
+    out[key] = dial;
+  }
+  return out;
+};
+
+const parseDialUrls = (v: string | undefined): Record<string, string> => {
+  if (!v) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(v);
+  } catch {
+    parsed = undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("RELAY_DIAL_URLS must be a JSON object of attached relay URL → dial URL");
+  }
+  return parsed as Record<string, string>;
+};
+
 export interface ConfigInput extends Partial<Omit<GatewayConfig, "timing" | "limits">> {
   timing?: Partial<GatewayTiming>;
   limits?: Partial<GatewayLimits>;
@@ -162,6 +223,8 @@ export const makeConfig = (
   if (c.attachedRelays.length === 0) {
     throw new Error("at least one attached relay is required (relay-attached mode)");
   }
+  const attachedRelays = c.attachedRelays.map((u) => normalizeRelayUrl(u));
+  const relayDialUrls = dialUrls(c.relayDialUrls ?? {}, attachedRelays);
   const timing = { ...DEFAULT_TIMING, ...c.timing };
   const limits = { ...DEFAULT_LIMITS, ...c.limits };
   if (limits.max_body_bytes < 524288) {
@@ -181,7 +244,7 @@ export const makeConfig = (
     secretKey: c.secretKey,
     pubkey: getPublicKey(c.secretKey),
     vapid: c.vapid,
-    attachedRelays: c.attachedRelays.map((u) => normalizeRelayUrl(u)),
+    attachedRelays,
     pushOrigins: c.pushOrigins,
     access: c.access ?? "open",
     approvedPubkeys: c.approvedPubkeys ?? new Set(),
@@ -193,6 +256,7 @@ export const makeConfig = (
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
     allowPrivateRelays: c.allowPrivateRelays ?? false,
+    relayDialUrls,
     trustProxy: c.trustProxy ?? false,
     timing,
   };
@@ -242,6 +306,7 @@ export const loadConfig = (
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",
     allowPrivateRelays: env.ALLOW_PRIVATE_RELAYS === "1",
+    relayDialUrls: parseDialUrls(env.RELAY_DIAL_URLS),
     trustProxy: env.TRUST_PROXY === "1",
   });
 };

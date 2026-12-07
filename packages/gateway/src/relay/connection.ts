@@ -16,12 +16,20 @@
  * Network policy (as for push endpoints): `wss:` only, and the socket connects to an address
  * resolved and checked against the private ranges. `allowPrivate` is the operator's explicit
  * exception for a colocated relay (`ALLOW_PRIVATE_RELAYS=1`); it also permits `ws:`.
+ *
+ * Dial URL (`RELAY_DIAL_URLS`): the operator may name a different socket target for an
+ * attached relay, e.g. the relay's address on an internal network, so that the relay sees the
+ * gateway as the socket peer. `url` stays the relay's identity: the NIP-42 `relay` tag, the
+ * `Host` header of the upgrade request, logs, checkpoints, diagnostics and metrics all use it.
+ * The dial URL is trusted operator configuration, so it may resolve to private addresses
+ * (unlike the URLs the policy above guards); `ws:` is allowed only if every address it
+ * connects to is private. It is never logged.
  */
 import { isIP } from "node:net";
 import { type EventTemplate, KIND, type NostrEvent, unixNow } from "@nostr-push/protocol";
 import WebSocket from "ws";
 import type { Logger } from "../log.ts";
-import { checkedLookup, isPrivateAddress } from "../net.ts";
+import { checkedLookup, dialLookup, isPrivateAddress } from "../net.ts";
 
 export type Filter = Record<string, unknown>;
 
@@ -48,6 +56,8 @@ export interface ConnectionOptions {
   label: "anon" | "priv";
   /** Operator exception: allow `ws:` and private addresses (colocated relay). */
   allowPrivate?: boolean;
+  /** Socket target in place of `url` (operator configuration; see `checkDialUrl`). */
+  dialUrl?: string;
 }
 
 export class RelayRefused extends Error {}
@@ -61,6 +71,31 @@ export const checkRelayUrl = (url: string, allowPrivate: boolean): URL => {
   const host = u.hostname.replace(/^\[|\]$/g, "");
   if (!allowPrivate && isIP(host) && isPrivateAddress(host)) {
     throw new RelayRefused("private relay address");
+  }
+  return u;
+};
+
+/**
+ * Checks an operator dial URL (throws `RelayRefused`): `ws:` or `wss:`, no userinfo or
+ * fragment, and `ws:` not to a public IP literal. A `ws:` host name is checked when it
+ * resolves (`dialLookup`). Messages never include the URL.
+ */
+export const checkDialUrl = (url: string): URL => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new RelayRefused("invalid dial URL");
+  }
+  if (u.protocol !== "wss:" && u.protocol !== "ws:") {
+    throw new RelayRefused("dial URL must be ws: or wss:");
+  }
+  if (u.username || u.password || u.hash) {
+    throw new RelayRefused("dial URL must not have userinfo or a fragment");
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (u.protocol === "ws:" && isIP(host) && !isPrivateAddress(host)) {
+    throw new RelayRefused("ws: dial URL must be a private address");
   }
   return u;
 };
@@ -169,15 +204,26 @@ export class RelayConnection {
     this.#ready = false;
     this.generation++;
     const allowPrivate = this.#opts.allowPrivate === true;
+    const dialUrl = this.#opts.dialUrl;
     let ws: WebSocket;
     try {
-      checkRelayUrl(this.url, allowPrivate);
-      ws = new WebSocket(this.url, {
-        lookup: checkedLookup(allowPrivate) as never,
+      const common = {
         handshakeTimeout: 10000,
         followRedirects: false,
         maxPayload: 4 * 1024 * 1024,
-      });
+      };
+      if (dialUrl === undefined) {
+        checkRelayUrl(this.url, allowPrivate);
+        ws = new WebSocket(this.url, { ...common, lookup: checkedLookup(allowPrivate) as never });
+      } else {
+        const target = checkDialUrl(dialUrl);
+        ws = new WebSocket(target, {
+          ...common,
+          lookup: dialLookup(target.protocol === "ws:") as never,
+          // The relay's own name, as it would see it from a public client.
+          headers: { Host: new URL(this.url).host },
+        });
+      }
     } catch (e) {
       if (e instanceof RelayRefused) {
         this.refused = e.message;
@@ -217,8 +263,11 @@ export class RelayConnection {
       this.#scheduleReconnect();
     };
     ws.onerror = (e) => {
-      if (/no public address/.test(String(e.message))) {
+      const m = String(e.message);
+      if (/no public address/.test(m)) {
         this.refused = "private relay address";
+      } else if (/no private address/.test(m)) {
+        this.refused = "ws: dial URL must resolve to a private address";
       }
       // onclose follows
     };

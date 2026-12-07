@@ -226,7 +226,8 @@ push.onNotificationClick((click) => {
   `relays` when the app gives it (an array or `(account) => relays`; authoritative, also when
   `[]`), otherwise the account's NIP-65 read relays, its `extra` relays at the gateway and,
   when its `attached` source is on, the gateway's attached relays whose NIP-11 document names
-  this gateway as `push_gateway`. The NIP-65 list is the newest verified `kind:10002` found on
+  this gateway as `push_gateway` (served at the relay's own URL: a redirect, or a body over
+  64 KiB, is not a confirmation). The NIP-65 list is the newest verified `kind:10002` found on
   the confirmed attached relays and the gateway's `fallback_relays` within
   `tapTimeouts.relays`; it is cached for 24 h, and the cached list (even an expired one) is
   used when a lookup finds nothing newer. Never the payload's relay hint; fallback relays are

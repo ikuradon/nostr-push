@@ -193,16 +193,38 @@ export const confirmAttachedRelays = async (
   return listed.filter((_, i) => confirmed[i]);
 };
 
-/** A `fetchNip11` on `fetch`: `Accept: application/nostr+json`, bounded by `timeoutMs`. */
+/** Larger NIP-11 documents are not read (not confirmed). */
+const MAX_NIP11_BYTES = 64 * 1024;
+
+/**
+ * A `fetchNip11` on `fetch`: `Accept: application/nostr+json`, bounded by `timeoutMs`. Only the
+ * relay's own URL counts: a redirect is an error. At most 64 KiB of the body are read (with or
+ * without `Content-Length`); a larger body is cancelled and is an error.
+ */
 export const nip11Fetch =
   (fetchFn: typeof fetch, timeoutMs: number) =>
   async (url: string): Promise<unknown> => {
     const res = await fetchFn(url, {
       headers: { Accept: "application/nostr+json" },
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) {
-      throw new Error(`NIP-11 ${res.status}`);
+    const body = res.body?.getReader();
+    if (!res.ok || res.redirected || !body) {
+      throw new Error("NIP-11");
     }
-    return res.json();
+    const chunks: BlobPart[] = [];
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await body.read();
+      if (done) {
+        return JSON.parse(await new Blob(chunks).text());
+      }
+      bytes += value.length;
+      if (bytes > MAX_NIP11_BYTES) {
+        await body.cancel();
+        throw new Error("NIP-11");
+      }
+      chunks.push(value);
+    }
   };

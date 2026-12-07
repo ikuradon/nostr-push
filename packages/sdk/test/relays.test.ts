@@ -1,9 +1,11 @@
 /** SDK-side verification of fetched events, NIP-65 read relays, NIP-11 back-link, tap targets. */
 
 import { getEventListeners } from "node:events";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { finalizeEvent, KIND, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   confirmAttachedRelays,
   type EventFetcher,
@@ -389,6 +391,99 @@ describe("NIP-11 back-link (confirmAttachedRelays)", () => {
     expect(await f("https://relay.example/")).toEqual({ push_gateway: origin });
     await expect(f("https://relay.example/")).rejects.toThrow();
     expect(seen[0]?.get("accept")).toBe("application/nostr+json");
+  });
+
+  describe("gate G4: only the relay's own, bounded document", () => {
+    let server: Server;
+    let base = "";
+    const pad = (n: number) => JSON.stringify({ push_gateway: origin, pad: "x".repeat(n) });
+    beforeAll(async () => {
+      server = createServer((req, res) => {
+        const path = req.url ?? "";
+        if (path === "/moved") {
+          res.writeHead(302, { Location: "/doc" });
+          res.end();
+        } else if (path === "/elsewhere") {
+          res.writeHead(307, { Location: `${base}/doc` });
+          res.end();
+        } else if (path === "/doc") {
+          res.writeHead(200, { "Content-Type": "application/nostr+json" });
+          res.end(JSON.stringify({ push_gateway: origin }));
+        } else if (path === "/big") {
+          // Chunked: no Content-Length.
+          res.writeHead(200, { "Content-Type": "application/nostr+json" });
+          const doc = pad(70 * 1024);
+          for (let i = 0; i < doc.length; i += 8192) {
+            res.write(doc.slice(i, i + 8192));
+          }
+          res.end();
+        } else if (path === "/just-under") {
+          res.writeHead(200, { "Content-Type": "application/nostr+json" });
+          res.end(pad(64 * 1024 - pad(0).length));
+        } else {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+    afterAll(() => new Promise<void>((r) => server.close(() => r())));
+
+    const relayAt = (path: string) => `ws://127.0.0.1:${new URL(base).port}${path}`;
+    const confirm = (path: string) =>
+      confirmAttachedRelays(origin, [relayAt(path)], nip11Fetch(fetch, 2000));
+
+    it("a document that confirms is confirmed (control)", async () => {
+      expect(await confirm("/doc")).toEqual([relayAt("/doc")]);
+      expect(await confirm("/just-under")).toEqual([relayAt("/just-under")]);
+    });
+
+    it("a redirect to a document that would confirm is not confirmed", async () => {
+      expect(await confirm("/moved")).toEqual([]);
+      expect(await confirm("/elsewhere")).toEqual([]);
+    });
+
+    it("a fetch that follows redirects anyway: a redirected response is not confirmed", async () => {
+      const following: typeof fetch = (url, init) => fetch(url, { ...init, redirect: "follow" });
+      expect(
+        await confirmAttachedRelays(origin, [relayAt("/moved")], nip11Fetch(following, 2000)),
+      ).toEqual([]);
+    });
+
+    it("a body over 64 KiB without Content-Length is not confirmed", async () => {
+      expect(await confirm("/big")).toEqual([]);
+    });
+
+    it("an oversized body is cancelled, not read to its end", async () => {
+      let pulls = 0;
+      let cancelled = false;
+      const chunk = new TextEncoder().encode(" ".repeat(16 * 1024));
+      const body = new ReadableStream<Uint8Array>({
+        pull(c) {
+          pulls++;
+          c.enqueue(chunk);
+          if (pulls === 100) {
+            c.enqueue(new TextEncoder().encode(JSON.stringify({ push_gateway: origin })));
+            c.close();
+          }
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const f = nip11Fetch(async () => new Response(body), 2000);
+      const outcome = await Promise.race([
+        f("https://relay.example/").then(
+          () => "confirmed",
+          () => "refused",
+        ),
+        new Promise((r) => setTimeout(() => r("hung"), 1000)),
+      ]);
+      expect(outcome).toBe("refused");
+      expect(cancelled).toBe(true);
+      expect(pulls).toBeLessThan(10);
+    });
   });
 
   it("normalizeRelays drops invalid entries", () => {

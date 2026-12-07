@@ -1,0 +1,97 @@
+/** A manager wired to the fakes (one "tab"); share parts between calls to model several tabs. */
+import { MemoryRecordStore } from "@nostr-push/sw/store";
+import { createNostrPush } from "../manager/index.ts";
+import type { NostrPush, NostrPushOptions } from "../manager/types.ts";
+import {
+  FakeBroadcastHub,
+  FakeClock,
+  FakeEventTarget,
+  FakeLocks,
+  type FakeNotification,
+  FakePermissions,
+  FakePushManager,
+  FakeServiceWorker,
+  fakeNotification,
+} from "./fake-browser.ts";
+import { FakeGateway } from "./fake-gateway.ts";
+import { type FakeSigner, fakeSigner } from "./fake-signer.ts";
+
+export interface TestPush {
+  push: NostrPush;
+  gateway: FakeGateway;
+  signer: FakeSigner;
+  store: MemoryRecordStore;
+  pushManager: FakePushManager;
+  notification: FakeNotification;
+  serviceWorker: FakeServiceWorker;
+  locks: FakeLocks;
+  channels: FakeBroadcastHub;
+  document: FakeEventTarget;
+  window: FakeEventTarget;
+  permissions: FakePermissions;
+  clock: FakeClock;
+}
+
+export interface TestPushOverrides extends Partial<Omit<TestPush, "push" | "serviceWorker">> {
+  /** Manager options; `platform` entries override the fakes. */
+  options?: NostrPushOptions;
+  /** The configured `gateway` option (default: the fake gateway's origin; `null`: none). */
+  configuredGateway?: string | null;
+}
+
+/**
+ * A manager on fakes: gateway, signer, store, push manager, notification (granted unless
+ * given), Service Worker, locks, broadcast channel, document/window events, permissions and
+ * clock. Pass the same `store`, `gateway`, `pushManager`, `notification`, `locks` and
+ * `channels` to a second call to get a second tab of the same browser.
+ */
+export const createTestPush = (over: TestPushOverrides = {}): TestPush => {
+  const gateway = over.gateway ?? new FakeGateway();
+  const signer = over.signer ?? fakeSigner();
+  const store = over.store ?? new MemoryRecordStore();
+  const pushManager = over.pushManager ?? new FakePushManager();
+  const notification = over.notification ?? fakeNotification("granted");
+  const serviceWorker = new FakeServiceWorker(pushManager);
+  const locks = over.locks ?? new FakeLocks();
+  const channels = over.channels ?? new FakeBroadcastHub();
+  const document = over.document ?? new FakeEventTarget();
+  const window = over.window ?? new FakeEventTarget();
+  const permissions = over.permissions ?? new FakePermissions();
+  const clock = over.clock ?? new FakeClock();
+  const options = over.options ?? {};
+  const configured = over.configuredGateway === undefined ? gateway.origin : over.configuredGateway;
+  const push = createNostrPush({
+    ...(configured !== null ? { gateway: configured } : {}),
+    signer,
+    store,
+    ...options,
+    platform: {
+      support: () => "supported",
+      serviceWorker,
+      notification,
+      permissions,
+      locks,
+      broadcastChannel: channels.open,
+      document,
+      window,
+      fetch: gateway.fetch,
+      now: clock.now,
+      ...options.platform,
+    },
+  });
+  return {
+    push,
+    gateway,
+    signer,
+    store,
+    pushManager,
+    notification,
+    serviceWorker,
+    locks,
+    channels,
+    document,
+    window,
+    permissions,
+    clock,
+  };
+};

@@ -1,0 +1,946 @@
+/** The manager: state, persistence, account, gateway, listeners (design §3–§5). */
+import {
+  gatewayOrigin,
+  isLowerHex,
+  type Nip07Signer,
+  type NostrEvent,
+  WELL_KNOWN_PATH,
+} from "@nostr-push/protocol";
+import {
+  isNostrPushMessage,
+  MESSAGE_CLICK,
+  MESSAGE_ENDPOINT_CHANGED,
+  MESSAGE_SYNC,
+} from "@nostr-push/sw/messages";
+import { IndexedDbRecordStore, type RecordStore, type RoutingRecord } from "@nostr-push/sw/store";
+import { bindSigner, neverSigner } from "../binding.ts";
+import { NostrPushClient } from "../client.ts";
+import { SignerMismatchError } from "../errors.ts";
+import {
+  classifyError,
+  type FailOutcome,
+  fail,
+  type Outcome,
+  ok,
+  safeSummary,
+} from "../outcome.ts";
+import { windowNostrSigner } from "../signer.ts";
+import { type DmConsent, makeConsent } from "./consent.ts";
+import type { Ctx } from "./context.ts";
+import * as life from "./lifecycle.ts";
+import { withLock } from "./lock.ts";
+import { resolvePlatform, withTimeout } from "./platform.ts";
+import { gatewayInUse, type LoadedGateway, loadedGateway, otherAccountsOf } from "./settings.ts";
+import {
+  type AccountState,
+  type CommitMode,
+  casAccount,
+  type DeviceState,
+  emptyState,
+  epochOf,
+  isPublicCategory,
+  liveRecords,
+  loadOrBootstrap,
+  type ManagerState,
+  normalize,
+  STATE_KEY,
+} from "./state.ts";
+import type {
+  EnableInput,
+  GatewayInfo,
+  LowLevelContext,
+  NostrPush,
+  NostrPushOptions,
+  PlatformSeams,
+  PublicCategory,
+  PushManagerLike,
+  PushSettings,
+  PushState,
+  SignerPresence,
+  SignerPresenceState,
+  UpkeepOptions,
+} from "./types.ts";
+import * as keep from "./upkeep.ts";
+
+const SW_READY_TIMEOUT_MS = 10_000;
+const PRESENCE_READY_TIMEOUT_MS = 10_000;
+const CHANNEL = "nostr-push";
+/** Click messages kept for the tap pipeline (oldest dropped first). */
+const MAX_CLICKS = 32;
+
+const UNKNOWN_PRESENCE: SignerPresence = { state: () => "unknown" };
+
+const checkCategories = (categories: unknown): PublicCategory[] => {
+  if (!Array.isArray(categories)) {
+    throw new TypeError("categories must be an array");
+  }
+  for (const c of categories) {
+    if (!isPublicCategory(c)) {
+      throw new TypeError(
+        c === "dm"
+          ? 'categories must not contain "dm": use setDm or enable({ dm }) with a consent token'
+          : `unknown category ${String(c)}`,
+      );
+    }
+  }
+  return categories as PublicCategory[];
+};
+
+const checkPubkey = (pubkey: unknown): string => {
+  if (!isLowerHex(pubkey, 32)) {
+    throw new TypeError("account must be a lowercase hex pubkey");
+  }
+  return pubkey;
+};
+
+const sameState = (a: PushState, b: PushState): boolean => {
+  for (const k of Object.keys(a) as (keyof PushState)[]) {
+    if (k === "lastOutcome" ? a[k] !== b[k] : JSON.stringify(a[k]) !== JSON.stringify(b[k])) {
+      return false;
+    }
+  }
+  return true;
+};
+
+type Busy = NonNullable<PushState["busy"]>;
+
+export class Manager implements NostrPush, Ctx {
+  readonly platform: PlatformSeams;
+  readonly defaultCategories: PublicCategory[] | undefined;
+  readonly upkeepOptions: UpkeepOptions;
+  readonly #opts: NostrPushOptions;
+  readonly #presence: SignerPresence;
+  readonly #signTimeoutMs: number;
+  #store: RecordStore | undefined;
+
+  #account: string | null | undefined;
+  #persisted: ManagerState | undefined;
+  #records: RoutingRecord[] = [];
+  #gw: LoadedGateway | undefined;
+  #pm: Promise<PushManagerLike> | undefined;
+  #verified: { account: string; origin: string; presence: SignerPresenceState } | undefined;
+  #presenceSettled = false;
+  #presenceReady: Promise<void> | undefined;
+  #busy: Busy[] = [];
+  #lastOutcome: FailOutcome | null = null;
+  #snapshot: PushState;
+  readonly #listeners = new Set<(s: PushState) => void>();
+  readonly #syncHandlers = new Set<(e: { account: string }) => void>();
+  /** `nostr-push:click` messages for the tap pipeline (taps land in a later phase). */
+  readonly clicks: unknown[] = [];
+
+  #started: Promise<void> | undefined;
+  #disposed = false;
+  #cleanups: (() => void)[] = [];
+  #channel: ReturnType<NonNullable<PlatformSeams["broadcastChannel"]>> | undefined;
+  #upkeepRun: Promise<string[]> | undefined;
+  #lastUpkeepAt: number | undefined;
+
+  constructor(opts: NostrPushOptions) {
+    if (opts.store && typeof opts.store.updateValue !== "function") {
+      throw new TypeError("the manager needs a RecordStore with updateValue");
+    }
+    const ms = opts.signTimeoutMs ?? 120_000;
+    if (!(typeof ms === "number" && ms > 0)) {
+      throw new TypeError("signTimeoutMs must be a positive number");
+    }
+    if (opts.defaultCategories !== undefined) {
+      checkCategories(opts.defaultCategories);
+    }
+    if (opts.gateway !== undefined) {
+      gatewayOrigin(opts.gateway); // throws for a URL that is not one
+    }
+    this.#opts = opts;
+    this.#signTimeoutMs = ms;
+    this.#presence = opts.presence ?? UNKNOWN_PRESENCE;
+    this.#presenceSettled = !this.#presence.whenReady;
+    this.#store = opts.store;
+    this.platform = resolvePlatform(opts.platform);
+    this.defaultCategories = opts.defaultCategories;
+    this.upkeepOptions = opts.upkeep ?? {};
+    this.#snapshot = Object.freeze(this.#compute());
+  }
+
+  // ---- Ctx ----
+
+  store(): RecordStore {
+    this.#store ??= new IndexedDbRecordStore();
+    return this.#store;
+  }
+
+  account(): string | null | undefined {
+    return this.#account;
+  }
+
+  now(): number {
+    return this.platform.now();
+  }
+
+  lock<T>(fn: () => Promise<T>): Promise<T> {
+    return withLock(this.platform.locks, fn);
+  }
+
+  async read(): Promise<ManagerState> {
+    const s = await loadOrBootstrap(this.store(), this.now());
+    this.#persisted = s;
+    this.#records = await this.store().listRecords();
+    this.#emit();
+    return s;
+  }
+
+  cached(): ManagerState | undefined {
+    return this.#persisted;
+  }
+
+  async records(): Promise<RoutingRecord[]> {
+    this.#records = await this.store().listRecords();
+    return this.#records;
+  }
+
+  async #write(fn: (s: ManagerState) => ManagerState | undefined): Promise<boolean> {
+    const update = this.store().updateValue?.bind(this.store());
+    if (!update) {
+      throw new TypeError("the manager needs a RecordStore with updateValue");
+    }
+    const res = await update<ManagerState>(STATE_KEY, (cur) =>
+      fn(cur === undefined ? (this.#persisted ?? emptyState()) : normalize(cur)),
+    );
+    this.#persisted = normalize(res.value);
+    if (res.written) {
+      this.#announce();
+    }
+    this.#records = await this.store().listRecords();
+    this.#emit();
+    return res.written;
+  }
+
+  commit(
+    pubkey: string,
+    epoch: number,
+    mode: CommitMode,
+    patch: (a: AccountState) => AccountState,
+    device?: (d: DeviceState) => DeviceState,
+  ): Promise<boolean> {
+    const now = this.now();
+    return this.#write((s) => casAccount(s, pubkey, epoch, mode, now, patch, device));
+  }
+
+  async update(fn: (s: ManagerState) => ManagerState | undefined): Promise<ManagerState> {
+    await this.#write(fn);
+    return this.#persisted ?? emptyState();
+  }
+
+  gateway(): LoadedGateway | undefined {
+    return this.#gw;
+  }
+
+  async loadGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
+    const loader = new NostrPushClient({
+      gateway: origin,
+      store: this.store(),
+      signer: neverSigner(""),
+      fetch: this.platform.fetch,
+    });
+    try {
+      const gw = loadedGateway(loader.origin, await loader.metadata(true));
+      this.#gw = gw;
+      this.#emit();
+      return gw;
+    } catch (e) {
+      return classifyError(e);
+    }
+  }
+
+  gatewayTarget(): string | undefined {
+    const configured =
+      this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
+    const s = this.#persisted;
+    const device = s?.device.gateway;
+    if (device && liveRecords(this.#records, s?.device.api).length > 0) {
+      return device;
+    }
+    return configured ?? device;
+  }
+
+  pushManager(): Promise<PushManagerLike> {
+    if (!this.#pm) {
+      const sw = this.platform.serviceWorker;
+      if (!sw) {
+        return Promise.reject(new Error("no service worker container"));
+      }
+      const pm = withTimeout(sw.ready, SW_READY_TIMEOUT_MS, "service worker ready").then(
+        (r) => r.pushManager,
+      );
+      this.#pm = pm;
+      pm.catch(() => {
+        if (this.#pm === pm) {
+          this.#pm = undefined;
+        }
+      });
+    }
+    return this.#pm;
+  }
+
+  /** Requests of operation clients get the loaded metadata without another round trip. */
+  readonly #opFetch: typeof fetch = (input, init) => {
+    const gw = this.#gw;
+    if (
+      gw &&
+      (init?.method ?? "GET") === "GET" &&
+      String(input) === `${gw.origin}${WELL_KNOWN_PATH}`
+    ) {
+      return Promise.resolve(
+        new Response(JSON.stringify(gw.meta), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    }
+    return this.platform.fetch(input, init);
+  };
+
+  client(signer: Nip07Signer): NostrPushClient {
+    const gw = this.#gw;
+    if (!gw) {
+      throw new Error("no gateway loaded");
+    }
+    return new NostrPushClient({
+      gateway: gw.origin,
+      store: this.store(),
+      signer,
+      fetch: this.#opFetch,
+      now: () => Math.floor(this.now() / 1000),
+    });
+  }
+
+  #rawSigner(account: string): Nip07Signer | undefined {
+    const s = this.#opts.signer;
+    return typeof s === "function" ? s(account) : (s ?? windowNostrSigner());
+  }
+
+  /** Every signer call bounded by `signTimeoutMs` (→ `signerUnavailable`). */
+  #timed(signer: Nip07Signer): Nip07Signer {
+    const ms = this.#signTimeoutMs;
+    const nip44 = signer.nip44;
+    return {
+      getPublicKey: () =>
+        withTimeout(
+          Promise.resolve().then(() => signer.getPublicKey()),
+          ms,
+          "signer",
+        ),
+      signEvent: (t) =>
+        withTimeout(
+          Promise.resolve().then(() => signer.signEvent(t)),
+          ms,
+          "signer",
+        ),
+      ...(nip44
+        ? {
+            nip44: {
+              encrypt: (pubkey: string, text: string) =>
+                withTimeout(
+                  Promise.resolve().then(() => nip44.encrypt(pubkey, text)),
+                  ms,
+                  "signer",
+                ),
+            },
+          }
+        : {}),
+    };
+  }
+
+  boundSigner(account: string): Nip07Signer | undefined {
+    const raw = this.#rawSigner(account);
+    return raw ? bindSigner(this.#timed(raw), account, () => this.#account) : undefined;
+  }
+
+  opSigner(account: string): Nip07Signer | undefined {
+    const bound = this.boundSigner(account);
+    if (!bound) {
+      return undefined;
+    }
+    return {
+      getPublicKey: async () => {
+        if (this.#account !== account) {
+          throw new SignerMismatchError(account, this.#account ?? "");
+        }
+        return account;
+      },
+      signEvent: (t) => bound.signEvent(t),
+      ...(bound.nip44 ? { nip44: bound.nip44 } : {}),
+    };
+  }
+
+  presence(account: string): SignerPresenceState {
+    try {
+      return this.#presence.state(account);
+    } catch {
+      return "unknown";
+    }
+  }
+
+  presenceSettled(): boolean {
+    return this.#presenceSettled;
+  }
+
+  verified(account: string): boolean {
+    const v = this.#verified;
+    return (
+      v !== undefined &&
+      v.account === account &&
+      v.origin === this.#gw?.origin &&
+      v.presence === this.presence(account)
+    );
+  }
+
+  markVerified(account: string): void {
+    const origin = this.#gw?.origin;
+    if (origin) {
+      this.#verified = { account, origin, presence: this.presence(account) };
+    }
+  }
+
+  touch(): void {
+    this.#emit();
+  }
+
+  // ---- state ----
+
+  #compute(): PushState {
+    const s = this.#persisted;
+    const account = this.#account;
+    const n = this.platform.notification;
+    const permission = n ? n.permission : "unsupported";
+    const a = typeof account === "string" ? s?.accounts[account] : undefined;
+    const status: PushState["status"] =
+      !s || account === undefined
+        ? "loading"
+        : account === null
+          ? "noAccount"
+          : a?.enabled
+            ? "on"
+            : "off";
+    let attention: PushState["attention"] = null;
+    if (a?.enabled) {
+      attention =
+        permission !== "granted"
+          ? "permission"
+          : a.attention === "repair"
+            ? "repair"
+            : a.pending
+              ? "pending"
+              : null;
+    }
+    const applied = a?.applied
+      ? {
+          categories: a.applied.categories,
+          dm: a.applied.dm,
+          id: a.applied.id,
+          status: a.applied.status,
+          expiresAt: a.applied.expiresAt,
+        }
+      : null;
+    return {
+      support: this.platform.support(),
+      permission,
+      account,
+      signer: typeof account === "string" ? this.presence(account) : "unknown",
+      gateway: this.#gw?.info ?? null,
+      status,
+      desired: a?.desired ?? null,
+      applied,
+      attention,
+      busy: this.#busy.at(-1) ?? null,
+      lastOutcome: this.#lastOutcome,
+      otherAccounts: otherAccountsOf(this.#records, s?.device.api ?? this.#gw?.api, account),
+    };
+  }
+
+  #emit(): void {
+    const next = this.#compute();
+    if (sameState(next, this.#snapshot)) {
+      return;
+    }
+    this.#snapshot = Object.freeze(next);
+    for (const l of [...this.#listeners]) {
+      try {
+        l(this.#snapshot);
+      } catch {
+        // A listener's error is its own.
+      }
+    }
+  }
+
+  get state(): PushState {
+    return this.#snapshot;
+  }
+
+  getSnapshot = (): PushState => this.#snapshot;
+
+  subscribe = (listener: (s: PushState) => void): (() => void) => {
+    this.#listeners.add(listener);
+    listener(this.#snapshot);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  };
+
+  // ---- operations ----
+
+  #alive(): void {
+    if (this.#disposed) {
+      throw new Error("this nostr-push manager was disposed");
+    }
+  }
+
+  #log(op: string, summary: string): void {
+    try {
+      this.#opts.log?.(op, summary);
+    } catch {
+      // The log sink's error is its own.
+    }
+  }
+
+  async #op<T>(name: string, busy: Busy, fn: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+    this.#alive();
+    this.#busy.push(busy);
+    this.#emit();
+    let out: Outcome<T>;
+    try {
+      out = await fn();
+    } catch (e) {
+      out = classifyError(e);
+    } finally {
+      const i = this.#busy.lastIndexOf(busy);
+      if (i >= 0) {
+        this.#busy.splice(i, 1);
+      }
+    }
+    this.#lastOutcome = out.ok ? null : out;
+    this.#log(name, out.ok ? "ok" : safeSummary(out));
+    this.#emit();
+    return out;
+  }
+
+  async setAccount(pubkey: string | null): Promise<void> {
+    this.#alive();
+    const next = pubkey === null ? null : checkPubkey(pubkey);
+    if (next === this.#account) {
+      return;
+    }
+    this.#account = next;
+    this.#emit();
+    if (this.#started && typeof next === "string") {
+      await this.#upkeep();
+    }
+  }
+
+  async #settlePresence(): Promise<void> {
+    const ready = this.#presence.whenReady;
+    if (!ready) {
+      return;
+    }
+    this.#presenceReady ??= withTimeout(
+      Promise.resolve().then(() => ready.call(this.#presence)),
+      PRESENCE_READY_TIMEOUT_MS,
+      "signer presence",
+    )
+      .catch(() => undefined)
+      .then(() => {
+        this.#presenceSettled = true;
+        this.#emit();
+      });
+    await this.#presenceReady;
+  }
+
+  setGateway(url: string, opts: { verifyAccount?: boolean } = {}): Promise<Outcome<GatewayInfo>> {
+    this.#alive();
+    if (typeof url !== "string") {
+      throw new TypeError("gateway must be a URL string");
+    }
+    return this.#op("setGateway", "update", async () => {
+      let origin: string;
+      try {
+        origin = gatewayOrigin(url.trim());
+      } catch (e) {
+        return fail("refused", { detail: "invalidGateway", cause: e });
+      }
+      const support = this.platform.support();
+      if (support !== "supported") {
+        return fail("unsupported", { detail: support === "installRequired" ? support : "browser" });
+      }
+      await this.read();
+      const before = this.#gw;
+      const gw = await this.loadGateway(origin);
+      if ("ok" in gw) {
+        return gw;
+      }
+      if (gatewayInUse(this.#records, gw.api)) {
+        this.#gw = before;
+        this.#emit();
+        return life.gatewayInUseOutcome();
+      }
+      await this.#settlePresence();
+      if (opts.verifyAccount) {
+        const account = this.#account;
+        if (typeof account !== "string") {
+          return fail("noAccount");
+        }
+        if (this.presence(account) === "none") {
+          return fail("signerUnavailable", { detail: "readOnlySigner" });
+        }
+        const bound = this.boundSigner(account);
+        if (!bound) {
+          return fail("signerUnavailable");
+        }
+        try {
+          await bound.getPublicKey();
+          this.markVerified(account);
+        } catch (e) {
+          return classifyError(e);
+        }
+      }
+      try {
+        await this.pushManager();
+      } catch (e) {
+        return fail("failed", { detail: "serviceWorker", cause: e });
+      }
+      return ok(gw.info);
+    });
+  }
+
+  clearGateway(): void {
+    this.#alive();
+    const gw = this.#gw;
+    if (!gw || liveRecords(this.#records, gw.api).length > 0) {
+      return;
+    }
+    this.#gw = undefined;
+    this.#verified = undefined;
+    this.#emit();
+  }
+
+  start(): Promise<void> {
+    this.#alive();
+    this.#started ??= this.#start();
+    return this.#started;
+  }
+
+  async #start(): Promise<void> {
+    this.#listen();
+    void this.#settlePresence();
+    try {
+      await this.read();
+      const configured =
+        this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
+      const target = this.gatewayTarget();
+      if (configured && target && configured !== target) {
+        // The device gateway with live registrations wins over the configured one.
+        this.#lastOutcome = life.gatewayInUseOutcome();
+        this.#emit();
+      }
+      if (target) {
+        const gw = await this.loadGateway(target);
+        if (!("ok" in gw)) {
+          this.pushManager().catch(() => undefined);
+        }
+      }
+    } catch {
+      // Upkeep below and later triggers retry.
+    }
+    await this.#upkeep();
+  }
+
+  #upkeep(): Promise<string[]> {
+    if (this.#disposed) {
+      return Promise.resolve([]);
+    }
+    if (!this.#upkeepRun) {
+      this.#lastUpkeepAt = this.now();
+      this.#busy.push("upkeep");
+      this.#emit();
+      const run = keep
+        .upkeep(this)
+        .catch(() => [] as string[])
+        .finally(() => {
+          const i = this.#busy.lastIndexOf("upkeep");
+          if (i >= 0) {
+            this.#busy.splice(i, 1);
+          }
+          this.#upkeepRun = undefined;
+          this.#emit();
+        });
+      this.#upkeepRun = run;
+      void run.then((flagged) => this.#autoRepair(flagged));
+    }
+    return this.#upkeepRun;
+  }
+
+  #autoRepair(flagged: string[]): void {
+    const account = this.#account;
+    if (
+      this.upkeepOptions.autoRepair !== "whenSignerReady" ||
+      typeof account !== "string" ||
+      this.#disposed
+    ) {
+      return;
+    }
+    const needs =
+      flagged.includes(account) || this.#persisted?.accounts[account]?.attention === "repair";
+    if (needs && this.presence(account) === "silent") {
+      void this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: false }));
+    }
+  }
+
+  #throttledUpkeep = (): void => {
+    if (this.upkeepOptions.onVisible === false) {
+      return;
+    }
+    const min = this.upkeepOptions.minIntervalMs ?? 3_600_000;
+    if (this.#lastUpkeepAt !== undefined && this.now() - this.#lastUpkeepAt < min) {
+      return;
+    }
+    void this.#upkeep();
+  };
+
+  #announce(): void {
+    try {
+      this.#channel?.postMessage({ type: "state" });
+    } catch {
+      // Other tabs re-read on focus.
+    }
+  }
+
+  #reloadQuietly = (): void => {
+    if (!this.#disposed) {
+      this.read().catch(() => undefined);
+    }
+  };
+
+  #listen(): void {
+    const p = this.platform;
+    const on = (
+      target:
+        | {
+            addEventListener(t: string, l: () => void): void;
+            removeEventListener(t: string, l: () => void): void;
+          }
+        | undefined,
+      type: string,
+      l: () => void,
+    ) => {
+      if (!target) {
+        return;
+      }
+      target.addEventListener(type, l);
+      this.#cleanups.push(() => target.removeEventListener(type, l));
+    };
+    if (this.#opts.listen?.serviceWorkerMessages !== false && p.serviceWorker) {
+      const sw = p.serviceWorker;
+      const l = (e: { data: unknown }) => {
+        void this.handleMessage(e.data).catch(() => false);
+      };
+      sw.addEventListener("message", l);
+      this.#cleanups.push(() => sw.removeEventListener("message", l));
+    }
+    const channel = p.broadcastChannel?.(CHANNEL);
+    if (channel) {
+      this.#channel = channel;
+      const l = (e: { data: unknown }) => {
+        if ((e.data as { type?: unknown } | null)?.type === "state") {
+          this.#reloadQuietly();
+        }
+      };
+      channel.addEventListener("message", l);
+      this.#cleanups.push(() => {
+        channel.removeEventListener("message", l);
+        channel.close();
+      });
+    }
+    const doc = p.document;
+    const onVisible = () => {
+      if (doc?.visibilityState !== "visible") {
+        return;
+      }
+      if (!channel) {
+        this.#reloadQuietly();
+      }
+      this.#throttledUpkeep();
+    };
+    on(doc, "visibilitychange", onVisible);
+    on(p.window, "online", this.#throttledUpkeep);
+    if (!channel) {
+      on(p.window, "focus", this.#reloadQuietly);
+    }
+    const permissions = p.permissions;
+    if (permissions) {
+      const changed = () => {
+        this.#emit();
+        void this.#upkeep();
+      };
+      let cancelled = false;
+      let off: (() => void) | undefined;
+      permissions
+        .query({ name: "notifications" })
+        .then((status) => {
+          if (cancelled) {
+            return;
+          }
+          status.addEventListener("change", changed);
+          off = () => status.removeEventListener("change", changed);
+        })
+        .catch(() => undefined);
+      this.#cleanups.push(() => {
+        cancelled = true;
+        off?.();
+      });
+    }
+    const onChange = this.#presence.onChange;
+    if (onChange) {
+      const unsubscribe = onChange.call(this.#presence, () => {
+        this.#emit();
+        this.#autoRepair([]);
+      });
+      this.#cleanups.push(unsubscribe);
+    }
+  }
+
+  async handleMessage(data: unknown): Promise<boolean> {
+    this.#alive();
+    if (!isNostrPushMessage(data)) {
+      return false;
+    }
+    const type = (data as { type: string }).type;
+    if (type === MESSAGE_CLICK) {
+      this.clicks.push(data);
+      if (this.clicks.length > MAX_CLICKS) {
+        this.clicks.shift();
+      }
+    } else if (type === MESSAGE_ENDPOINT_CHANGED) {
+      await this.#upkeep();
+    } else if (type === MESSAGE_SYNC) {
+      const to = (data as { to?: unknown }).to;
+      if (typeof to === "string") {
+        this.#sync(to);
+      }
+    }
+    return true;
+  }
+
+  #sync(account: string): void {
+    for (const h of [...this.#syncHandlers]) {
+      try {
+        h({ account });
+      } catch {
+        // A handler's error is its own.
+      }
+    }
+  }
+
+  on(event: "sync", handler: (e: { account: string }) => void): () => void {
+    this.#alive();
+    if (event !== "sync") {
+      throw new TypeError(`unknown event ${String(event)}`);
+    }
+    this.#syncHandlers.add(handler);
+    return () => {
+      this.#syncHandlers.delete(handler);
+    };
+  }
+
+  enable(input: EnableInput = {}): Promise<Outcome<PushSettings>> {
+    this.#alive();
+    if (input.categories !== undefined) {
+      checkCategories(input.categories);
+    }
+    return this.#op("enable", "enable", () => life.enable(this, input));
+  }
+
+  disable(opts: { account?: string } = {}): Promise<Outcome<{ pendingDeletes: number }>> {
+    this.#alive();
+    const target = opts.account === undefined ? undefined : checkPubkey(opts.account);
+    return this.#op("disable", "disable", async () => {
+      const account = target ?? this.#account;
+      if (typeof account !== "string") {
+        return fail("noAccount");
+      }
+      return life.disable(this, account);
+    });
+  }
+
+  setCategories(categories: PublicCategory[]): Promise<Outcome<PushSettings | null>> {
+    this.#alive();
+    const checked = checkCategories(categories);
+    return this.#op("setCategories", "update", () => life.edit(this, { categories: checked }));
+  }
+
+  setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>> {
+    this.#alive();
+    if (dm !== false && (typeof dm !== "object" || dm === null)) {
+      throw new TypeError("setDm takes false or a token from createDmConsent()");
+    }
+    return this.#op("setDm", "update", () => life.edit(this, { dm }));
+  }
+
+  createDmConsent(): DmConsent {
+    this.#alive();
+    const account = typeof this.#account === "string" ? this.#account : "";
+    const s = this.#persisted;
+    return makeConsent({
+      account,
+      gateway: this.#gw?.origin ?? s?.device.gateway,
+      epoch: s ? epochOf(s, account) : -1,
+    });
+  }
+
+  updateLists(lists: NostrEvent[]): Promise<Outcome> {
+    this.#alive();
+    if (!Array.isArray(lists)) {
+      throw new TypeError("lists must be an array of events");
+    }
+    return this.#op("updateLists", "update", () => life.updateLists(this, lists));
+  }
+
+  refresh(opts: { interactive?: boolean } = {}): Promise<Outcome<PushSettings>> {
+    this.#alive();
+    return this.#op("refresh", "refresh", () => life.refresh(this, opts.interactive ?? true));
+  }
+
+  repair(): Promise<Outcome> {
+    this.#alive();
+    return this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: true }));
+  }
+
+  sendTest(): Promise<Outcome> {
+    this.#alive();
+    return this.#op("sendTest", "update", () => life.sendTest(this));
+  }
+
+  withClient<T>(
+    fn: (client: NostrPushClient, ctx: LowLevelContext) => Promise<T>,
+  ): Promise<Outcome<T>> {
+    this.#alive();
+    if (typeof fn !== "function") {
+      throw new TypeError("withClient takes a function");
+    }
+    return this.#op("withClient", "update", () => life.withClient(this, fn));
+  }
+
+  dispose(): void {
+    if (this.#disposed) {
+      return;
+    }
+    this.#disposed = true;
+    for (const c of this.#cleanups.splice(0)) {
+      try {
+        c();
+      } catch {
+        // Best effort.
+      }
+    }
+    this.#channel = undefined;
+    this.#listeners.clear();
+    this.#syncHandlers.clear();
+  }
+}

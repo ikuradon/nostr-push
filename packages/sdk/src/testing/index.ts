@@ -5,3 +5,4 @@
 export * from "./fake-browser.ts";
 export * from "./fake-gateway.ts";
 export * from "./fake-signer.ts";
+export * from "./test-push.ts";

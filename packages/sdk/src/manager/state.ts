@@ -1,0 +1,232 @@
+/**
+ * The manager's persisted state: one value in the `RecordStore` shared with the Service
+ * Worker, so every read-modify-write is one `updateValue` transaction (design §5.2).
+ */
+import { CATEGORIES, type Relays } from "@nostr-push/protocol";
+import {
+  type RecordStore,
+  type RoutingRecord,
+  SELECTED_KEY,
+  type SelectedGateway,
+} from "@nostr-push/sw/store";
+import type { ManagedSettings, PublicCategory, PushSettings } from "./types.ts";
+
+export const STATE_KEY = "manager\nstate";
+
+export interface DeviceState {
+  /** Gateway origin (identity). */
+  gateway?: string;
+  /** Gateway `api` base URL (routing records are keyed by it). */
+  api?: string;
+  vapidPublicKey?: string;
+  endpoint?: string;
+}
+
+export type PendingKind = "edit" | "followUp";
+
+export interface AccountState {
+  enabled: boolean;
+  /** Bumped by every disable of this account. */
+  epoch: number;
+  sub?: string;
+  desired?: ManagedSettings;
+  applied?: PushSettings & { relays?: Relays };
+  pending?: { kind: PendingKind; fields: (keyof ManagedSettings)[] };
+  /** The device gateway the user consented to DM notifications for. */
+  dmConsent?: { gateway: string };
+  attention?: "repair" | "pending" | "permission";
+  updatedAt: number;
+}
+
+export interface ManagerState {
+  device: DeviceState;
+  accounts: Record<string, AccountState>;
+}
+
+export const emptyState = (): ManagerState => ({ device: {}, accounts: {} });
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+
+const PUBLIC: readonly string[] = CATEGORIES.filter((c) => c !== "dm");
+export const isPublicCategory = (c: unknown): c is PublicCategory =>
+  typeof c === "string" && PUBLIC.includes(c);
+
+const settings = (v: unknown): ManagedSettings | undefined =>
+  isObject(v) && Array.isArray(v.categories)
+    ? { categories: v.categories.filter(isPublicCategory), dm: v.dm === true }
+    : undefined;
+
+const account = (v: unknown): AccountState | undefined => {
+  if (!isObject(v)) {
+    return undefined;
+  }
+  const epoch = typeof v.epoch === "number" && Number.isInteger(v.epoch) ? v.epoch : 0;
+  const a: AccountState = {
+    enabled: v.enabled === true,
+    epoch,
+    updatedAt: typeof v.updatedAt === "number" ? v.updatedAt : 0,
+  };
+  const sub = str(v.sub);
+  if (sub) {
+    a.sub = sub;
+  }
+  const desired = settings(v.desired);
+  if (desired) {
+    a.desired = desired;
+  }
+  const applied = settings(v.applied);
+  if (applied && isObject(v.applied) && str(v.applied.id)) {
+    const ap = v.applied;
+    a.applied = {
+      ...applied,
+      id: ap.id as string,
+      status: (str(ap.status) ?? "active") as PushSettings["status"],
+      expiresAt: typeof ap.expiresAt === "number" ? ap.expiresAt : 0,
+      ...(isObject(ap.relays) ? { relays: ap.relays as unknown as Relays } : {}),
+    };
+  }
+  if (isObject(v.pending) && (v.pending.kind === "edit" || v.pending.kind === "followUp")) {
+    const fields = Array.isArray(v.pending.fields)
+      ? v.pending.fields.filter((f): f is keyof ManagedSettings => f === "categories" || f === "dm")
+      : [];
+    a.pending = { kind: v.pending.kind, fields };
+  }
+  if (isObject(v.dmConsent) && str(v.dmConsent.gateway)) {
+    a.dmConsent = { gateway: v.dmConsent.gateway as string };
+  }
+  if (v.attention === "repair" || v.attention === "pending" || v.attention === "permission") {
+    a.attention = v.attention;
+  }
+  return a;
+};
+
+/** The stored value as a state; anything malformed is dropped (never throws). */
+export const normalize = (v: unknown): ManagerState => {
+  const s = emptyState();
+  if (!isObject(v)) {
+    return s;
+  }
+  if (isObject(v.device)) {
+    for (const k of ["gateway", "api", "vapidPublicKey", "endpoint"] as const) {
+      const value = str(v.device[k]);
+      if (value) {
+        s.device[k] = value;
+      }
+    }
+  }
+  if (isObject(v.accounts)) {
+    for (const [pubkey, raw] of Object.entries(v.accounts)) {
+      const a = account(raw);
+      if (a) {
+        s.accounts[pubkey] = a;
+      }
+    }
+  }
+  return s;
+};
+
+export const epochOf = (s: ManagerState, pubkey: string): number => s.accounts[pubkey]?.epoch ?? 0;
+
+/**
+ * How a commit is checked (design §5.2): `enable` and `offEdit` check the epoch only
+ * (`enable` sets `enabled`), every other commit also needs the account to be enabled.
+ */
+export type CommitMode = "enable" | "offEdit" | "enabled";
+
+/**
+ * The next state when `pubkey` still has `epoch` (and is enabled, for `"enabled"`), else
+ * `undefined` (nothing written).
+ */
+export const casAccount = (
+  s: ManagerState,
+  pubkey: string,
+  epoch: number,
+  mode: CommitMode,
+  now: number,
+  patch: (a: AccountState) => AccountState,
+  device?: (d: DeviceState) => DeviceState,
+): ManagerState | undefined => {
+  const cur = s.accounts[pubkey] ?? { enabled: false, epoch: 0, updatedAt: 0 };
+  if (cur.epoch !== epoch || (mode === "enabled" && !cur.enabled)) {
+    return undefined;
+  }
+  const next = { ...patch({ ...cur }), epoch, updatedAt: now };
+  if (mode === "enable") {
+    next.enabled = true;
+  }
+  return {
+    device: device ? device({ ...s.device }) : s.device,
+    accounts: { ...s.accounts, [pubkey]: next },
+  };
+};
+
+/** Live (non-retired) records at `api`. */
+export const liveRecords = (records: RoutingRecord[], api: string | undefined): RoutingRecord[] =>
+  api === undefined ? [] : records.filter((r) => r.gateway === api && !r.retired);
+
+/** The account's live record: `sub` if it is live, else its newest live record. */
+export const liveRecordOf = (
+  records: RoutingRecord[],
+  api: string | undefined,
+  pubkey: string,
+  sub: string | undefined,
+): RoutingRecord | undefined => {
+  const mine = liveRecords(records, api)
+    .filter((r) => r.to === pubkey)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  return mine.find((r) => r.sub === sub) ?? mine[0];
+};
+
+/** Splits gateway categories into the managed form. */
+export const managedOf = (categories: readonly string[]): ManagedSettings => ({
+  categories: categories.filter(isPublicCategory),
+  dm: categories.includes("dm"),
+});
+
+/**
+ * Bootstrap (design §4): with no manager state yet, the device gateway is the stored selected
+ * gateway, and every account with a live routing record there is enabled with that record.
+ * Written only if the key is still absent; returns what is stored.
+ */
+export const loadOrBootstrap = async (store: RecordStore, now: number): Promise<ManagerState> => {
+  const stored = await store.getValue<unknown>(STATE_KEY);
+  if (stored !== undefined) {
+    return normalize(stored);
+  }
+  const selected = await store.getValue<SelectedGateway>(SELECTED_KEY);
+  const derived = emptyState();
+  if (selected?.api && selected.origin) {
+    derived.device = {
+      gateway: selected.origin,
+      api: selected.api,
+      ...(selected.vapidPublicKey ? { vapidPublicKey: selected.vapidPublicKey } : {}),
+    };
+    const records = await store.listRecords();
+    for (const r of liveRecords(records, selected.api)) {
+      const best = liveRecordOf(records, selected.api, r.to, undefined);
+      if (!best || derived.accounts[r.to]) {
+        continue;
+      }
+      derived.accounts[r.to] = {
+        enabled: true,
+        epoch: 0,
+        sub: best.sub,
+        // The record's last known preferences; the gateway's are adopted on the next refresh.
+        ...(best.preferences ? { desired: managedOf(best.preferences.categories) } : {}),
+        updatedAt: now,
+      };
+      if (best.endpoint && !derived.device.endpoint) {
+        derived.device.endpoint = best.endpoint;
+      }
+    }
+  }
+  const update = store.updateValue?.bind(store);
+  if (!update) {
+    return derived;
+  }
+  const res = await update<ManagerState>(STATE_KEY, (cur) =>
+    cur === undefined ? derived : undefined,
+  );
+  return normalize(res.value);
+};

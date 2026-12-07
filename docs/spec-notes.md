@@ -29,7 +29,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 
 7. **Gateway of the receiving endpoint.** A Service Worker cannot tell which endpoint a push
    arrived on. Following GUIDE §5 ("a web origin has one endpoint, so its gateway is the
-   selected one"), the worker routes by the selected gateway stored by the SDK.
+   selected one"), the worker routes by the selected gateway stored by the SDK. It never
+   matches, or uses the token of, a record of another gateway: retired records left by a
+   gateway switch are deleted by the page (`retryRetiredDeletes`), not from a push.
 8. **"Current subscription" for `expiring`.** The worker treats every non-retired record of
    the selected gateway as the current subscription of its account.
 9. **`pushsubscriptionchange` across origins.** A worker holds no signer, so an endpoint
@@ -39,5 +41,7 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 10. **Generic text for an unmatched activation push.** The NIP keeps early activation codes
     "with its `sub` and `to`"; the worker shows generic text and stores the code under
     (selected gateway, `sub`, `to`) until the create returns (dropped after 10 minutes).
+    The SDK saves the record before it scans for codes, and the worker stores the code before
+    it looks for the record again, so whichever runs second posts the code.
 11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is out of scope until
     stage 2 (NIP-9A ingest); `switchGateway` performs the other steps.

@@ -24,10 +24,16 @@ const errorCode = async (res: Response): Promise<string | undefined> => {
   }
 };
 
-export const bearerApi = (fetchFn: typeof fetch): BearerApi => {
+export const bearerApi = (fetchFn: typeof fetch, timeoutMs?: number): BearerApi => {
+  // Aborted after `timeoutMs` where `AbortSignal.timeout` exists (the caller also bounds it).
+  const signal = () =>
+    timeoutMs !== undefined && typeof AbortSignal !== "undefined" && "timeout" in AbortSignal
+      ? { signal: AbortSignal.timeout(timeoutMs) }
+      : {};
   const call = (u: string, method: string, token: string, body?: unknown): Promise<Response> =>
     fetchFn(u, {
       method,
+      ...signal(),
       headers: {
         Authorization: `Bearer ${token}`,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),

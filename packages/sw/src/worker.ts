@@ -28,6 +28,7 @@ import {
   type RoutingRecord,
   SELECTED_KEY,
   type SelectedGateway,
+  TAP_TTL_SECONDS,
   tapKey,
 } from "./store.ts";
 import { DEFAULT_TEXTS, type NotificationTexts } from "./texts.ts";
@@ -162,7 +163,6 @@ export const createNostrPushWorker = (
   const texts: NotificationTexts = { ...DEFAULT_TEXTS, ...options.texts };
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const fetchFn = options.fetch ?? scope.fetch?.bind(scope) ?? globalThis.fetch.bind(globalThis);
-  const api: BearerApi = bearerApi(fetchFn);
   let storeInstance = options.store;
   const store = (): RecordStore => {
     storeInstance ??= new IndexedDbRecordStore();
@@ -172,6 +172,7 @@ export const createNostrPushWorker = (
   const renewInterval = options.renewIntervalSeconds ?? DAY;
   const storeTimeout = options.storeTimeoutMs ?? 1500;
   const networkTimeout = options.networkTimeoutMs ?? 8000;
+  const api: BearerApi = bearerApi(fetchFn, networkTimeout);
 
   /** Resolves with `fallback` if `p` rejects or does not settle within `ms`. */
   const bounded = <T>(stage: string, p: Promise<T>, ms: number, fallback: T): Promise<T> =>
@@ -261,12 +262,10 @@ export const createNostrPushWorker = (
     if (!sub || !to) {
       return { selected, rec: undefined };
     }
-    let rec = selected ? await store().getRecord(selected.api, sub, to) : undefined;
-    if (!rec) {
-      // After a gateway switch a late push may still reach a retired record of the old
-      // gateway: match it exactly (sub and to) so it can be deleted with its own token.
-      rec = (await store().listRecords()).find((r) => r.retired && r.sub === sub && r.to === to);
-    }
+    // Routing (NIP-WP): only a record of the receiving gateway (the selected one, spec-notes
+    // 7) may be matched or have its token used. Retired records of a previous gateway are
+    // deleted by the page (`retryRetiredDeletes`), never from a push.
+    const rec = selected ? await store().getRecord(selected.api, sub, to) : undefined;
     return { selected, rec };
   };
 
@@ -281,29 +280,34 @@ export const createNostrPushWorker = (
   ) => {
     const { selected, rec } = found;
     if (routing.tap) {
-      const tap = routing.tap;
-      await idb(
-        "tap",
-        () => store().setValue(tapKey(tap), { ...routing, shownAt: now() }),
-        undefined,
-      );
+      await idb("tap-prune", () => pruneTaps(), undefined);
     }
     if (!rec) {
       const gateway = selected?.api;
       if (type === "activation" && gateway && sub && to) {
-        // The code may beat the create response: keep it with its sub and to.
-        await idb(
+        // The code may beat the create response: keep it with its sub and to. Then look for
+        // the record again: the page writes the record before it scans for codes, and this
+        // writes the code before it looks for the record, so one of the two sees the other.
+        const key = activationKey(gateway, sub, to);
+        const code = p?.activation as string;
+        const stored = await idb(
           "activation-store",
           () =>
-            store().setValue(activationKey(gateway, sub, to), {
-              gateway,
-              sub,
-              to,
-              code: p?.activation as string,
-              receivedAt: now(),
-            }),
-          undefined,
+            store()
+              .setValue(key, { gateway, sub, to, code, receivedAt: now() })
+              .then(() => true),
+          false,
         );
+        const late = stored
+          ? await idb("activation-lookup", () => store().getRecord(gateway, sub, to), undefined)
+          : undefined;
+        if (late && !late.retired) {
+          if (
+            await net("activate", api.activate(late.gateway, late.sub, late.token, code), false)
+          ) {
+            await idb("activation-done", () => store().deleteValue(key), undefined);
+          }
+        }
       }
       if (to) {
         await postToClients({ type: MESSAGE_SYNC, to });
@@ -363,6 +367,15 @@ export const createNostrPushWorker = (
     }
     if (now() - (rec.lastRenewAt ?? rec.createdAt) >= renewInterval) {
       await renew(rec);
+    }
+  };
+
+  /** Drops tap records older than their TTL (they are otherwise removed only on a cold tap). */
+  const pruneTaps = async () => {
+    for (const { key, value } of await store().listValues<{ shownAt?: number }>("tap\n")) {
+      if (now() - (value.shownAt ?? 0) > TAP_TTL_SECONDS) {
+        await store().deleteValue(key);
+      }
     }
   };
 
@@ -441,6 +454,24 @@ export const createNostrPushWorker = (
       }
     } catch (e) {
       report("push", e);
+    }
+    if (routing.tap) {
+      // The cold-tap record must be committed before the notification can be clicked; if
+      // the bounded write fails, the notification carries no tap id (a tap then just opens
+      // the app, which syncs).
+      const tap = routing.tap;
+      const saved = await idb(
+        "tap",
+        () =>
+          store()
+            .setValue(tapKey(tap), { ...routing, shownAt: now() })
+            .then(() => true),
+        false,
+      );
+      if (!saved) {
+        const { tap: _dropped, ...rest } = routing;
+        routing = rest;
+      }
     }
     try {
       await show(title, body, routing);

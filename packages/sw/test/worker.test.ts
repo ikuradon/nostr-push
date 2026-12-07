@@ -393,17 +393,127 @@ describe("conditional record writes", () => {
 });
 
 describe("after a gateway switch", () => {
-  it("deletes a retired subscription of the previous gateway on a late push", async () => {
+  it("never uses the token of a record of another gateway (Routing)", async () => {
     const OLD = "https://old.example.com/v1";
     await store.putRecord(record({ gateway: OLD, retired: true, token: "old-token" }));
+    await store.putRecord(record({ gateway: OLD, sub: "other", token: "old-live-token" }));
     scope.responder = () => new Response(null, { status: 204 });
     await scope.dispatch("push", pushData(samplePayloads.event));
-    expect(scope.calls[0]).toMatchObject({
-      method: "DELETE",
-      url: `${OLD}/subscriptions/${sub}`,
-      headers: expect.objectContaining({ authorization: "Bearer old-token" }),
+    await scope.dispatch("push", pushData(samplePayloads.activation));
+    expect(scope.calls).toHaveLength(0);
+    // The record stays for the page's retryRetiredDeletes.
+    expect(await store.getRecord(OLD, sub, to)).toBeDefined();
+    expect(scope.shown.map((n) => n.title)).toEqual(["New notification", "New notification"]);
+  });
+});
+
+/** A proxy whose methods run on the real store (its private fields need `this` = store). */
+const bound = (t: RecordStore, k: string | symbol) => {
+  const v = Reflect.get(t, k);
+  return typeof v === "function" ? v.bind(t) : v;
+};
+
+describe("review round 2: races", () => {
+  it("activates when the page saves the record between the lookup and the code write", async () => {
+    let lookups = 0;
+    const racing: RecordStore = new Proxy(store, {
+      get: (t, k) =>
+        k === "getRecord"
+          ? async (g: string, s2: string, t2: string) => {
+              lookups++;
+              const r = await t.getRecord(g, s2, t2);
+              if (lookups === 1) {
+                // The page's create returns now: record saved, its code scan finds nothing.
+                await t.putRecord(record());
+                expect(await t.listValues("activation\n")).toHaveLength(0);
+              }
+              return r;
+            }
+          : bound(t, k),
     });
-    expect(await store.getRecord(OLD, sub, to)).toBeUndefined();
-    expect(scope.shown[0]?.title).toBe("New notification");
+    const sc = new FakeScope();
+    installNostrPush(sc, { store: racing, now: () => NOW });
+    sc.responder = () => new Response(null, { status: 204 });
+    await sc.dispatch("push", pushData(samplePayloads.activation));
+    expect(sc.calls).toMatchObject([
+      {
+        method: "POST",
+        url: `${API}/subscriptions/${sub}/activate`,
+        body: { code: "Zm9vYmFyYmF6" },
+      },
+    ]);
+    expect(await store.getValue(activationKey(API, sub, to))).toBeUndefined();
+  });
+
+  it("keeps the code when that late activation fails", async () => {
+    let first = true;
+    const racing: RecordStore = new Proxy(store, {
+      get: (t, k) =>
+        k === "getRecord"
+          ? async (g: string, s2: string, t2: string) => {
+              const r = await t.getRecord(g, s2, t2);
+              if (first) {
+                first = false;
+                await t.putRecord(record());
+              }
+              return r;
+            }
+          : bound(t, k),
+    });
+    const sc = new FakeScope();
+    installNostrPush(sc, { store: racing, now: () => NOW });
+    await sc.dispatch("push", pushData(samplePayloads.activation));
+    expect(sc.calls).toHaveLength(1);
+    expect(await store.getValue(activationKey(API, sub, to))).toMatchObject({
+      code: "Zm9vYmFyYmF6",
+    });
+  });
+
+  it("commits the cold-tap record before the notification is shown", async () => {
+    await store.putRecord(record());
+    const sc = new FakeScope();
+    let atShow: Promise<unknown> | undefined;
+    const original = sc.registration.showNotification;
+    sc.registration.showNotification = (title, options) => {
+      const tap = (options?.data as { nostrPush?: NotificationRouting } | undefined)?.nostrPush
+        ?.tap;
+      atShow = store.getValue(tapKey(tap ?? "missing"));
+      return original(title, options);
+    };
+    installNostrPush(sc, { store, now: () => NOW });
+    await sc.dispatch("push", pushData(samplePayloads.event));
+    expect(await atShow).toMatchObject({ sub, to, type: "event", shownAt: NOW });
+  });
+
+  it("shows without a tap id when the tap write stalls", async () => {
+    await store.putRecord(record());
+    const stalled: RecordStore = new Proxy(store, {
+      get: (t, k) =>
+        k === "setValue"
+          ? (key: string, v: unknown) =>
+              key.startsWith("tap\n") ? new Promise(() => {}) : t.setValue(key, v)
+          : bound(t, k),
+    });
+    const sc = new FakeScope();
+    installNostrPush(sc, { store: stalled, now: () => NOW, storeTimeoutMs: 30 });
+    await sc.dispatch("push", pushData(samplePayloads.event));
+    const r = (sc.shown[0]?.options.data as { nostrPush?: NotificationRouting } | undefined)
+      ?.nostrPush;
+    expect(sc.shown[0]?.title).toBe("New reply");
+    expect(r?.tap).toBeUndefined();
+    await sc.dispatch("notificationclick", {
+      notification: { data: sc.shown[0]?.options.data, close: () => {} },
+    });
+    // A cold tap then opens the app without a tap id (the app syncs instead).
+    expect(new URL(sc.opened[0] ?? "").hash).toBe("");
+  });
+
+  it("prunes expired tap records on later pushes", async () => {
+    await store.putRecord(record());
+    await store.setValue(tapKey("old"), { shownAt: NOW - 8 * 86400 });
+    await store.setValue(tapKey("recent"), { shownAt: NOW - 86400 });
+    await scope.dispatch("push", pushData(samplePayloads.event));
+    expect(await store.getValue(tapKey("old"))).toBeUndefined();
+    expect(await store.getValue(tapKey("recent"))).toBeDefined();
   });
 });

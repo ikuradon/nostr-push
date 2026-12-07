@@ -26,13 +26,16 @@ Behaviour:
   if the create has not returned yet), `expiring` (bearer renew of the current subscription), `wake` (generic + `sync` message to
   open windows), `test`, event (title by category, `preview` as plain text). Unknown `v`,
   missing `id` or unknown category → generic text and a sync. A push for a retired record
-  deletes that subscription with its own token. Tags are a hash of gateway origin, `sub`,
+  of the selected gateway deletes that subscription with its own token; records of other
+  gateways are never matched and their tokens never used. Tags are a hash of gateway origin, `sub`,
   `to` and event id (or push type). The current subscription is also renewed at most once a
   day from push traffic.
 - **notificationclick**: posts `{type: "nostr-push:click", notification}` to the focused (or
   visible, or first) open window and focuses it. Otherwise it opens `/#nostr-push-tap=<id>`
   (configurable): the full routing (gateway, `sub`, `to`, `id`, `kind`, `category`) is kept
-  in IndexedDB under that opaque id, read with the SDK's `takeNotificationTap`, and the
+  in IndexedDB under that opaque id, written before the notification is shown (if that
+  bounded write fails, the notification carries no tap id and a cold tap just opens the
+  app), pruned after 7 days, read with the SDK's `takeNotificationTap`, and the
   fetched event is checked with `checkTappedEvent`. Nothing identifying is put in the URL.
 - **pushsubscriptionchange**: bearer `PUT /endpoint` for every current record; failures
   (origin change needing NIP-98, `404`, network) set `endpointNeedsUpdate` for the page.

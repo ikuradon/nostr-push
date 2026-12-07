@@ -224,7 +224,9 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     that truncates a merged answer at its cap is detected by counting results before `EOSE`;
     if not even a split in two halves fits the subscription budget the catch-up windows are
     reported as `gap`, and a cap learned after coverage was committed (or while its commit is
-    still queued) reports them the same way. While
+    still queued, or after the merged REQ was retired while NIP-11 was still outstanding)
+    reports them the same way; only REQs the subscription's coverage needs report it (as for
+    every other `gap`, not the optional anonymous public REQ). While
     a relay's AUTH is failed or unanswered, merged privileged REQs whose `EOSE` did not count
     are not rebuilt, so a new subscription may wait for room until the AUTH `OK` or a
     reconnect.

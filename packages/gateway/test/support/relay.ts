@@ -108,8 +108,11 @@ export class TestRelay {
   connections = 0;
   /** The relay's public service URL: when set, AUTH must carry it as the `relay` tag. */
   serviceUrl: string | undefined;
-  /** `Host` header of every accepted upgrade request. */
+  /** `Host` header and request target of every accepted upgrade request. */
   readonly hosts: string[] = [];
+  readonly paths: string[] = [];
+  /** Reason text of a refused AUTH's `OK`. */
+  authRefusal = "auth-required: bad auth";
   #wss: WebSocketServer | undefined;
   #clients = new Set<Client>();
   port = 0;
@@ -124,6 +127,7 @@ export class TestRelay {
     this.port = (this.#wss.address() as AddressInfo).port;
     this.#wss.on("connection", (ws, req) => {
       this.hosts.push(req.headers.host ?? "");
+      this.paths.push(req.url ?? "");
       this.#onConnection(ws);
     });
   }
@@ -304,7 +308,7 @@ export class TestRelay {
         if (ok) {
           c.authed = e.pubkey;
         }
-        ws.send(JSON.stringify(["OK", e.id, ok, ok ? "" : "auth-required: bad auth"]));
+        ws.send(JSON.stringify(["OK", e.id, ok, ok ? "" : this.authRefusal]));
       }
     });
   }

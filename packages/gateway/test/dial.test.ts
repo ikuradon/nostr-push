@@ -11,7 +11,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig, makeConfig } from "../src/config.ts";
 import { createLogger } from "../src/log.ts";
 import { checkedLookup, checkUrl, dialLookup, EndpointRefused, type LookupFn } from "../src/net.ts";
-import { checkDialUrl, RelayConnection, RelayRefused } from "../src/relay/connection.ts";
+import {
+  checkDialUrl,
+  RelayConnection,
+  RelayRefused,
+  withheldReason,
+} from "../src/relay/connection.ts";
 import { createHarness, type Harness, sleep, waitFor } from "./support/harness.ts";
 
 const CANONICAL = "wss://relay.example.com/";
@@ -73,6 +78,48 @@ describe("dial URL: gateway against a relay that checks its service URL", () => 
     }
   });
 
+  it("keeps the canonical path and query in the upgrade request", async () => {
+    const canonical = "wss://relay.example.com/service?mode=public";
+    h.relay.serviceUrl = canonical;
+    await h.start({
+      attachedRelays: [canonical],
+      relayDialUrls: { [canonical]: h.relay.url.replace(/\/$/, "") },
+      allowPrivateRelays: false,
+    });
+    const dev = await h.push.device("alice");
+    await h.subscribe(TEST_SECRET_KEYS.alice, dev, { preferences: { categories: ["dm"] } });
+    await h.ready();
+    expect(new Set(h.relay.paths)).toEqual(new Set(["/service?mode=public"]));
+    expect(h.gateway.watchers[0]?.priv.state).toBe("authenticated");
+  });
+
+  it("withholds a dialed relay's free-form refusal text from logs and diagnostics", async () => {
+    const leak = `blocked: expected ${h.relay.url} from 127.0.0.1`;
+    h.relay.authRefusal = `auth-required: wrong relay tag, expected ${h.relay.url}`;
+    h.relay.rejectAuth = true;
+    await h.start({
+      attachedRelays: [CANONICAL],
+      relayDialUrls: { [CANONICAL]: h.relay.url },
+      allowPrivateRelays: false,
+    });
+    const dev = await h.push.device("alice");
+    const sub = await h.subscribe(TEST_SECRET_KEYS.alice, dev, {
+      preferences: { categories: ["dm", "reply"] },
+    });
+    const w = h.gateway.watchers[0];
+    await waitFor(() => w?.priv.state === "auth-failed");
+    expect(w?.priv.authMessage).toBe("auth-required: relay message withheld");
+    await waitFor(() => h.relay.closeSubs("", leak) > 0);
+    await sleep(200);
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    const text = JSON.stringify(diag.body);
+    expect(text).toContain("relay message withheld");
+    for (const t of [text, ...h.logs]) {
+      expect(t).not.toContain("127.0.0.1");
+      expect(t).not.toContain("expected");
+    }
+  });
+
   it("control: an AUTH naming the socket URL instead of the service URL is refused", async () => {
     // Dialing the relay by its own socket URL signs that URL into AUTH: the relay refuses it.
     await h.start();
@@ -115,7 +162,19 @@ describe("dial URL: connection policy", () => {
     expect(d.refused).toBe("private relay address");
   });
 
+  it("keeps only the NIP-01 prefix of withheld relay text", () => {
+    expect(withheldReason("auth-required: expected wss://10.0.0.5")).toBe(
+      "auth-required: relay message withheld",
+    );
+    expect(withheldReason("restricted: no")).toBe("restricted: relay message withheld");
+    expect(withheldReason("relay-internal: oops")).toBe("relay message withheld");
+    expect(withheldReason("ws://10.0.0.5: down")).toBe("relay message withheld");
+  });
+
   it("checks dial URLs: ws or wss, no userinfo, ws only to private IP literals", () => {
+    expect(() => checkDialUrl("ws://10.0.0.5:7777/socket")).toThrow(/no path or query/);
+    expect(() => checkDialUrl("ws://10.0.0.5:7777/?x=1")).toThrow(/no path or query/);
+    expect(() => checkDialUrl("ws://10.0.0.5:7777#")).toThrow(/fragment/);
     expect(checkDialUrl("ws://10.0.0.5:7777/").protocol).toBe("ws:");
     expect(checkDialUrl("ws://[fd00::5]:7777").protocol).toBe("ws:");
     expect(checkDialUrl("ws://relay-internal:7777").protocol).toBe("ws:");

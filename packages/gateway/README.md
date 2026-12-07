@@ -77,18 +77,23 @@ NIP-11 `description`, and advertise `push_gateway`.
 
 **Dial URL.** If the relay honours the grant only on an internal network (GUIDE §2.1), set
 `RELAY_DIAL_URLS` to a JSON object mapping the attached relay's public URL to the address the
-gateway should dial, e.g. `{"wss://relay.example.com/":"ws://relay-internal:7777/"}`:
+gateway should dial, e.g. `{"wss://relay.example.com/":"ws://relay-internal:7777"}`:
 
 - The public (canonical) URL stays the relay's identity everywhere: the NIP-42 `relay` tag,
   the `Host` header of the WebSocket upgrade, `attached_relays`, checkpoints, payload `relay`
   hints, diagnostics, `/healthz`, metrics labels and logs. The dial URL is only the socket
-  target and is never logged or reported.
+  target (scheme, host and port; a path, query or fragment is refused) and is never logged or
+  reported. The upgrade request keeps the canonical path and query, so a path-routed relay
+  sees the same request target as from a public client.
+- Free-form refusal text from a dialed relay (the reason in `OK` and `CLOSED`) may name its
+  internal endpoint, so the gateway keeps only the NIP-01 prefix (`auth-required:`,
+  `restricted:`, …) and replaces the rest with `relay message withheld` in logs and
+  diagnostics.
 - The dial URL is trusted operator configuration, an explicit exception to the endpoint rules:
   it may resolve to private addresses. `wss:` may go anywhere (TLS is verified against the dial
   host name, so its certificate must cover that name); `ws:` is allowed only to internal
   addresses: RFC 1918, loopback, link-local, IPv6 ULA (an IP literal is checked at startup, a
-  host name on every connect). The canonical
-  URL must be `wss:`. Push endpoints, bridge key fetches and relays without a dial URL keep
+  host name on every connect). The canonical URL must be `wss:`. Push endpoints, bridge key fetches and relays without a dial URL keep
   the private-address rules; `ALLOW_PRIVATE_RELAYS` is not needed and stays off.
 - The gateway does not fetch NIP-11. The disclosure and `push_gateway` back-link (GUIDE §2.2)
   are what public clients see, so they are checked against the public URL, never the dial URL.

@@ -20,10 +20,11 @@
  * Dial URL (`RELAY_DIAL_URLS`): the operator may name a different socket target for an
  * attached relay, e.g. the relay's address on an internal network, so that the relay sees the
  * gateway as the socket peer. `url` stays the relay's identity: the NIP-42 `relay` tag, the
- * `Host` header of the upgrade request, logs, checkpoints, diagnostics and metrics all use it.
- * The dial URL is trusted operator configuration, so it may resolve to private addresses
- * (unlike the URLs the policy above guards); `ws:` is allowed only if every address it
- * connects to is private. It is never logged.
+ * `Host` header and the path and query of the upgrade request, logs, checkpoints, diagnostics
+ * and metrics all use it; the dial URL supplies only scheme, host and port. It is trusted
+ * operator configuration, so it may resolve to private addresses (unlike the URLs the policy
+ * above guards); `ws:` is allowed only to internal addresses. It is never logged, and the
+ * free-form text of that relay's `OK`/`CLOSED` refusals is withheld (`withheldReason`).
  */
 import { isIP } from "node:net";
 import { type EventTemplate, KIND, type NostrEvent, unixNow } from "@nostr-push/protocol";
@@ -76,8 +77,9 @@ export const checkRelayUrl = (url: string, allowPrivate: boolean): URL => {
 };
 
 /**
- * Checks an operator dial URL (throws `RelayRefused`): `ws:` or `wss:`, no userinfo or
- * fragment, and `ws:` not to a public IP literal. A `ws:` host name is checked when it
+ * Checks an operator dial URL (throws `RelayRefused`): `ws:` or `wss:` with host and port
+ * only (no path, query, userinfo or fragment; the upgrade request keeps the canonical path
+ * and query), and `ws:` not to a non-internal IP literal. A `ws:` host name is checked when it
  * resolves (`dialLookup`). Messages never include the URL.
  */
 export const checkDialUrl = (url: string): URL => {
@@ -90,14 +92,42 @@ export const checkDialUrl = (url: string): URL => {
   if (u.protocol !== "wss:" && u.protocol !== "ws:") {
     throw new RelayRefused("dial URL must be ws: or wss:");
   }
-  if (u.username || u.password || u.hash) {
+  if (u.username || u.password || url.includes("#")) {
     throw new RelayRefused("dial URL must not have userinfo or a fragment");
+  }
+  // Only the transport comes from the dial URL: the request target is the canonical one.
+  if (u.pathname !== "/" || u.search !== "") {
+    throw new RelayRefused("dial URL must be scheme, host and port only (no path or query)");
   }
   const host = u.hostname.replace(/^\[|\]$/g, "");
   if (u.protocol === "ws:" && isIP(host) && !isInternalAddress(host)) {
     throw new RelayRefused("ws: dial URL must be a private address");
   }
   return u;
+};
+
+/** NIP-01 machine-readable prefixes of `OK` and `CLOSED` messages. */
+const REASON_PREFIXES = new Set([
+  "duplicate",
+  "pow",
+  "blocked",
+  "rate-limited",
+  "invalid",
+  "restricted",
+  "mute",
+  "error",
+  "auth-required",
+]);
+
+/**
+ * Relay text from a dialed (internal) relay may name its internal address: keep only the
+ * NIP-01 prefix and replace the free-form part with gateway text.
+ */
+export const withheldReason = (message: string): string => {
+  const prefix = /^([a-z-]+):/.exec(message)?.[1];
+  return prefix !== undefined && REASON_PREFIXES.has(prefix)
+    ? `${prefix}: relay message withheld`
+    : "relay message withheld";
 };
 
 /** Challenge strings remembered per socket (repeats of these are not answered again). */
@@ -216,7 +246,12 @@ export class RelayConnection {
         checkRelayUrl(this.url, allowPrivate);
         ws = new WebSocket(this.url, { ...common, lookup: checkedLookup(allowPrivate) as never });
       } else {
-        const target = checkDialUrl(dialUrl);
+        const dial = checkDialUrl(dialUrl);
+        // Transport (scheme, host, port) from the dial URL; request target from the canonical.
+        const canonical = new URL(this.url);
+        const target = new URL(
+          `${dial.protocol}//${dial.host}${canonical.pathname}${canonical.search}`,
+        );
         ws = new WebSocket(target, {
           ...common,
           lookup: dialLookup(target.protocol === "ws:") as never,
@@ -308,7 +343,7 @@ export class RelayConnection {
         break;
       case "CLOSED":
         if (typeof a === "string") {
-          this.#handlers.onClosed(a, typeof b === "string" ? b : "");
+          this.#handlers.onClosed(a, this.#relayText(typeof b === "string" ? b : ""));
         }
         break;
       case "AUTH":
@@ -327,7 +362,7 @@ export class RelayConnection {
             this.#handlers.onAuthenticated?.();
           } else {
             this.state = "auth-failed";
-            this.authMessage = typeof c === "string" ? c : "auth failed";
+            this.authMessage = typeof c === "string" ? this.#relayText(c) : "auth failed";
             this.#handlers.onAuthFailed(this.authMessage);
           }
         }
@@ -335,6 +370,11 @@ export class RelayConnection {
       default:
         break;
     }
+  }
+
+  /** Relay-supplied text, withheld for a dialed relay (it may name the internal endpoint). */
+  #relayText(message: string): string {
+    return this.#opts.dialUrl === undefined || message === "" ? message : withheldReason(message);
   }
 
   #onChallenge(challenge: string): void {

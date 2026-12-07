@@ -23,6 +23,7 @@ export * from "./client.ts";
 export * from "./errors.ts";
 export * from "./outcome.ts";
 export * from "./push.ts";
+export * from "./relays.ts";
 export * from "./signer.ts";
 export * from "./switch.ts";
 export * from "./tap.ts";

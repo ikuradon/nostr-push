@@ -82,3 +82,27 @@ export const checkTappedEvent = (
   }
   return { ok: true };
 };
+
+/** What a checked tapped event leads to: the event itself, or the event it refers to. */
+export interface TapTarget {
+  id: string;
+  relation: "self" | "referenced";
+}
+
+/**
+ * The in-app target of a checked event: `reply`/`mention` → the event itself;
+ * `reaction`/`repost`/`zap` → its last valid hex `e` tag; anything else → none.
+ */
+export const tapTarget = (
+  event: Pick<NostrEvent, "id" | "tags">,
+  category: string | undefined,
+): TapTarget | undefined => {
+  if (category === "reply" || category === "mention") {
+    return { id: event.id, relation: "self" };
+  }
+  if (category === "reaction" || category === "repost" || category === "zap") {
+    const id = event.tags.findLast((t) => t[0] === "e" && /^[0-9a-f]{64}$/.test(t[1] ?? ""))?.[1];
+    return id ? { id, relation: "referenced" } : undefined;
+  }
+  return undefined;
+};

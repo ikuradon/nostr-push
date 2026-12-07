@@ -1,0 +1,372 @@
+/** SDK-side verification of fetched events, NIP-65 read relays, NIP-11 back-link, tap targets. */
+import { finalizeEvent, KIND, type NostrEvent } from "@nostr-push/protocol";
+import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { describe, expect, it, vi } from "vitest";
+import {
+  confirmAttachedRelays,
+  type EventFetcher,
+  type FetchCandidate,
+  nip11Fetch,
+  nip11Url,
+  nip65ReadRelays,
+  normalizeRelays,
+  queryVerified,
+  tapTarget,
+  verifyFetched,
+} from "../src/index.ts";
+
+const R1 = "wss://relay.one.example/";
+const R2 = "wss://relay.two.example/";
+const sign = (over: Partial<NostrEvent> = {}, sk = TEST_SECRET_KEYS.author): NostrEvent =>
+  finalizeEvent(
+    {
+      kind: over.kind ?? 1,
+      created_at: over.created_at ?? 1_764_719_990,
+      tags: over.tags ?? [["p", TEST_PUBKEYS.recipient]],
+      content: over.content ?? "hello",
+    },
+    sk,
+  );
+const note = sign();
+const byId = { ids: [note.id] };
+
+/** A fetcher that yields `items` (each after `delayMs`), recording what it was asked. */
+const listFetcher = (
+  items: FetchCandidate[],
+  opts: { delayMs?: number; ignoreAbort?: boolean; throwAt?: number } = {},
+) => {
+  const calls: { filter: unknown; relays: readonly string[]; signal: AbortSignal }[] = [];
+  const fetcher: EventFetcher = {
+    query: (filter, relays, { signal }) => {
+      calls.push({ filter, relays, signal });
+      return (async function* () {
+        let i = 0;
+        for (const item of items) {
+          if (opts.throwAt === i++) {
+            throw new Error("boom");
+          }
+          if (opts.delayMs) {
+            await new Promise((r) => setTimeout(r, opts.delayMs));
+          }
+          if (signal.aborted && !opts.ignoreAbort) {
+            return;
+          }
+          yield item;
+        }
+        if (opts.ignoreAbort) {
+          await new Promise(() => {});
+        }
+      })();
+    },
+  };
+  return { fetcher, calls };
+};
+
+describe("verifyFetched", () => {
+  it("accepts a valid event from an asked relay and returns a normalised relay and a copy", () => {
+    const candidate = { event: structuredClone(note), relay: "WSS://Relay.One.Example:443" };
+    const v = verifyFetched(candidate, byId, [R1]);
+    expect(v).toEqual({ event: note, relay: R1 });
+    (candidate.event as NostrEvent).content = "changed later";
+    (candidate.event as NostrEvent).tags[0]?.push("x");
+    expect(v?.event).toEqual(note);
+  });
+
+  it("rejects a forged signature", () => {
+    const other = sign({ content: "other" });
+    expect(verifyFetched({ event: { ...note, sig: other.sig }, relay: R1 }, byId, [R1])).toBe(
+      undefined,
+    );
+  });
+
+  it("rejects a wrong id (hash of another event)", () => {
+    const other = sign({ content: "other" });
+    const forged = { ...note, id: other.id };
+    expect(verifyFetched({ event: forged, relay: R1 }, { ids: [other.id] }, [R1])).toBe(undefined);
+  });
+
+  it("rejects mutated content, tags, kind or created_at", () => {
+    for (const change of [
+      { content: "mutated" },
+      { tags: [["p", TEST_PUBKEYS.alice]] },
+      { kind: 7 },
+      { created_at: note.created_at + 1 },
+    ]) {
+      expect(verifyFetched({ event: { ...note, ...change }, relay: R1 }, byId, [R1])).toBe(
+        undefined,
+      );
+    }
+  });
+
+  it("rejects a kind:10002 by another pubkey (authors filter)", () => {
+    const list = sign({ kind: KIND.relayList, tags: [["r", R1]] }, TEST_SECRET_KEYS.bob);
+    const filter = { kinds: [KIND.relayList], authors: [TEST_PUBKEYS.alice] };
+    expect(verifyFetched({ event: list, relay: R1 }, filter, [R1])).toBe(undefined);
+    const own = sign({ kind: KIND.relayList, tags: [["r", R1]] }, TEST_SECRET_KEYS.alice);
+    expect(verifyFetched({ event: own, relay: R1 }, filter, [R1])?.event).toEqual(own);
+    expect(verifyFetched({ event: own, relay: R1 }, { kinds: [1] }, [R1])).toBe(undefined);
+  });
+
+  it("rejects a relay that was not asked", () => {
+    expect(verifyFetched({ event: note, relay: R2 }, byId, [R1])).toBe(undefined);
+  });
+
+  it("compares relays normalised: equal variants pass, different paths/ports/schemes do not", () => {
+    for (const same of ["wss://relay.one.example", "wss://RELAY.one.example:443/", R1]) {
+      expect(
+        verifyFetched({ event: note, relay: same }, byId, ["wss://relay.one.example"]),
+      ).toEqual({
+        event: note,
+        relay: R1,
+      });
+    }
+    for (const other of [
+      "wss://relay.one.example/inbox",
+      "wss://relay.one.example:444/",
+      "ws://relay.one.example/",
+      "https://relay.one.example/",
+      "wss://relay.one.example/?x=1",
+    ]) {
+      expect(verifyFetched({ event: note, relay: other }, byId, [R1])).toBe(undefined);
+    }
+  });
+
+  it("rejects malformed candidates", () => {
+    for (const c of [
+      null,
+      undefined,
+      "x",
+      { event: note },
+      { event: note, relay: 1 },
+      { event: note, relay: "not a url" },
+      { event: { ...note, id: note.id.toUpperCase() }, relay: R1 },
+      { event: { ...note, tags: [[1]] }, relay: R1 },
+      { event: JSON.stringify(note), relay: R1 },
+    ]) {
+      expect(verifyFetched(c, {}, [R1])).toBe(undefined);
+    }
+  });
+});
+
+describe("queryVerified", () => {
+  it("asks only the normalised, deduplicated relays with a copy of the filter", async () => {
+    const { fetcher, calls } = listFetcher([]);
+    await queryVerified(fetcher, byId, ["wss://relay.one.example", R1, "bad", R2], {
+      timeoutMs: 1000,
+    });
+    expect(calls[0]?.relays).toEqual([R1, R2]);
+    expect(calls[0]?.filter).toEqual(byId);
+    expect(calls[0]?.filter).not.toBe(byId);
+  });
+
+  it("does not call the fetcher without relays", async () => {
+    const { fetcher, calls } = listFetcher([{ event: note, relay: R1 }]);
+    expect(await queryVerified(fetcher, byId, ["bad"], { timeoutMs: 1000 })).toEqual([]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("deduplicates candidates by id (first valid wins)", async () => {
+    const { fetcher } = listFetcher([
+      { event: note, relay: R1 },
+      { event: note, relay: R2 },
+      { event: note, relay: R1 },
+    ]);
+    expect(await queryVerified(fetcher, byId, [R1, R2], { timeoutMs: 1000 })).toEqual([
+      { event: note, relay: R1 },
+    ]);
+  });
+
+  it("a bad candidate before a good one: the good one wins and the search continues", async () => {
+    const forged = { ...note, content: "forged" };
+    const { fetcher } = listFetcher([
+      { event: forged, relay: R1 },
+      { event: note, relay: "wss://foreign.example/" },
+      { event: note, relay: R2 },
+    ]);
+    expect(await queryVerified(fetcher, byId, [R1, R2], { timeoutMs: 1000, first: true })).toEqual([
+      { event: note, relay: R2 },
+    ]);
+  });
+
+  it("first: stops at the first valid event and aborts the fetcher", async () => {
+    const later = sign({ content: "later" });
+    const { fetcher, calls } = listFetcher([
+      { event: note, relay: R1 },
+      { event: later, relay: R1 },
+    ]);
+    const out = await queryVerified(fetcher, {}, [R1], { timeoutMs: 1000, first: true });
+    expect(out).toEqual([{ event: note, relay: R1 }]);
+    expect(calls[0]?.signal.aborted).toBe(true);
+  });
+
+  it("a fetcher that ignores abort and never ends: returns at the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const { fetcher, calls } = listFetcher([{ event: note, relay: R1 }], { ignoreAbort: true });
+      const p = queryVerified(fetcher, {}, [R1], { timeoutMs: 500 });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await p).toEqual([{ event: note, relay: R1 }]);
+      expect(calls[0]?.signal.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a fetcher that throws (at once or later) gives what was verified", async () => {
+    const throwing: EventFetcher = {
+      query: () => {
+        throw new Error("no");
+      },
+    };
+    expect(await queryVerified(throwing, {}, [R1], { timeoutMs: 1000 })).toEqual([]);
+    const { fetcher } = listFetcher(
+      [
+        { event: note, relay: R1 },
+        { event: sign({ content: "2" }), relay: R1 },
+      ],
+      { throwAt: 1 },
+    );
+    expect(await queryVerified(fetcher, {}, [R1], { timeoutMs: 1000 })).toEqual([
+      { event: note, relay: R1 },
+    ]);
+  });
+
+  it("an endless synchronous fetcher is bounded", async () => {
+    const endless: EventFetcher = {
+      query: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: async () => ({ done: false, value: { event: { bad: true }, relay: R1 } }),
+        }),
+      }),
+    };
+    expect(await queryVerified(endless, {}, [R1], { timeoutMs: 60_000 })).toEqual([]);
+  });
+
+  it("stops when the caller's signal aborts", async () => {
+    const ctl = new AbortController();
+    const { fetcher } = listFetcher([{ event: note, relay: R1 }], { delayMs: 50 });
+    const p = queryVerified(fetcher, {}, [R1], { timeoutMs: 10_000, signal: ctl.signal });
+    ctl.abort();
+    expect(await p).toEqual([]);
+  });
+});
+
+describe("nip65ReadRelays", () => {
+  it("takes r tags without a marker or marked read, normalised and deduplicated", () => {
+    const list = sign({
+      kind: KIND.relayList,
+      tags: [
+        ["r", "wss://read.example"],
+        ["r", "wss://both.example/"],
+        ["r", "wss://write.example/", "write"],
+        ["r", "wss://READ.example:443/", "read"],
+        ["r", "https://not-a-relay.example/"],
+        ["r"],
+        ["p", "wss://p-tag.example/"],
+        ["r", "wss://odd-marker.example/", "inbox"],
+      ],
+    });
+    expect(nip65ReadRelays(list)).toEqual(["wss://read.example/", "wss://both.example/"]);
+  });
+
+  it("is empty for another kind", () => {
+    expect(nip65ReadRelays({ kind: 3, tags: [["r", R1]] })).toEqual([]);
+  });
+});
+
+describe("NIP-11 back-link (confirmAttachedRelays)", () => {
+  const origin = "https://push.example.com";
+
+  it("confirms only relays whose push_gateway has the gateway's origin", async () => {
+    const docs: Record<string, unknown> = {
+      "https://relay.one.example/": { push_gateway: "https://push.example.com" },
+      "https://relay.two.example/": { push_gateway: "https://push.example.com/some/path" },
+      "https://wrong.example/": { push_gateway: "https://push.other.example" },
+      "https://missing.example/": { name: "no back-link" },
+      "https://scheme.example/": { push_gateway: "http://push.example.com" },
+      "https://notastring.example/": { push_gateway: ["https://push.example.com"] },
+      "https://bare.example/": { push_gateway: "push.example.com" },
+    };
+    const asked: string[] = [];
+    const fetchNip11 = async (url: string) => {
+      asked.push(url);
+      if (url === "https://down.example/") {
+        throw new Error("offline");
+      }
+      return docs[url];
+    };
+    const confirmed = await confirmAttachedRelays(
+      origin,
+      [
+        "wss://relay.one.example",
+        "wss://RELAY.two.example:443/",
+        "wss://wrong.example/",
+        "wss://missing.example/",
+        "wss://scheme.example/",
+        "wss://notastring.example/",
+        "wss://bare.example/",
+        "wss://down.example/",
+        "not a relay",
+        42,
+      ],
+      fetchNip11,
+    );
+    expect(confirmed).toEqual(["wss://relay.one.example/", "wss://relay.two.example/"]);
+    expect(asked).toHaveLength(8);
+  });
+
+  it("nip11Url maps ws(s) to http(s) after normalisation", () => {
+    expect(nip11Url("WSS://Relay.Example:443")).toBe("https://relay.example/");
+    expect(nip11Url("ws://localhost:7777/x?y")).toBe("http://localhost:7777/x?y");
+    expect(nip11Url("https://relay.example/")).toBe(undefined);
+  });
+
+  it("nip11Fetch sends Accept: application/nostr+json; a non-2xx is an error", async () => {
+    const seen: Headers[] = [];
+    const f = nip11Fetch(async (_url, init) => {
+      seen.push(new Headers(init?.headers));
+      return new Response(JSON.stringify({ push_gateway: origin }), {
+        status: seen.length === 1 ? 200 : 404,
+      });
+    }, 1000);
+    expect(await f("https://relay.example/")).toEqual({ push_gateway: origin });
+    await expect(f("https://relay.example/")).rejects.toThrow();
+    expect(seen[0]?.get("accept")).toBe("application/nostr+json");
+  });
+
+  it("normalizeRelays drops invalid entries", () => {
+    expect(normalizeRelays([R1, "wss://relay.one.example", null, "ftp://x/", R2])).toEqual([
+      R1,
+      R2,
+    ]);
+  });
+});
+
+describe("tapTarget", () => {
+  const e1 = "a".repeat(64);
+  const e2 = "b".repeat(64);
+  it("reply and mention: the event itself", () => {
+    expect(tapTarget(note, "reply")).toEqual({ id: note.id, relation: "self" });
+    expect(tapTarget(note, "mention")).toEqual({ id: note.id, relation: "self" });
+  });
+
+  it("reaction, repost, zap: the last valid hex e tag", () => {
+    const tags = [
+      ["e", e1],
+      ["e", e2],
+      ["e", "B".repeat(64)],
+      ["e", "nothex"],
+      ["p", e1],
+    ];
+    for (const c of ["reaction", "repost", "zap"]) {
+      expect(tapTarget({ id: note.id, tags }, c)).toEqual({ id: e2, relation: "referenced" });
+    }
+    expect(tapTarget({ id: note.id, tags: [["p", e1]] }, "reaction")).toBe(undefined);
+  });
+
+  it("anything else: none", () => {
+    for (const c of ["dm", "test", undefined, "unknown"]) {
+      expect(tapTarget(note, c)).toBe(undefined);
+    }
+  });
+});

@@ -101,7 +101,13 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
       if (open === 0) {
         end();
       }
-      const subs = relays.map((relay) => {
+      const subs: NDKSubscription[] = [];
+      const stopAll = () => {
+        for (const sub of subs) {
+          sub.stop();
+        }
+      };
+      const ask = (relay: string): void => {
         let closed = false;
         const done = () => {
           if (!closed) {
@@ -120,7 +126,7 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         const asked = tryNormalizeRelayUrl(relay);
         if (!ndkUrl || !asked || tryNormalizeRelayUrl(ndkUrl) !== asked) {
           done();
-          return undefined;
+          return;
         }
         const take = (e: NDKEvent | object, from: NDKRelay | undefined, cached?: boolean) => {
           if (from?.url && !cached) {
@@ -134,7 +140,7 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         const app = ndk as unknown as { outboxTracker?: unknown };
         if (!("outboxTracker" in app)) {
           done();
-          return undefined;
+          return;
         }
         const tracker = app.outboxTracker;
         app.outboxTracker = undefined;
@@ -176,16 +182,19 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         ) {
           sub.stop();
           done();
-          return undefined;
+          return;
         }
         monitored.startPoolMonitor = () => {};
+        subs.push(sub);
         sub.start();
-        return sub;
-      });
-      return () => {
-        for (const sub of subs) {
-          sub?.stop();
-        }
       };
+      try {
+        relays.forEach(ask);
+      } catch (e) {
+        // `feed` ends the query; what was already started must not stay open.
+        stopAll();
+        throw e;
+      }
+      return stopAll;
     }),
 });

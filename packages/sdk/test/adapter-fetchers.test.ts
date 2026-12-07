@@ -486,6 +486,66 @@ describe("gate G2: an NDK whose internals the fetcher switches off are missing s
   });
 });
 
+describe("gate nit 2: a subscribe that throws for a later relay stops the earlier ones", () => {
+  it("NDK", async () => {
+    const stopped: string[] = [];
+    const ndk = {
+      outboxTracker: undefined,
+      subscribe: (_f: unknown, o: { relayUrls: string[] }) => {
+        const [url] = o.relayUrls as [string];
+        if (url === R2) {
+          throw new Error("subscribe failed");
+        }
+        return {
+          relaySet: { relayUrls: [url] },
+          startPoolMonitor: () => {},
+          start: () => {},
+          stop: () => stopped.push(url),
+        };
+      },
+    };
+    expect(await collect(ndkFetcher(ndk as never), [R1, R2])).toEqual([]);
+    expect(stopped).toEqual([R1]);
+  });
+
+  it("NDK: a start that throws stops that subscription and the earlier ones", async () => {
+    const stopped: string[] = [];
+    const ndk = {
+      outboxTracker: undefined,
+      subscribe: (_f: unknown, o: { relayUrls: string[] }) => {
+        const [url] = o.relayUrls as [string];
+        return {
+          relaySet: { relayUrls: [url] },
+          startPoolMonitor: () => {},
+          start: () => {
+            if (url === R2) {
+              throw new Error("start failed");
+            }
+          },
+          stop: () => stopped.push(url),
+        };
+      },
+    };
+    expect(await collect(ndkFetcher(ndk as never), [R1, R2])).toEqual([]);
+    expect(stopped).toEqual([R1, R2]);
+  });
+
+  it("nostr-tools", async () => {
+    const closed: string[] = [];
+    const pool = {
+      subscribeEose: ([url]: string[]) => {
+        if (url === R2) {
+          throw new Error("subscribe failed");
+        }
+        return { close: () => closed.push(url as string) };
+      },
+    };
+    expect(await collect(nostrToolsFetcher(pool as never), [R1, R2])).toEqual([]);
+    await settle(0);
+    expect(closed).toEqual([R1]);
+  });
+});
+
 describe("gate G2: NDK's pool monitor", () => {
   it("a relay that connects to the app's pool during the fetch gets no REQ", async () => {
     const LATE = "wss://late.example/";

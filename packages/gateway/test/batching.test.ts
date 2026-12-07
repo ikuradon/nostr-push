@@ -1506,6 +1506,62 @@ describe("gate round", () => {
     expect(gap(subB.id)).toBeNull();
   }, 20000);
 
+  /** Two subscriptions restarted into one merged replay the relay cuts (3 of 4 results)
+   * and whose cap it declares only by a NIP-11 answer 3 s later. */
+  const lateCapReplay = async () => {
+    await h.start();
+    const [a, b] = users(2) as [{ sk: Uint8Array; pk: string }, { sk: Uint8Array; pk: string }];
+    const subA = await h.subscribe(a.sk, await h.push.device("a"), {
+      preferences: { categories: ["mention"] },
+    });
+    const subB = await h.subscribe(b.sk, await h.push.device("b"), {
+      preferences: { categories: ["mention"] },
+    });
+    await h.ready();
+    const frozenB = cp(subB.id, "public", "anon") as number;
+    await h.gateway.stop();
+    for (const u of [a, b]) {
+      for (const k of [0, 1]) {
+        h.relay.store(mentionOf([u.pk], unixNow(), `missed ${k}`));
+      }
+    }
+    await sleep(1100);
+    h.relay.maxLimit = 3;
+    h.relay.nip11 = { limitation: { max_limit: 3 } };
+    h.relay.nip11DelayMs = 3000;
+    const asked = h.relay.nip11Requests.length;
+    await h.start();
+    await h.ready();
+    return { a, b, subA, subB, frozenB, asked };
+  };
+
+  it("G1: a survivor PATCHed after its merged replay was retired still gets the late window", async () => {
+    const { b, subA, subB, frozenB } = await lateCapReplay();
+    // A is deleted (B's wire is rebuilt), then B is replaced by a PATCH before NIP-11 answers.
+    expect((await h.bearer(subA.token, "DELETE", `/subscriptions/${subA.id}`)).status).toBe(204);
+    await sleep(300);
+    await h.nip98(b.sk, "PATCH", `/subscriptions/${subB.id}`, {
+      generation: subB.generation + 1,
+      preferences: { categories: ["mention", "reply"] },
+    });
+    expect(gap(subB.id)).toBeNull();
+    await waitFor(() => gap(subB.id) !== null, 8000, "late gap for the PATCHed survivor");
+    expect(gap(subB.id)?.from).toBe(frozenB);
+    expect(gap(subA.id)).toBeNull();
+  }, 20000);
+
+  it("G1: with every member of the retired replay deleted, the late cap writes nothing", async () => {
+    const { subA, subB, asked } = await lateCapReplay();
+    for (const s of [subA, subB]) {
+      expect((await h.bearer(s.token, "DELETE", `/subscriptions/${s.id}`)).status).toBe(204);
+    }
+    await waitFor(() => h.relay.nip11Requests.length > asked, 5000, "NIP-11 asked");
+    await sleep(3500);
+    expect(gap(subA.id)).toBeNull();
+    expect(gap(subB.id)).toBeNull();
+    expect(h.gateway.health().ok).toBe(true);
+  }, 20000);
+
   describe("G2: an optional anonymous REQ's truncation writes no gap", () => {
     /**
      * Two subscriptions whose public kinds the privileged REQ covers entirely, two events each

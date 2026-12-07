@@ -304,8 +304,9 @@ export class RelayWatcher {
   #nip11Fetching = false;
   /**
    * Merged wires that reached EOSE while a relay-information request was outstanding: their
-   * result counts and members are kept, even once retired, until the request settles, so a
-   * truncation cap it declares is checked against them (`#lateCap`).
+   * result counts and members are kept, even once retired or their subscriptions removed or
+   * replaced, until the request settles (bounded), so a truncation cap it declares is checked
+   * against them (`#lateCap`).
    */
   #capEvidence: Wire[] = [];
   #probeTimer: NodeJS.Timeout | undefined;
@@ -560,10 +561,6 @@ export class RelayWatcher {
         this.#pending[c].delete(key);
       }
     }
-    // Late-cap evidence concerns present subscriptions only.
-    this.#capEvidence = this.#capEvidence.filter((w) =>
-      w.members.some((m) => this.#subs.has(m.subId)),
-    );
     // A wire left with no live member is closed at once.
     for (const w of touched) {
       if (w.open && this.#live(w).length === 0) {
@@ -713,17 +710,12 @@ export class RelayWatcher {
    * advanced (or advances once the queued commit runs) cannot be undone, so each such needed
    * member's catch-up window is reported as a gap. Open wires are checked, and so are wires
    * retired since their EOSE while the relay information was outstanding (`#capEvidence`).
-   * Every attempt the wire carried counts, current or not; a deleted subscription gets none.
+   * Every attempt the wire carried counts, current or not, whether its subscription was
+   * since replaced (PATCH), paused or deleted: the store writes no gap for a deleted one.
    */
   #lateCap(conn: Role, cap: number): void {
     const gapIfAdvanced = (m: ReqState) => {
-      if (
-        m.advanced &&
-        m.needed &&
-        m.reqPhase === "catchup" &&
-        m.frozen !== undefined &&
-        this.#subs.has(m.subId)
-      ) {
+      if (m.advanced && m.needed && m.reqPhase === "catchup" && m.frozen !== undefined) {
         this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
       }
     };

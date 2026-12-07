@@ -1,0 +1,86 @@
+# @nostr-push/gateway
+
+Reference [NIP-WP](../../spec/NIP-WP.md) push gateway, pilot stage 1: **relay-attached mode**
+(`watches_external: false`, `accepts_nip9a: false`). It implements the operation table of the
+NIP and follows [GUIDE §1–2](../../spec/GUIDE.md).
+
+```sh
+cp .env.example .env   # fill in keys; never commit them
+pnpm --filter @nostr-push/gateway vapid   # prints a VAPID key pair
+pnpm --filter @nostr-push/gateway build
+node --env-file=.env packages/gateway/dist/main.js
+```
+
+## How it works
+
+- **HTTP API** (`src/http`): every route of the NIP's table, CORS preflight on every route,
+  NIP-98 (300 s window, `payload`, `d`, full `u` rebuilt from `GATEWAY_ORIGIN`, single-use ids
+  persisted for 600 s) and bearer tokens (32 random bytes, stored as SHA-256, compared in
+  constant time). Bodies over `max_body_bytes` get `413 too_large`.
+- **Storage** (`src/db.ts`): SQLite via `node:sqlite` (no native addon). Subscriptions, token
+  hashes, endpoint revisions, lists (newest per kind), checkpoints, seen ids, the push queue,
+  storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
+  (`PRAGMA user_version`; see `#migrate`).
+- **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
+  NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
+  for mixed-ACL kinds) and one **anonymous** connection for public kinds. One REQ per
+  (subscription, filter group, connection). An event is anonymously readable only if it came on
+  the anonymous connection or an anonymous read by id on the anonymous socket finds it;
+  otherwise previews are omitted. Relays must be `wss:` on public addresses (checked on the
+  resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
+  probes have a deadline; a missed one reconnects the socket (half-open detection), while a
+  `CLOSED` answer counts as alive. Each REQ attempt gets a fresh wire id; failed REQs retry
+  with backoff (`reqTimeout · 2^n`, at most 10 minutes; reset on reconnect). NIP-42 follows
+  rx-nostr: REQs are sent at once, an AUTH challenge is answered whenever it arrives, and the
+  privileged REQs are re-sent after its `OK`. A relay that re-challenges and never answers
+  stays not caught up until the socket reconnects.
+- **Read policy** (`src/read-policy.ts`): `may_read(recipient | anonymous, event)`. Default
+  `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
+  JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
+  timeouts deny without marking the event seen (a later copy is evaluated again).
+- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, pubkey
+  mutes (explicit and public `kind:10000`), suppress ids, freshness by gateway clock, and one
+  transaction for seen id + queued push + live checkpoint, checked against the live lease
+  (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
+  privileged ones are verified (authenticated), unverified (a relay that never challenged)
+  or the first baseline's boundary, and none advances while an AUTH challenge is pending or
+  failed (`docs/spec-notes.md` 16). Baseline on first REQ, frozen
+  checkpoint during catch-up (a failed commit keeps it frozen), liveness probes advance quiet
+  checkpoints, clamped catch-up windows are reported as `gap`.
+- **Delivery** (`src/delivery/sender.ts`): RFC 8291 `aes128gcm`, padding to 256-byte steps within
+  `max_payload_bytes`, RFC 8292 VAPID, TTL/Urgency per category, deadline-bounded retries,
+  `404/410 → gone` only for the current endpoint revision, `413 →` one wake-only retry, `429`
+  backoff per push host, never `gone` on `401/403` from a proof-required bridge, storm
+  coalescing into one counted wake-only push (the count is fixed in the queue row, so retries
+  and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
+  picked host by host in SQL, so a slow host's backlog never hides another host's rows.
+- **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
+- **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
+  up and recently probed (stale or refused connections fail it); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
+  REQs, cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth and
+  counters. Rate limits key IPv6 clients by /64; `TRUST_PROXY=1` takes the last
+  `X-Forwarded-For` hop.
+- **Logs** carry only whitelisted fields: no event content, previews, payloads, tokens or
+  endpoints; pubkeys as salted hashes (`LOG_SALT` is required).
+- **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
+  against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
+  5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules.
+
+## Attached relay (read grant)
+
+The gateway pubkey must be a privileged reader on each attached relay: after NIP-42 `AUTH`
+as that pubkey, the relay serves AUTH-gated events addressed to registered users. Stock
+strfry cannot do this; the reference approach is a patched strfry with a configured list of
+privileged reader pubkeys (GUIDE §2.1). The relay must disclose the grant in its terms and
+NIP-11 `description`, and advertise `push_gateway`.
+
+The integration tests run against an in-process relay (`test/support/relay.ts`) that
+implements NIP-01, NIP-42 and such an allowlist, because a patched strfry image is not
+available in CI.
+
+## Not in stage 1
+
+NIP-9A callbacks, external relays, zaps, private mutes, word/thread mutes, `/suppress`
+(account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
+(MIT) was reviewed; its architecture differs (per-device channel registration rather than
+NIP-WP subscriptions), so no code was copied.

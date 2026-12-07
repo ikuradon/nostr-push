@@ -1,0 +1,172 @@
+/**
+ * Upgrades from earlier database files. The previous schema is reproduced verbatim (the
+ * stage 1 round 0 gateway) so the upgrade is tested on what was actually written.
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SCHEMA_VERSION, Store } from "../src/db.ts";
+
+const PREVIOUS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  pubkey TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  endpoint_rev INTEGER NOT NULL DEFAULT 1,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  vapid_key TEXT NOT NULL,
+  label TEXT,
+  status TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  create_id TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  preferences TEXT NOT NULL,
+  relays TEXT NOT NULL,
+  private_mutes TEXT,
+  token_hash TEXT NOT NULL,
+  last_delivery_at INTEGER,
+  expiring_sent INTEGER NOT NULL DEFAULT 0,
+  activation_code TEXT,
+  auth_failures INTEGER NOT NULL DEFAULT 0,
+  last_test_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_pubkey_endpoint ON subscriptions(pubkey, endpoint);
+CREATE TABLE IF NOT EXISTS lists (
+  sub_id TEXT NOT NULL, kind INTEGER NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL,
+  event TEXT NOT NULL, PRIMARY KEY (sub_id, kind)
+);
+CREATE TABLE IF NOT EXISTS suppress (
+  sub_id TEXT NOT NULL, event_id TEXT NOT NULL, added_at INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS seen (
+  sub_id TEXT NOT NULL, event_id TEXT NOT NULL, seen_at INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS seen_at ON seen(seen_at);
+CREATE TABLE IF NOT EXISTS checkpoints (
+  sub_id TEXT NOT NULL, relay TEXT NOT NULL, grp TEXT NOT NULL, checkpoint INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, relay, grp)
+);
+CREATE TABLE IF NOT EXISTS gaps (
+  sub_id TEXT PRIMARY KEY, from_ts INTEGER NOT NULL, until_ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sub_id TEXT NOT NULL,
+  endpoint_rev INTEGER NOT NULL,
+  payload TEXT,
+  kind TEXT NOT NULL,
+  category TEXT,
+  ttl INTEGER NOT NULL,
+  urgency TEXT NOT NULL,
+  deadline INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_at INTEGER NOT NULL,
+  wake_retry INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS queue_next ON queue(next_at);
+CREATE TABLE IF NOT EXISTS storm (
+  sub_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, sent INTEGER NOT NULL,
+  suppressed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+`;
+
+let dir: string;
+let path: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "nostr-push-migrate-"));
+  path = join(dir, "gateway.sqlite");
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("schema migrations", () => {
+  it("moves round 0 checkpoints to their connection role", () => {
+    const old = new DatabaseSync(path);
+    old.exec(PREVIOUS_SCHEMA);
+    const ins = old.prepare(
+      "INSERT INTO checkpoints (sub_id, relay, grp, checkpoint) VALUES (?, ?, ?, ?)",
+    );
+    ins.run("s1", "wss://relay.example.com/", "public", 1000);
+    ins.run("s1", "wss://relay.example.com/", "dm", 2000);
+    old
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, p256dh, auth, vapid_key, status,
+           generation, created_at, expires_at, preferences, relays, token_hash)
+         VALUES ('s1', 'pk', 'https://push.example.net/x', 'p', 'a', 'v', 'active', 1, 1, 2,
+           '{}', '{}', 'h')`,
+      )
+      .run();
+    old.close();
+
+    const store = new Store(path);
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "public", "anon")).toBe(1000);
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "dm", "priv")).toBe(2000);
+    // Never seeded from the anonymous checkpoint (it could skip restricted events).
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "public", "priv")).toBeUndefined();
+    store.advanceCheckpoint("s1", "wss://relay.example.com/", "public", "priv", 3000);
+    expect(store.getCheckpoint("s1", "wss://relay.example.com/", "public", "priv")).toBe(3000);
+    expect(
+      (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SCHEMA_VERSION);
+    store.close();
+
+    // Opening again is a no-op.
+    const again = new Store(path);
+    expect(again.allCheckpoints()).toHaveLength(3);
+    again.close();
+  });
+
+  it("fills push_host for subscriptions written before it existed", () => {
+    const old = new DatabaseSync(path);
+    old.exec(PREVIOUS_SCHEMA);
+    old
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, p256dh, auth, vapid_key, status,
+           generation, created_at, expires_at, preferences, relays, token_hash)
+         VALUES ('s1', 'pk', 'https://Push.example.net:443?x=1', 'p', 'a', 'v', 'active', 1, 1, 2,
+           '{}', '{}', 'h')`,
+      )
+      .run();
+    old.close();
+    const store = new Store(path);
+    const row = store.db.prepare("SELECT push_host FROM subscriptions WHERE id = 's1'").get() as {
+      push_host: string;
+    };
+    expect(row.push_host).toBe("push.example.net");
+    store.close();
+  });
+
+  it("creates the current schema on a new file, writing checkpoints only for subscriptions", () => {
+    const store = new Store(path);
+    const relay = "wss://relay.example.com/";
+    // No such subscription (deleted, say): nothing is recorded.
+    store.advanceCheckpoint("s1", relay, "dm", "priv", 5);
+    store.initCheckpoint("s1", relay, "dm", "priv-b", 5);
+    expect(store.allCheckpoints()).toHaveLength(0);
+    store.db
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, push_host, p256dh, auth, vapid_key,
+           status, generation, created_at, expires_at, preferences, relays, token_hash)
+         VALUES ('s1', 'pk', 'https://push.example.net/x', 'push.example.net', 'p', 'a', 'v',
+           'active', 1, 1, 2, '{}', '{}', 'h')`,
+      )
+      .run();
+    store.advanceCheckpoint("s1", relay, "dm", "priv", 5);
+    expect(store.getCheckpoint("s1", relay, "dm", "priv")).toBe(5);
+    // The baseline boundary is kept from the first write.
+    store.initCheckpoint("s1", relay, "dm", "priv-b", 7);
+    store.initCheckpoint("s1", relay, "dm", "priv-b", 9);
+    expect(store.getCheckpoint("s1", relay, "dm", "priv-b")).toBe(7);
+    store.close();
+  });
+});

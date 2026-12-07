@@ -1,0 +1,666 @@
+/**
+ * Durable state on SQLite (`node:sqlite`, synchronous): subscriptions, token hashes,
+ * endpoint revisions, lists, checkpoints, seen ids, the push queue, storm counters, gaps
+ * and NIP-98 replay ids (GUIDE §1.4 rule 8).
+ */
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { NostrEvent, Preferences, Relays, SubscriptionStatus } from "@nostr-push/protocol";
+
+export interface SubscriptionRow {
+  id: string;
+  pubkey: string;
+  endpoint: string;
+  endpoint_rev: number;
+  p256dh: string;
+  auth: string;
+  vapid_key: string;
+  label: string | null;
+  status: SubscriptionStatus;
+  generation: number;
+  create_id: string | null;
+  created_at: number;
+  expires_at: number;
+  preferences: Preferences;
+  relays: Relays;
+  private_mutes: string | null;
+  token_hash: string;
+  last_delivery_at: number | null;
+  expiring_sent: number;
+  activation_code: string | null;
+  auth_failures: number;
+  last_test_at: number | null;
+}
+
+export interface QueueRow {
+  id: number;
+  sub_id: string;
+  endpoint_rev: number;
+  /** Payload JSON, or `null` for a coalesced wake-only built at send time. */
+  payload: string | null;
+  kind: "event" | "control" | "coalesced";
+  category: string | null;
+  ttl: number;
+  urgency: "very-low" | "low" | "normal" | "high";
+  deadline: number;
+  attempts: number;
+  next_at: number;
+  wake_retry: number;
+  created_at: number;
+}
+
+export interface CheckpointRow {
+  sub_id: string;
+  relay: string;
+  grp: string;
+  /** Connection role that owns the checkpoint (see `ConnRole`). */
+  conn: string;
+  checkpoint: number;
+}
+
+/**
+ * Durable checkpoint roles per (subscription, relay, group):
+ * - `anon`: the anonymous REQ.
+ * - `priv`: the privileged REQ, advanced only while authenticated (verified coverage).
+ * - `priv-u`: the privileged REQ on a relay that never challenged (NIP-WP `unverified`);
+ *   never used once the relay asks for AUTH.
+ * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
+ *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
+ */
+export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
+
+/** Bumped with every schema change; `#migrate` upgrades older files. */
+export const SCHEMA_VERSION = 2;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  pubkey TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  endpoint_rev INTEGER NOT NULL DEFAULT 1,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  vapid_key TEXT NOT NULL,
+  label TEXT,
+  status TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  create_id TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  preferences TEXT NOT NULL,
+  relays TEXT NOT NULL,
+  private_mutes TEXT,
+  token_hash TEXT NOT NULL,
+  last_delivery_at INTEGER,
+  expiring_sent INTEGER NOT NULL DEFAULT 0,
+  activation_code TEXT,
+  auth_failures INTEGER NOT NULL DEFAULT 0,
+  last_test_at INTEGER,
+  push_host TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_pubkey_endpoint ON subscriptions(pubkey, endpoint);
+CREATE TABLE IF NOT EXISTS lists (
+  sub_id TEXT NOT NULL, kind INTEGER NOT NULL, id TEXT NOT NULL, created_at INTEGER NOT NULL,
+  event TEXT NOT NULL, PRIMARY KEY (sub_id, kind)
+);
+CREATE TABLE IF NOT EXISTS suppress (
+  sub_id TEXT NOT NULL, event_id TEXT NOT NULL, added_at INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS seen (
+  sub_id TEXT NOT NULL, event_id TEXT NOT NULL, seen_at INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, event_id)
+);
+CREATE INDEX IF NOT EXISTS seen_at ON seen(seen_at);
+CREATE TABLE IF NOT EXISTS checkpoints (
+  sub_id TEXT NOT NULL, relay TEXT NOT NULL, grp TEXT NOT NULL, conn TEXT NOT NULL,
+  checkpoint INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, relay, grp, conn)
+);
+CREATE TABLE IF NOT EXISTS gaps (
+  sub_id TEXT PRIMARY KEY, from_ts INTEGER NOT NULL, until_ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS queue (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sub_id TEXT NOT NULL,
+  endpoint_rev INTEGER NOT NULL,
+  payload TEXT,
+  kind TEXT NOT NULL,
+  category TEXT,
+  ttl INTEGER NOT NULL,
+  urgency TEXT NOT NULL,
+  deadline INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_at INTEGER NOT NULL,
+  wake_retry INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS queue_next ON queue(next_at);
+CREATE TABLE IF NOT EXISTS storm (
+  sub_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, sent INTEGER NOT NULL,
+  suppressed INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+`;
+
+type Row = Record<string, SQLInputValue>;
+
+const toSub = (r: Row | undefined): SubscriptionRow | undefined =>
+  r
+    ? ({
+        ...(r as unknown as SubscriptionRow),
+        preferences: JSON.parse(r.preferences as string) as Preferences,
+        relays: JSON.parse(r.relays as string) as Relays,
+      } as SubscriptionRow)
+    : undefined;
+
+/**
+ * The sender's per-host key for an endpoint: the WHATWG URL `host` (lower case, default port
+ * dropped, no path, query or fragment). Stored in `subscriptions.push_host` whenever the
+ * endpoint is written, so SQL never parses URLs.
+ */
+export const pushHostOf = (endpoint: string): string => {
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return "invalid";
+  }
+};
+
+export class Store {
+  readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+    this.db.exec(SCHEMA);
+    this.#migrate();
+  }
+
+  /**
+   * Upgrades databases written by earlier versions (PRAGMA user_version):
+   * 0 → 1: checkpoints gain `conn` (one per connection role). A stage 1 round 0 checkpoint
+   * was kept per (sub, relay, group) and advanced by the anonymous REQ for `public` and the
+   * privileged REQ for `dm`, so it moves to that role; privileged public REQs start without
+   * one (baseline, reported as a gap), never from the anonymous one.
+   * 1 → 2: subscriptions gain `push_host` (the sender's per-host key), filled from `endpoint`.
+   */
+  #migrate(): void {
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
+      .user_version;
+    if (version >= SCHEMA_VERSION) {
+      return;
+    }
+    this.tx(() => {
+      const cols = this.db.prepare("PRAGMA table_info(checkpoints)").all() as { name: string }[];
+      if (!cols.some((c) => c.name === "conn")) {
+        this.db.exec(`
+          ALTER TABLE checkpoints RENAME TO checkpoints_v0;
+          CREATE TABLE checkpoints (
+            sub_id TEXT NOT NULL, relay TEXT NOT NULL, grp TEXT NOT NULL, conn TEXT NOT NULL,
+            checkpoint INTEGER NOT NULL,
+            PRIMARY KEY (sub_id, relay, grp, conn)
+          );
+          INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+            SELECT sub_id, relay, grp, CASE grp WHEN 'dm' THEN 'priv' ELSE 'anon' END, checkpoint
+            FROM checkpoints_v0;
+          DROP TABLE checkpoints_v0;
+        `);
+      }
+      const subCols = this.db.prepare("PRAGMA table_info(subscriptions)").all() as {
+        name: string;
+      }[];
+      if (!subCols.some((c) => c.name === "push_host")) {
+        this.db.exec("ALTER TABLE subscriptions ADD COLUMN push_host TEXT NOT NULL DEFAULT ''");
+      }
+      const set = this.db.prepare("UPDATE subscriptions SET push_host = ? WHERE id = ?");
+      for (const r of this.db.prepare("SELECT id, endpoint FROM subscriptions").all() as {
+        id: string;
+        endpoint: string;
+      }[]) {
+        set.run(pushHostOf(r.endpoint), r.id);
+      }
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  /** Runs `fn` in one transaction (durable when it returns). */
+  tx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const r = fn();
+      this.db.exec("COMMIT");
+      return r;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  // --- subscriptions -------------------------------------------------------------------
+
+  insertSubscription(s: SubscriptionRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO subscriptions (id, pubkey, endpoint, endpoint_rev, p256dh, auth, vapid_key, label,
+         status, generation, create_id, created_at, expires_at, preferences, relays, private_mutes,
+         token_hash, last_delivery_at, expiring_sent, activation_code, auth_failures, last_test_at,
+         push_host)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        s.id,
+        s.pubkey,
+        s.endpoint,
+        s.endpoint_rev,
+        s.p256dh,
+        s.auth,
+        s.vapid_key,
+        s.label,
+        s.status,
+        s.generation,
+        s.create_id,
+        s.created_at,
+        s.expires_at,
+        JSON.stringify(s.preferences),
+        JSON.stringify(s.relays),
+        s.private_mutes,
+        s.token_hash,
+        s.last_delivery_at,
+        s.expiring_sent,
+        s.activation_code,
+        s.auth_failures,
+        s.last_test_at,
+        pushHostOf(s.endpoint),
+      );
+  }
+
+  updateSubscription(id: string, fields: Partial<SubscriptionRow>): void {
+    const entries: [string, unknown][] = Object.entries(fields).filter(
+      ([k]) => k !== "id" && k !== "push_host",
+    );
+    if (entries.length === 0) {
+      return;
+    }
+    if (typeof fields.endpoint === "string") {
+      entries.push(["push_host", pushHostOf(fields.endpoint)]);
+    }
+    const sets = entries.map(([k]) => `${k} = ?`).join(", ");
+    const values = entries.map(([k, v]) =>
+      k === "preferences" || k === "relays" ? JSON.stringify(v) : (v as SQLInputValue),
+    );
+    this.db.prepare(`UPDATE subscriptions SET ${sets} WHERE id = ?`).run(...values, id);
+  }
+
+  /** Atomically increments and returns the consecutive key-failure count. */
+  incrementAuthFailures(id: string): number {
+    this.db
+      .prepare("UPDATE subscriptions SET auth_failures = auth_failures + 1 WHERE id = ?")
+      .run(id);
+    const r = this.db.prepare("SELECT auth_failures FROM subscriptions WHERE id = ?").get(id) as
+      | { auth_failures: number }
+      | undefined;
+    return r?.auth_failures ?? 0;
+  }
+
+  getSubscription(id: string): SubscriptionRow | undefined {
+    return toSub(this.db.prepare("SELECT * FROM subscriptions WHERE id = ?").get(id) as Row);
+  }
+
+  findByEndpoint(pubkey: string, endpoint: string): SubscriptionRow | undefined {
+    return toSub(
+      this.db
+        .prepare("SELECT * FROM subscriptions WHERE pubkey = ? AND endpoint = ?")
+        .get(pubkey, endpoint) as Row,
+    );
+  }
+
+  listByPubkey(pubkey: string): SubscriptionRow[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM subscriptions WHERE pubkey = ? ORDER BY created_at")
+        .all(pubkey) as Row[]
+    ).map((r) => toSub(r) as SubscriptionRow);
+  }
+
+  listSubscriptions(status?: SubscriptionStatus): SubscriptionRow[] {
+    const rows = (
+      status
+        ? this.db.prepare("SELECT * FROM subscriptions WHERE status = ?").all(status)
+        : this.db.prepare("SELECT * FROM subscriptions").all()
+    ) as Row[];
+    return rows.map((r) => toSub(r) as SubscriptionRow);
+  }
+
+  countCounted(pubkey: string): number {
+    const r = this.db
+      .prepare("SELECT COUNT(*) AS n FROM subscriptions WHERE pubkey = ? AND status != 'gone'")
+      .get(pubkey) as { n: number };
+    return r.n;
+  }
+
+  countByStatus(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const r of this.db
+      .prepare("SELECT status, COUNT(*) AS n FROM subscriptions GROUP BY status")
+      .all() as { status: string; n: number }[]) {
+      out[r.status] = r.n;
+    }
+    return out;
+  }
+
+  /** Removes everything held for a subscription. */
+  deleteSubscription(id: string): void {
+    this.tx(() => {
+      for (const t of ["lists", "suppress", "seen", "checkpoints", "gaps", "queue", "storm"]) {
+        this.db.prepare(`DELETE FROM ${t} WHERE sub_id = ?`).run(id);
+      }
+      this.db.prepare("DELETE FROM subscriptions WHERE id = ?").run(id);
+    });
+  }
+
+  // --- lists ---------------------------------------------------------------------------
+
+  /** Newest per kind (`created_at`, ties by lowest id); older events are ignored. */
+  putList(subId: string, e: NostrEvent): boolean {
+    const cur = this.db
+      .prepare("SELECT id, created_at FROM lists WHERE sub_id = ? AND kind = ?")
+      .get(subId, e.kind) as { id: string; created_at: number } | undefined;
+    if (
+      cur &&
+      (cur.created_at > e.created_at || (cur.created_at === e.created_at && cur.id <= e.id))
+    ) {
+      return false;
+    }
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO lists (sub_id, kind, id, created_at, event) VALUES (?,?,?,?,?)",
+      )
+      .run(subId, e.kind, e.id, e.created_at, JSON.stringify(e));
+    return true;
+  }
+
+  getList(subId: string, kind: number): NostrEvent | undefined {
+    const r = this.db
+      .prepare("SELECT event FROM lists WHERE sub_id = ? AND kind = ?")
+      .get(subId, kind) as { event: string } | undefined;
+    return r ? (JSON.parse(r.event) as NostrEvent) : undefined;
+  }
+
+  listRefs(subId: string): { kind: number; id: string; created_at: number }[] {
+    return this.db
+      .prepare("SELECT kind, id, created_at FROM lists WHERE sub_id = ? ORDER BY kind")
+      .all(subId) as { kind: number; id: string; created_at: number }[];
+  }
+
+  // --- suppress ------------------------------------------------------------------------
+
+  addSuppressed(subId: string, ids: string[], now: number, max: number): void {
+    this.tx(() => {
+      for (const id of ids) {
+        this.db
+          .prepare("INSERT OR REPLACE INTO suppress (sub_id, event_id, added_at) VALUES (?,?,?)")
+          .run(subId, id, now);
+      }
+      // Keep at most `max` newest entries per subscription.
+      this.db
+        .prepare(
+          `DELETE FROM suppress WHERE sub_id = ? AND event_id NOT IN
+           (SELECT event_id FROM suppress WHERE sub_id = ? ORDER BY added_at DESC LIMIT ?)`,
+        )
+        .run(subId, subId, max);
+    });
+  }
+
+  isSuppressed(subId: string, eventId: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM suppress WHERE sub_id = ? AND event_id = ?")
+        .get(subId, eventId) !== undefined
+    );
+  }
+
+  // --- seen / checkpoints / gaps -------------------------------------------------------
+
+  isSeen(subId: string, eventId: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM seen WHERE sub_id = ? AND event_id = ?")
+        .get(subId, eventId) !== undefined
+    );
+  }
+
+  markSeen(subId: string, eventId: string, now: number): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO seen (sub_id, event_id, seen_at) VALUES (?,?,?)")
+      .run(subId, eventId, now);
+  }
+
+  pruneSeen(before: number): void {
+    this.db.prepare("DELETE FROM seen WHERE seen_at < ?").run(before);
+  }
+
+  /** Checkpoint of one REQ: (subscription, relay, filter group, connection role). */
+  getCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole): number | undefined {
+    const r = this.db
+      .prepare(
+        "SELECT checkpoint FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ? AND conn = ?",
+      )
+      .get(subId, relay, grp, conn) as { checkpoint: number } | undefined;
+    return r?.checkpoint;
+  }
+
+  /**
+   * Advances (never moves back) a checkpoint. Nothing is written for a subscription that no
+   * longer exists (a deletion removes every checkpoint for good).
+   */
+  advanceCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
+         ON CONFLICT(sub_id, relay, grp, conn)
+         DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
+      )
+      .run(subId, relay, grp, conn, ts, subId);
+  }
+
+  /** Records a checkpoint only if none exists (the first baseline boundary); same guard. */
+  initCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
+         ON CONFLICT(sub_id, relay, grp, conn) DO NOTHING`,
+      )
+      .run(subId, relay, grp, conn, ts, subId);
+  }
+
+  allCheckpoints(): CheckpointRow[] {
+    return this.db.prepare("SELECT * FROM checkpoints").all() as unknown as CheckpointRow[];
+  }
+
+  setGap(subId: string, from: number, until: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO gaps (sub_id, from_ts, until_ts) VALUES (?,?,?)
+         ON CONFLICT(sub_id) DO UPDATE SET from_ts = excluded.from_ts, until_ts = excluded.until_ts`,
+      )
+      .run(subId, from, until);
+  }
+
+  getGap(subId: string): { from: number; until: number } | null {
+    const r = this.db.prepare("SELECT from_ts, until_ts FROM gaps WHERE sub_id = ?").get(subId) as
+      | { from_ts: number; until_ts: number }
+      | undefined;
+    return r ? { from: r.from_ts, until: r.until_ts } : null;
+  }
+
+  clearGap(subId: string): void {
+    this.db.prepare("DELETE FROM gaps WHERE sub_id = ?").run(subId);
+  }
+
+  // --- queue ---------------------------------------------------------------------------
+
+  enqueue(q: Omit<QueueRow, "id" | "attempts" | "wake_retry">): number {
+    const r = this.db
+      .prepare(
+        `INSERT INTO queue (sub_id, endpoint_rev, payload, kind, category, ttl, urgency, deadline,
+         next_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        q.sub_id,
+        q.endpoint_rev,
+        q.payload,
+        q.kind,
+        q.category,
+        q.ttl,
+        q.urgency,
+        q.deadline,
+        q.next_at,
+        q.created_at,
+      );
+    return Number(r.lastInsertRowid);
+  }
+
+  dueQueue(now: number, limit: number, exclude: number[]): QueueRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM queue WHERE next_at <= ? ORDER BY next_at, id LIMIT ?")
+      .all(now, limit + exclude.length) as unknown as QueueRow[];
+    return rows.filter((r) => !exclude.includes(r.id)).slice(0, limit);
+  }
+
+  /**
+   * Due rows for the sender, fair across push hosts: at most `perHost` rows per host (in
+   * due order), interleaved host by host, skipping rows in flight and hosts already at their
+   * cap. One host's backlog therefore never hides another host's due rows.
+   */
+  dueQueueFair(
+    now: number,
+    limit: number,
+    perHost: number,
+    exclude: number[],
+    saturatedHosts: string[],
+  ): (QueueRow & { host: string })[] {
+    return this.db
+      .prepare(
+        `WITH due AS (
+           SELECT q.*, COALESCE(s.push_host, '') AS host
+           FROM queue q LEFT JOIN subscriptions s ON s.id = q.sub_id
+           WHERE q.next_at <= ? AND q.id NOT IN (SELECT value FROM json_each(?))
+         ), ranked AS (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY host ORDER BY next_at, id) AS rn FROM due
+           WHERE host NOT IN (SELECT value FROM json_each(?))
+         )
+         SELECT * FROM ranked WHERE rn <= ? ORDER BY rn, next_at, id LIMIT ?`,
+      )
+      .all(now, JSON.stringify(exclude), JSON.stringify(saturatedHosts), perHost, limit)
+      .map((r) => {
+        const { rn: _rn, ...row } = r as Record<string, unknown>;
+        return row as unknown as QueueRow & { host: string };
+      });
+  }
+
+  updateQueue(id: number, fields: Partial<QueueRow>): void {
+    const entries = Object.entries(fields).filter(([k]) => k !== "id");
+    const sets = entries.map(([k]) => `${k} = ?`).join(", ");
+    this.db
+      .prepare(`UPDATE queue SET ${sets} WHERE id = ?`)
+      .run(...entries.map(([, v]) => v as SQLInputValue), id);
+  }
+
+  deleteQueue(id: number): void {
+    this.db.prepare("DELETE FROM queue WHERE id = ?").run(id);
+  }
+
+  queueDepth(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM queue").get() as { n: number }).n;
+  }
+
+  /** An unbuilt coalesced wake is queued (its count is still accumulating in `storm`). */
+  hasCoalesced(subId: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM queue WHERE sub_id = ? AND kind = 'coalesced' AND payload IS NULL")
+        .get(subId) !== undefined
+    );
+  }
+
+  /**
+   * Moves the suppressed count into the queued wake atomically: the row keeps its payload
+   * (with `count`) through retries and restarts; later suppressions start a new row.
+   * Returns the payload, or `undefined` if there was nothing to send (row deleted).
+   */
+  buildCoalesced(
+    queueId: number,
+    subId: string,
+    build: (count: number) => string,
+  ): string | undefined {
+    return this.tx(() => {
+      const row = this.db.prepare("SELECT payload FROM queue WHERE id = ?").get(queueId) as
+        | { payload: string | null }
+        | undefined;
+      if (!row) {
+        return undefined;
+      }
+      if (row.payload !== null) {
+        return row.payload;
+      }
+      const storm = this.getStorm(subId);
+      const count = storm?.suppressed ?? 0;
+      if (count === 0) {
+        this.deleteQueue(queueId);
+        return undefined;
+      }
+      const payload = build(count);
+      this.db.prepare("UPDATE queue SET payload = ? WHERE id = ?").run(payload, queueId);
+      this.putStorm(subId, { ...(storm ?? { window_start: 0, sent: 0 }), suppressed: 0 });
+      return payload;
+    });
+  }
+
+  // --- storm ---------------------------------------------------------------------------
+
+  getStorm(subId: string): { window_start: number; sent: number; suppressed: number } | undefined {
+    return this.db
+      .prepare("SELECT window_start, sent, suppressed FROM storm WHERE sub_id = ?")
+      .get(subId) as { window_start: number; sent: number; suppressed: number } | undefined;
+  }
+
+  putStorm(subId: string, s: { window_start: number; sent: number; suppressed: number }): void {
+    this.db
+      .prepare(
+        `INSERT INTO storm (sub_id, window_start, sent, suppressed) VALUES (?,?,?,?)
+         ON CONFLICT(sub_id) DO UPDATE SET window_start = excluded.window_start,
+         sent = excluded.sent, suppressed = excluded.suppressed`,
+      )
+      .run(subId, s.window_start, s.sent, s.suppressed);
+  }
+
+  // --- NIP-98 replay -------------------------------------------------------------------
+
+  /** True if the id was used; records it otherwise. */
+  checkAndRememberNip98(id: string, expiresAt: number): boolean {
+    const r = this.db
+      .prepare("INSERT OR IGNORE INTO nip98_seen (id, expires_at) VALUES (?, ?)")
+      .run(id, expiresAt);
+    return r.changes === 0;
+  }
+
+  pruneNip98(now: number): void {
+    this.db.prepare("DELETE FROM nip98_seen WHERE expires_at < ?").run(now);
+  }
+
+  getMeta(k: string): string | undefined {
+    return (this.db.prepare("SELECT v FROM meta WHERE k = ?").get(k) as { v: string } | undefined)
+      ?.v;
+  }
+
+  setMeta(k: string, v: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").run(k, v);
+  }
+}

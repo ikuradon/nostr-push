@@ -1,0 +1,213 @@
+/**
+ * Outbound HTTP under the endpoint rules (GUIDE §1.9): `https:` only, no userinfo, resolve
+ * and refuse loopback, private, link-local, CGNAT, multicast, unique-local and unspecified
+ * addresses (IPv4, IPv6, IPv4-mapped), connect only to the checked address, no redirects,
+ * connect and total timeouts.
+ */
+import { lookup as dnsLookup, type LookupAddress } from "node:dns";
+import http from "node:http";
+import https from "node:https";
+import { BlockList, isIP } from "node:net";
+
+const blocked = new BlockList();
+for (const [net, prefix] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+] as const) {
+  blocked.addSubnet(net, prefix, "ipv4");
+}
+for (const [net, prefix] of [
+  // Unspecified, loopback and the deprecated IPv4-compatible block.
+  ["::", 96],
+  ["::1", 128],
+  // Discard-only, Teredo, 6to4 (both embed or reach IPv4 addresses), documentation.
+  ["100::", 64],
+  ["2001::", 32],
+  ["2001:db8::", 32],
+  ["2002::", 16],
+  ["fec0::", 10],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["ff00::", 8],
+  ["64:ff9b::", 96],
+] as const) {
+  blocked.addSubnet(net, prefix, "ipv6");
+}
+
+export const isPrivateAddress = (address: string): boolean => {
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (mapped) {
+    return blocked.check(mapped[1] as string, "ipv4");
+  }
+  const family = isIP(address);
+  if (family === 4) {
+    return blocked.check(address, "ipv4");
+  }
+  if (family === 6) {
+    return blocked.check(address, "ipv6");
+  }
+  return true;
+};
+
+export class EndpointRefused extends Error {}
+
+export interface NetPolicy {
+  /** Development and tests only: allow `http:` and private addresses. */
+  allowInsecure: boolean;
+}
+
+/** Synchronous URL checks done before storing an endpoint. */
+export const checkUrl = (raw: string, policy: NetPolicy, scheme = "https:"): URL => {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new EndpointRefused("invalid URL");
+  }
+  if (u.username || u.password) {
+    throw new EndpointRefused("userinfo not allowed");
+  }
+  const insecure = scheme === "https:" ? "http:" : "ws:";
+  if (u.protocol !== scheme && !(policy.allowInsecure && u.protocol === insecure)) {
+    throw new EndpointRefused(`scheme must be ${scheme}`);
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (!policy.allowInsecure && isIP(host) && isPrivateAddress(host)) {
+    throw new EndpointRefused("private address");
+  }
+  return u;
+};
+
+export type LookupFn = (
+  hostname: string,
+  options: object,
+  cb: (err: Error | null, address: string | LookupAddress[], family?: number) => void,
+) => void;
+
+/**
+ * A `lookup` for sockets that resolves, refuses private addresses (unless allowed) and makes
+ * the socket connect to the address that was checked.
+ */
+export const checkedLookup =
+  (allowPrivate: boolean): LookupFn =>
+  (hostname, options, cb) => {
+    dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
+      if (err) {
+        cb(err, "");
+        return;
+      }
+      const list = addresses as LookupAddress[];
+      const ok = allowPrivate ? list : list.filter((a) => !isPrivateAddress(a.address));
+      const first = ok[0];
+      if (!first) {
+        cb(new EndpointRefused("no public address"), "");
+        return;
+      }
+      if ((options as { all?: boolean }).all) {
+        cb(null, [first]);
+      } else {
+        cb(null, first.address, first.family);
+      }
+    });
+  };
+
+export interface HttpResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+}
+
+export interface RequestOptions {
+  method: string;
+  headers?: Record<string, string>;
+  body?: Uint8Array;
+  connectTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  maxResponseBytes?: number;
+}
+
+/** One request without redirects to an address checked at connect time. */
+export const safeRequest = (
+  url: string,
+  opts: RequestOptions,
+  policy: NetPolicy,
+): Promise<HttpResponse> =>
+  new Promise((resolve, reject) => {
+    let u: URL;
+    try {
+      u = checkUrl(url, policy);
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const lookup = checkedLookup(policy.allowInsecure);
+    const mod = u.protocol === "https:" ? https : http;
+    const req = mod.request(
+      u,
+      {
+        method: opts.method,
+        headers: {
+          ...opts.headers,
+          ...(opts.body ? { "Content-Length": String(opts.body.length) } : {}),
+        },
+        lookup: lookup as never,
+        timeout: opts.connectTimeoutMs ?? 5000,
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        const max = opts.maxResponseBytes ?? 64 * 1024;
+        res.on("data", (c: Buffer) => {
+          size += c.length;
+          if (size <= max) {
+            chunks.push(c);
+          }
+        });
+        res.on("end", () => {
+          clearTimeout(total);
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on("error", (e) => {
+          clearTimeout(total);
+          reject(e);
+        });
+      },
+    );
+    const total = setTimeout(() => req.destroy(new Error("timeout")), opts.totalTimeoutMs ?? 15000);
+    req.on("timeout", () => req.destroy(new Error("connect timeout")));
+    req.on("error", (e) => {
+      clearTimeout(total);
+      reject(e);
+    });
+    if (opts.body) {
+      req.write(opts.body);
+    }
+    req.end();
+  });
+
+export const retryAfterSeconds = (h: string | string[] | undefined): number | undefined => {
+  const v = Array.isArray(h) ? h[0] : h;
+  if (!v) {
+    return undefined;
+  }
+  const n = Number(v);
+  if (Number.isFinite(n) && n >= 0) {
+    return Math.ceil(n);
+  }
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? undefined : Math.max(0, Math.ceil((t - Date.now()) / 1000));
+};

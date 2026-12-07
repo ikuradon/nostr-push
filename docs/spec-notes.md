@@ -45,3 +45,83 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     it looks for the record again, so whichever runs second posts the code.
 11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is out of scope until
     stage 2 (NIP-9A ingest); `switchGateway` performs the other steps.
+
+## Gateway (`packages/gateway`)
+
+12. **`private_mutes` when not advertised.** The gateway advertises `private_mutes: false` and
+    answers `400 preference` to a create or PATCH that sets a ciphertext. The NIP does not name
+    the error for an unadvertised optional field; `preference` was chosen because the field is
+    a preference.
+13. **Re-create body.** A create that matches a live subscription (same pubkey and endpoint)
+    returns the stored settings with a new token and only takes the new `keys` and VAPID key;
+    `lists`, `preferences`, `relays` and `label` in the body are ignored, as the NIP's "stored
+    settings stay" reads. A revived `gone` subscription becomes `active` again, as the
+    NIP's Re-create rule says without exception, also when it went `gone` before its
+    activation completed; the unused code is dropped. Only a push service `404`/`410` makes a
+    subscription `gone`, so the endpoint that never proved delivery is one the push service
+    already called dead; a re-create that wants activation in that case would need the NIP
+    to say so.
+14. **Endpoints without `push_origins`.** When the operator configures no `push_origins`, every
+    endpoint that passes the endpoint rules is accepted as `pending_activation` and an
+    activation push is sent. The NIP describes activation but not this default.
+15. **Re-create at the limit.** A re-create is checked before the subscription limit (it
+    replaces itself); an expired subscription on the same endpoint is deleted first, then
+    the limit applies.
+16. **Checkpoints with two connections.** The freshness checkpoint is kept per (subscription,
+    relay, filter group, connection), because the privileged and anonymous REQs on one relay
+    reach EOSE independently. The NIP speaks of one checkpoint per relay. NIP-42 is handled
+    as rx-nostr does it: privileged REQs go out as soon as the socket opens, a challenge is
+    answered whenever it comes (also again on an authenticated socket), and every privileged
+    REQ is sent again after the AUTH's `OK`. The privileged REQ keeps three durable values:
+    a verified checkpoint, advanced only by results of a REQ sent and committed while
+    authenticated with no challenge pending; an unverified one, advanced only on a socket
+    that never challenged (the NIP's `unverified` mode; it is used for catch-up only while
+    the relay still has not challenged, so a relay that never challenges keeps catching up
+    across restarts); and the send time of its first baseline. Nothing advances while a
+    challenge is pending or failed, or after an `auth-required:` CLOSED, and a challenge
+    withdraws the privileged REQs' coverage until they are re-sent. Once authenticated, a REQ
+    catches up from its verified checkpoint, or, if it has none yet, from its first baseline:
+    replayed events dated after it are notified, earlier ones (and every gift wrap, whose
+    date is randomised) are baseline; if unverified DM coverage was claimed meanwhile, the
+    window since the baseline is reported as a `gap`. No value is ever rolled back, so a
+    late challenge, a reconnect before it, or a deletion cannot lose or restore anything; no
+    checkpoint is written for a subscription that no longer exists. A relay that challenges
+    and never answers the AUTH leaves the privileged REQs `subscribed` (not caught up) until
+    the socket reconnects. Advancement is
+    decided when the commit runs: work queued for a REQ that was closed or replaced
+    meanwhile does not move its checkpoint, and a privileged REQ whose EOSE did not count is
+    reported `subscribed`, not `caught-up`. An optional REQ (the anonymous public REQ when
+    the privileged one covers every public kind) records no `gap`. Every REQ attempt uses a fresh
+    wire subscription id, so a late EOSE of an earlier attempt is never taken for the retry.
+    A liveness probe answered with `CLOSED` (a gated relay's `auth-required:`) counts as a
+    live answer but advances nothing.
+17. **`gap`.** Reported when a catch-up window was clamped to the retention bound, or when an
+    event was dropped as stale after a disconnection. The NIP defines `gap` as "the latest
+    window the gateway could not cover" and makes `readiness` `ok` require `gap: null`, but
+    does not say when a gap stops counting. The gateway keeps the latest gap, so readiness
+    stays `degraded` after one; an expiry rule (for example clearing it after R) should be
+    specified. A subscription created more than M before its first REQ (a renewal, revive or
+    restart) also starts with a baseline gap, because its baseline marks events seen that
+    were never evaluated.
+18. **`missing_lists` in relay-attached mode.** Reported only for lists the stored
+    preferences need (`kind:3` for `follows`, `kind:10000` for `public_mute_list`), whatever
+    the relay set; the gateway does not fetch lists itself in stage 1. Per the NIP's
+    parenthetical ("a subscription with no external sources needs no lists") these do not
+    affect `readiness`, although `follows` filtering without `kind:3` drops every sender.
+19. **`PUT /endpoint` after asynchronous checks.** The bridge-key fetch for a `bridge_proof`
+    may take seconds. The gateway rechecks the request against the live row inside the
+    commit transaction (bearer token or NIP-98 pubkey, expiry, same-origin rule for bearer,
+    `endpoint_exists`) and answers as if the request had arrived then: `401 invalid_token`
+    after a token rotation, `401 origin_change_requires_nip98` when a signed move changed
+    the origin. The NIP does not describe concurrent replacements; no new error code is used.
+20. **Read policy failures.** The NIP's hook answers `allow | deny`. The gateway also has an
+    internal `error` (timeout, crash, plugin unavailable): it denies the event now, does not
+    mark it seen and freezes the REQ's checkpoint, which is replayed after the REQ timeout,
+    so the event is evaluated again. A definite `deny` is final.
+21. **Relay connection policy.** Attached relays must be `wss:` and must not resolve to a
+    private, loopback, link-local or reserved address (checked at connect time on the
+    resolved address, redirects refused). `ALLOW_PRIVATE_RELAYS=1` is the explicit operator
+    exception for development; the NIP leaves relay addressing to the operator.
+22. **kind:4 and mutes.** `dm` takes no sender filter, but a pubkey mute (public mute list or
+    `mutes.pubkeys`) still drops a legacy kind:4 DM, whose author is visible. Gift wraps
+    (kind:1059) cannot be muted by sender because the sender is hidden.

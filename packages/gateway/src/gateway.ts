@@ -1,0 +1,371 @@
+/** Composition of the reference gateway (relay-attached mode, `watches_external: false`). */
+import type http from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+  type Diagnostics,
+  type DiagnosticsRelay,
+  expiringPayload,
+  type FilterGroup,
+  type GatewayMetadata,
+  KIND,
+  type Readiness,
+  WIRE_VERSION,
+} from "@nostr-push/protocol";
+import { BridgeVerifier, httpKeyFetcher, type KeyFetcher } from "./bridge.ts";
+import type { GatewayConfig } from "./config.ts";
+import { Store, type SubscriptionRow } from "./db.ts";
+import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
+import { buildRouter } from "./http/routes.ts";
+import { createServer } from "./http/server.ts";
+import { Intake } from "./intake.ts";
+import { createLogger, type Logger } from "./log.ts";
+import { Metrics } from "./metrics.ts";
+import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
+import { RelayWatcher } from "./relay/watcher.ts";
+
+export interface GatewayOptions {
+  logger?: Logger;
+  policy?: ReadPolicy;
+  transport?: PushTransport;
+  bridgeKeys?: KeyFetcher;
+  now?: () => number;
+}
+
+export class Gateway {
+  readonly config: GatewayConfig;
+  readonly store: Store;
+  readonly logger: Logger;
+  readonly metrics = new Metrics();
+  readonly policy: ReadPolicy;
+  readonly sender: Sender;
+  readonly intake: Intake;
+  readonly watchers: RelayWatcher[];
+  readonly server: http.Server;
+  readonly now: () => number;
+  readonly startedAt: number;
+  #maintenance: NodeJS.Timeout | undefined;
+
+  constructor(config: GatewayConfig, opts: GatewayOptions = {}) {
+    this.config = config;
+    this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
+    this.startedAt = this.now();
+    this.logger = opts.logger ?? createLogger({ level: config.logLevel, salt: config.logSalt });
+    this.store = new Store(config.dbPath);
+    this.policy = opts.policy ?? policyFromConfig(config.mayRead);
+    this.sender = new Sender({
+      store: this.store,
+      config,
+      logger: this.logger,
+      metrics: this.metrics,
+      transport: opts.transport ?? httpTransport(config.allowInsecureEndpoints),
+      now: this.now,
+      onGone: (sub) => this.#forEachWatcher((w) => w.removeSubscription(sub.id)),
+    });
+    this.intake = new Intake({
+      store: this.store,
+      config,
+      policy: this.policy,
+      anonymousLookup: (relay, id) =>
+        this.watchers.find((w) => w.url === relay)?.anonymousLookup(id) ?? Promise.resolve(false),
+      metrics: this.metrics,
+      logger: this.logger,
+      onQueued: () => this.sender.kick(),
+      now: this.now,
+    });
+    this.watchers = config.attachedRelays.map(
+      (url) =>
+        new RelayWatcher(url, {
+          config,
+          store: this.store,
+          intake: this.intake,
+          logger: this.logger,
+          metrics: this.metrics,
+          now: this.now,
+        }),
+    );
+    const bridge = new BridgeVerifier(
+      opts.bridgeKeys ?? httpKeyFetcher({ allowInsecure: config.allowInsecureEndpoints }),
+      this.now,
+    );
+    const router = buildRouter({
+      config,
+      store: this.store,
+      logger: this.logger,
+      bridge,
+      now: this.now,
+      metadata: () => this.metadata(),
+      onChanged: (sub) => this.#forEachWatcher((w) => w.setSubscription(sub)),
+      onRemoved: (id) => this.#forEachWatcher((w) => w.removeSubscription(id)),
+      onRefreshed: (sub) => this.#forEachWatcher((w) => w.refreshSubscription(sub)),
+      enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
+      diagnostics: (sub) => this.diagnostics(sub),
+      health: () => this.health(),
+      metricsText: () => this.metricsText(),
+    });
+    this.server = createServer({
+      router,
+      origin: config.origin,
+      maxBodyBytes: config.limits.max_body_bytes,
+      logger: this.logger,
+      trustProxy: config.trustProxy,
+    });
+  }
+
+  #forEachWatcher(fn: (w: RelayWatcher) => void): void {
+    for (const w of this.watchers) {
+      fn(w);
+    }
+  }
+
+  /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
+  async start(): Promise<void> {
+    for (const sub of this.store.listSubscriptions("active")) {
+      this.#forEachWatcher((w) => w.setSubscription(sub));
+    }
+    this.#checkOutage();
+    this.#forEachWatcher((w) => w.start());
+    this.sender.start();
+    this.#maintenance = setInterval(
+      () => this.maintenance(),
+      this.config.timing.maintenanceIntervalSeconds * 1000,
+    );
+    this.#maintenance.unref();
+    await new Promise<void>((resolve) =>
+      this.server.listen(this.config.port, this.config.listenHost, resolve),
+    );
+    this.logger.info("gateway listening", { port: this.port });
+  }
+
+  get port(): number {
+    return (this.server.address() as AddressInfo | null)?.port ?? 0;
+  }
+
+  async stop(): Promise<void> {
+    clearInterval(this.#maintenance);
+    await new Promise<void>((resolve) => {
+      this.server.close(() => resolve());
+      this.server.closeAllConnections();
+    });
+    await Promise.all(this.watchers.map((w) => w.stop()));
+    await this.sender.stop();
+    this.store.setMeta("last_alive", String(this.now()));
+    this.policy.close();
+    this.store.close();
+  }
+
+  /** Records the last time the gateway was alive (for NIP-9A outage gaps in stage 2). */
+  #checkOutage(): void {
+    this.store.setMeta("last_alive", String(this.now()));
+  }
+
+  metadata(): GatewayMetadata {
+    const c = this.config;
+    return {
+      version: WIRE_VERSION,
+      name: c.name,
+      api: `${c.origin}${c.apiPath}`,
+      pubkey: c.pubkey,
+      vapid_public_key: c.vapid.publicKey,
+      retiring_vapid_keys: [],
+      watches_external: false,
+      accepts_nip9a: false,
+      attached_relays: c.attachedRelays,
+      fallback_relays: [],
+      ...(c.pushOrigins ? { push_origins: c.pushOrigins } : {}),
+      access: c.access,
+      payment_url: null,
+      limits: c.limits,
+      preferences: {
+        categories: ["dm", "reply", "mention", "repost", "reaction"],
+        from: ["all", "follows", "none"],
+        mutes: ["pubkeys"],
+        private_mutes: false,
+      },
+      features: [],
+      ...(c.contact ? { contact: c.contact } : {}),
+    };
+  }
+
+  enqueueControl(sub: SubscriptionRow, payload: object): void {
+    const now = this.now();
+    this.store.enqueue({
+      sub_id: sub.id,
+      endpoint_rev: sub.endpoint_rev,
+      payload: JSON.stringify(payload),
+      kind: "control",
+      category: null,
+      ttl: 86400,
+      urgency: "normal",
+      deadline: Math.min(now + 86400, sub.expires_at),
+      next_at: now,
+      created_at: now,
+    });
+    this.sender.kick();
+  }
+
+  /** Leases (expiring push, deletion at expiry) and retention pruning. */
+  maintenance(): void {
+    const now = this.now();
+    const { timing } = this.config;
+    for (const sub of this.store.listSubscriptions()) {
+      if (sub.expires_at <= now) {
+        this.store.deleteSubscription(sub.id);
+        this.#forEachWatcher((w) => w.removeSubscription(sub.id));
+        this.logger.info("subscription expired", { sub: sub.id });
+        continue;
+      }
+      if (
+        sub.status === "active" &&
+        sub.expiring_sent === 0 &&
+        sub.expires_at - now <= timing.expiringLeadSeconds
+      ) {
+        this.store.updateSubscription(sub.id, { expiring_sent: 1 });
+        this.enqueueControl(sub, expiringPayload(sub.pubkey, sub.id, sub.expires_at));
+      }
+    }
+    this.store.pruneSeen(now - timing.seenRetentionSeconds);
+    this.store.pruneNip98(now);
+    this.store.setMeta("last_alive", String(now));
+  }
+
+  diagnostics(sub: SubscriptionRow): Diagnostics {
+    const cats = sub.preferences.categories;
+    const enabled: Record<FilterGroup, boolean> = {
+      public: cats.some((c) => c !== "dm" && c !== "zap"),
+      dm: cats.includes("dm"),
+    };
+    const relays: DiagnosticsRelay[] = [];
+    const covered: Record<FilterGroup, number> = { public: 0, dm: 0 };
+    const total = sub.relays.attached && sub.status === "active" ? this.watchers.length : 0;
+    if (sub.relays.attached) {
+      for (const w of this.watchers) {
+        const states = sub.status === "active" ? w.groupStates(sub) : {};
+        const state: DiagnosticsRelay["state"] = {};
+        let message: string | null = null;
+        for (const g of ["public", "dm"] as const) {
+          if (!enabled[g]) {
+            continue;
+          }
+          const s = states[g] ?? { state: "disconnected", message: null };
+          state[g] = s.state;
+          message ??= s.message;
+          if (s.state === "caught-up" || (g === "dm" && s.state === "quiet")) {
+            covered[g]++;
+          }
+        }
+        relays.push({ url: w.url, sources: ["attached"], state, message });
+      }
+    }
+    const gap = this.store.getGap(sub.id);
+    const readiness = (g: FilterGroup): Readiness => {
+      if (!enabled[g]) {
+        return "off";
+      }
+      if (covered[g] === 0) {
+        return "none";
+      }
+      // Attached-only subscriptions need no lists for readiness.
+      return covered[g] === total && gap === null ? "ok" : "degraded";
+    };
+    const missing: number[] = [];
+    const from = sub.preferences.from;
+    const usesFollows =
+      from === "follows" || (typeof from === "object" && Object.values(from).includes("follows"));
+    if (usesFollows && !this.store.getList(sub.id, KIND.contacts)) {
+      missing.push(KIND.contacts);
+    }
+    if (sub.preferences.public_mute_list && !this.store.getList(sub.id, KIND.muteList)) {
+      missing.push(KIND.muteList);
+    }
+    return {
+      readiness: { public: readiness("public"), dm: readiness("dm") },
+      missing_lists: missing,
+      gap,
+      relays,
+    };
+  }
+
+  /**
+   * Healthy when every attached relay is subscribed and caught up: both connections ready and
+   * answering liveness probes, every needed REQ open, at EOSE and fully committed.
+   */
+  health(): { ok: boolean; detail: Record<string, unknown> } {
+    const relays = this.watchers.map((w) => ({ url: w.url, ...w.health() }));
+    const ok = relays.every((r) => r.subscribed && r.caughtUp);
+    return {
+      ok,
+      detail: {
+        relays: relays.map(({ url, subscribed, caughtUp, probeAge }) => ({
+          url,
+          subscribed,
+          caughtUp,
+          probeAgeSeconds: probeAge,
+        })),
+      },
+    };
+  }
+
+  metricsText(): string {
+    const now = this.now();
+    const gauges: {
+      name: string;
+      labels?: Record<string, string>;
+      value: number;
+      help?: string;
+    }[] = [];
+    for (const w of this.watchers) {
+      const h = w.health();
+      gauges.push({
+        name: "nostr_push_relay_last_event_age_seconds",
+        labels: { relay: w.url },
+        value: h.lastEventAt > 0 ? now - h.lastEventAt : -1,
+        help: "Seconds since the last event from the relay (-1: none yet)",
+      });
+      gauges.push({
+        name: "nostr_push_relay_subscribed",
+        labels: { relay: w.url },
+        value: h.subscribed ? 1 : 0,
+      });
+      gauges.push({
+        name: "nostr_push_relay_caught_up",
+        labels: { relay: w.url },
+        value: h.caughtUp ? 1 : 0,
+      });
+      for (const c of ["anon", "priv"] as const) {
+        gauges.push({
+          name: "nostr_push_relay_probe_age_seconds",
+          labels: { relay: w.url, conn: c },
+          value: h.probeAge[c],
+          help: "Seconds since the connection last answered a liveness probe (-1: never)",
+        });
+      }
+      gauges.push({
+        name: "nostr_push_relay_pending_reqs",
+        labels: { relay: w.url },
+        value: h.pendingReqs,
+      });
+    }
+    const active = new Set(this.store.listSubscriptions("active").map((s) => s.id));
+    // One cursor per REQ: the privileged REQ's is its verified or unverified checkpoint,
+    // whichever is newer; the fixed baseline boundary is no cursor.
+    const cursors = new Map<string, number>();
+    for (const c of this.store.allCheckpoints()) {
+      if (!active.has(c.sub_id) || c.conn === "priv-b") {
+        continue;
+      }
+      const key = `${c.sub_id} ${c.relay} ${c.grp} ${c.conn === "anon" ? "anon" : "priv"}`;
+      cursors.set(key, Math.max(cursors.get(key) ?? 0, c.checkpoint));
+    }
+    const cps = [...cursors.values()];
+    gauges.push({
+      name: "nostr_push_cursor_lag_seconds",
+      value: cps.length > 0 ? now - Math.min(...cps) : 0,
+      help: "Age of the oldest checkpoint of an active subscription",
+    });
+    gauges.push({ name: "nostr_push_queue_depth", value: this.store.queueDepth() });
+    for (const [status, n] of Object.entries(this.store.countByStatus())) {
+      gauges.push({ name: "nostr_push_subscriptions", labels: { status }, value: n });
+    }
+    return this.metrics.render(gauges);
+  }
+}

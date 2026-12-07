@@ -320,10 +320,10 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (existing && existing.expires_at > now) {
       // Re-create: same id, new token, stored settings; only keys and VAPID key change.
       const keysChanged = existing.p256dh !== keys.p256dh || existing.auth !== keys.auth;
+      // NIP-WP Re-create: "`gone` becomes `active`", also for a subscription that went gone
+      // before its activation completed (spec-notes 13): the code is dropped.
       const revived = existing.status === "gone";
-      // A subscription that went gone before it was activated is revived pending again.
-      const reactivate = revived && existing.activation_code !== null;
-      const status = revived ? (reactivate ? "pending_activation" : "active") : existing.status;
+      const status = revived ? "active" : existing.status;
       store.updateSubscription(existing.id, {
         p256dh: keys.p256dh,
         auth: keys.auth,
@@ -332,11 +332,10 @@ export const buildRouter = (ctx: ApiContext): Router => {
         endpoint_rev: existing.endpoint_rev + (keysChanged || revived ? 1 : 0),
         auth_failures: 0,
         status,
+        ...(revived ? { activation_code: null } : {}),
       });
       const sub = store.getSubscription(existing.id) as SubscriptionRow;
-      if (reactivate && sub.activation_code) {
-        ctx.enqueueControl(sub, activationPayload(sub.pubkey, sub.id, sub.activation_code));
-      } else if (revived) {
+      if (revived) {
         ctx.onChanged(sub);
       } else {
         ctx.onRefreshed(sub);

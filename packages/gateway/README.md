@@ -19,7 +19,8 @@ node --env-file=.env packages/gateway/dist/main.js
   constant time). Bodies over `max_body_bytes` get `413 too_large`.
 - **Storage** (`src/db.ts`): SQLite via `node:sqlite` (no native addon). Subscriptions, token
   hashes, endpoint revisions, lists (newest per kind), checkpoints, seen ids, the push queue,
-  storm counters and NIP-98 replay ids.
+  storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
+  (`PRAGMA user_version`; see `#migrate`).
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
   for mixed-ACL kinds) and one **anonymous** connection for public kinds. One REQ per
@@ -36,7 +37,7 @@ node --env-file=.env packages/gateway/dist/main.js
   mutes (explicit and public `kind:10000`), suppress ids, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
-  privileged ones advance only while authenticated. Baseline on first REQ, frozen
+  privileged ones do not advance while an AUTH challenge is outstanding or failed (a relay that never challenges is `unverified`). Baseline on first REQ, frozen
   checkpoint during catch-up (a failed commit keeps it frozen), liveness probes advance quiet
   checkpoints, clamped catch-up windows are reported as `gap`.
 - **Delivery** (`src/delivery/sender.ts`): RFC 8291 `aes128gcm`, padding to 256-byte steps within
@@ -44,8 +45,8 @@ node --env-file=.env packages/gateway/dist/main.js
   `404/410 → gone` only for the current endpoint revision, `413 →` one wake-only retry, `429`
   backoff per push host, never `gone` on `401/403` from a proof-required bridge, storm
   coalescing into one counted wake-only push (the count is fixed in the queue row, so retries
-  and restarts keep it). Up to 32 sends in flight, at most 4 per push host, so a slow host
-  does not stall others.
+  and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
+  picked host by host in SQL, so a slow host's backlog never hides another host's rows.
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending

@@ -449,10 +449,10 @@ describe("review round 1: intake", () => {
     const failing = intakeWith(store, () => {
       throw new Error("policy backend down");
     });
-    expect(await failing.process(ctx({ conn: "priv" }), restricted)).toBe("denied");
+    expect(await failing.process(ctx({ conn: "priv" }), restricted)).toBe("deferred");
     expect(store.isSeen("sub-1", restricted.id)).toBe(false);
     const slow = intakeWith(store, () => new Promise(() => {}));
-    expect(await slow.process(ctx({ conn: "priv" }), restricted)).toBe("denied");
+    expect(await slow.process(ctx({ conn: "priv" }), restricted)).toBe("deferred");
     expect(store.isSeen("sub-1", restricted.id)).toBe(false);
     // Once the policy answers, the same event is evaluated again and delivered.
     const ok = intakeWith(store, () => "allow");
@@ -612,5 +612,113 @@ describe("review round 1: http and config", () => {
     expect(() => loadConfig({ ...env, LOG_SALT: "short" })).toThrow(/LOG_SALT/);
     const ok = loadConfig({ ...env, LOG_SALT: "x".repeat(32), TRUST_PROXY: "1" });
     expect(ok.trustProxy).toBe(true);
+  });
+});
+
+describe("review round 2: sender fairness", () => {
+  it("delivers to a healthy host next to 150 due rows of a stalled host", async () => {
+    const store = new Store(":memory:");
+    const N = 150;
+    for (let i = 0; i < N; i++) {
+      store.insertSubscription(
+        subRow({ id: `t${i}`, endpoint: `https://web.push.apple.com/send/t${i}` }),
+      );
+    }
+    store.insertSubscription(subRow({ id: "good", endpoint: "https://bridge.example.org/v1/g" }));
+    const enqueue = (id: string) =>
+      store.enqueue({
+        sub_id: id,
+        endpoint_rev: 1,
+        payload: JSON.stringify({
+          v: 1,
+          to: A,
+          sub: id,
+          id: "a".repeat(64),
+          kind: 1,
+          category: "reply",
+        }),
+        kind: "event",
+        category: "reply",
+        ttl: 86400,
+        urgency: "high",
+        deadline: NOW + 86400,
+        next_at: NOW,
+        created_at: NOW,
+      });
+    // The stalled host's rows are due first.
+    for (let i = 0; i < N; i++) {
+      enqueue(`t${i}`);
+    }
+    enqueue("good");
+    let good = 0;
+    let stalled = 0;
+    const sender = new Sender({
+      store,
+      config,
+      logger: createLogger({ sink: () => {} }),
+      metrics: new Metrics(),
+      now: () => NOW,
+      onGone: () => {},
+      // Defaults: 32 in flight, 4 per host.
+      transport: (endpoint) => {
+        if (endpoint.includes("bridge.example.org")) {
+          good++;
+          return Promise.resolve({ status: 201 });
+        }
+        stalled++;
+        return new Promise(() => {});
+      },
+    });
+    sender.start();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(good).toBe(1);
+    expect(stalled).toBe(4);
+    expect(sender.inFlightHosts().get("web.push.apple.com")).toBe(4);
+    // Not awaited: the stalled sends never settle.
+    void sender.stop();
+  });
+
+  it("selects due rows round-robin across hosts, capped per host", () => {
+    const store = new Store(":memory:");
+    for (const [id, ep] of [
+      ["a1", "https://a.example/1"],
+      ["a2", "https://a.example/2"],
+      ["b1", "https://b.example/1"],
+      ["c1", "https://C.example:8443/1"],
+    ]) {
+      store.insertSubscription(subRow({ id: id as string, endpoint: ep as string }));
+    }
+    let n = 0;
+    for (const id of ["a1", "a2", "a1", "a2", "a1", "b1", "c1"]) {
+      store.enqueue({
+        sub_id: id,
+        endpoint_rev: 1,
+        payload: "{}",
+        kind: "event",
+        category: "reply",
+        ttl: 60,
+        urgency: "high",
+        deadline: NOW + 60,
+        next_at: NOW + n++,
+        created_at: NOW,
+      });
+    }
+    const due = store.dueQueueFair(NOW + 100, 10, 2, [], []);
+    expect(due.map((r) => r.host)).toEqual([
+      "a.example",
+      "b.example",
+      "c.example:8443",
+      "a.example",
+    ]);
+    expect(store.dueQueueFair(NOW + 100, 10, 2, [], ["a.example"]).map((r) => r.host)).toEqual([
+      "b.example",
+      "c.example:8443",
+    ]);
+    const first = due[0]?.id as number;
+    expect(store.dueQueueFair(NOW + 100, 10, 1, [first], []).map((r) => r.sub_id)).toEqual([
+      "a2",
+      "b1",
+      "c1",
+    ]);
   });
 });

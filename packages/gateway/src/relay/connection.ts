@@ -68,6 +68,8 @@ export class RelayConnection {
   /** Last policy refusal, if the relay URL or its address is not allowed. */
   refused: string | null = null;
   authMessage: string | null = null;
+  /** An AUTH challenge arrived on the current socket (privileged connections only). */
+  challenged = false;
   #ws: WebSocket | undefined;
   #handlers: ConnectionHandlers;
   #opts: ConnectionOptions;
@@ -166,6 +168,8 @@ export class RelayConnection {
       this.#retry = 0;
       this.refused = null;
       this.state = "open";
+      this.challenged = false;
+      this.authMessage = null;
       this.#handlers.onOpen();
       if (this.#opts.signAuth) {
         // Wait briefly for a challenge; relays that never challenge still get REQs.
@@ -273,6 +277,7 @@ export class RelayConnection {
       // Anonymous connection: never answer AUTH.
       return;
     }
+    this.challenged = true;
     const ev = sign({
       kind: KIND.clientAuth,
       created_at: unixNow(),

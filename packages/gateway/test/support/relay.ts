@@ -89,6 +89,10 @@ export class TestRelay {
   rejectAuth = false;
   /** Serve nothing to unauthenticated clients: every REQ gets `CLOSED auth-required:`. */
   authRequiredForAll = false;
+  /** Never send an AUTH challenge and serve every event to everyone (an open relay). */
+  noChallenge = false;
+  /** Send challenges but never answer an AUTH event (the challenge stays outstanding). */
+  ignoreAuth = false;
   /** Connections accepted so far. */
   connections = 0;
   #wss: WebSocketServer | undefined;
@@ -122,6 +126,21 @@ export class TestRelay {
     return this.#clients.size;
   }
 
+  /** Sends `CLOSED` for every open subscription whose id starts with `prefix`. */
+  closeSubs(prefix: string, message: string): number {
+    let n = 0;
+    for (const c of this.#clients) {
+      for (const id of [...c.subs.keys()]) {
+        if (id.startsWith(prefix)) {
+          c.subs.delete(id);
+          c.ws.send(JSON.stringify(["CLOSED", id, message]));
+          n++;
+        }
+      }
+    }
+    return n;
+  }
+
   /** Drops every connection (clients reconnect). */
   dropConnections(): void {
     for (const c of this.#clients) {
@@ -130,7 +149,7 @@ export class TestRelay {
   }
 
   #mayRead(c: Client, e: NostrEvent): boolean {
-    if (!isRestricted(e)) {
+    if (this.noChallenge || !isRestricted(e)) {
       return true;
     }
     if (c.authed && this.privilegedReaders.has(c.authed)) {
@@ -149,7 +168,9 @@ export class TestRelay {
     this.#clients.add(c);
     this.connections++;
     ws.on("close", () => this.#clients.delete(c));
-    ws.send(JSON.stringify(["AUTH", c.challenge]));
+    if (!this.noChallenge) {
+      ws.send(JSON.stringify(["AUTH", c.challenge]));
+    }
     ws.on("message", (data) => {
       let msg: unknown[];
       try {
@@ -196,6 +217,9 @@ export class TestRelay {
       } else if (type === "CLOSE") {
         c.subs.delete(rest[0] as string);
       } else if (type === "AUTH") {
+        if (this.ignoreAuth) {
+          return;
+        }
         const e = rest[0] as NostrEvent;
         const ok =
           !this.rejectAuth &&

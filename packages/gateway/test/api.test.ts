@@ -435,7 +435,7 @@ describe("review round 1: API edge cases", () => {
     await h.bearer(again.body?.token as string, "DELETE", `/subscriptions/${again.body?.id}`);
   });
 
-  it("revives a gone, never-activated subscription as pending_activation", async () => {
+  it("revives a gone subscription as active on re-create, even if it was never activated", async () => {
     h.gateway.config.pushOrigins = undefined;
     try {
       const dev = await h.push.device("pending-dev");
@@ -447,20 +447,18 @@ describe("review round 1: API edge cases", () => {
       expect(created.body?.status).toBe("pending_activation");
       const id = created.body?.id as string;
       h.gateway.sender.markGone(h.gateway.store.getSubscription(id) as never);
-      const delivered = h.push.for("pending-dev").length;
       const revived = await h.nip98(carol, "POST", "/subscriptions", {
         endpoint: dev.endpoint,
         keys: dev.keys,
         vapid_public_key: h.vapid.publicKey,
       });
       expect(revived.status).toBe(200);
-      expect(revived.body?.status).toBe("pending_activation");
-      // A fresh activation push is sent; activation is not skipped.
-      const deadline = Date.now() + 5000;
-      while (h.push.for("pending-dev").length === delivered && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(h.push.for("pending-dev").at(-1)).toHaveProperty("activation");
+      // NIP-WP Re-create: "`gone` becomes `active`".
+      expect(revived.body?.status).toBe("active");
+      const row = h.gateway.store.getSubscription(id);
+      expect(row?.status).toBe("active");
+      expect(row?.activation_code).toBeNull();
+      expect(h.gateway.watchers[0]?.hasSubscription(id)).toBe(true);
       await h.bearer(revived.body?.token as string, "DELETE", `/subscriptions/${id}`);
     } finally {
       allowPushOrigin();

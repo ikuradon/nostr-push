@@ -107,26 +107,29 @@ export class Sender {
       const perHost = this.inFlightHosts();
       let free = this.#concurrency - this.#inFlight.size;
       if (free > 0) {
-        const due = store.dueQueue(this.#d.now(), free * 4 + this.#perHost, [
-          ...this.#inFlight.keys(),
-        ]);
+        const saturated = [...perHost].filter(([, n]) => n >= this.#perHost).map(([h]) => h);
+        const due = store.dueQueueFair(
+          this.#d.now(),
+          free,
+          this.#perHost,
+          [...this.#inFlight.keys()],
+          saturated,
+        );
         for (const q of due) {
           if (free <= 0) {
             break;
           }
-          const sub = store.getSubscription(q.sub_id);
-          const host = sub ? endpointHost(sub.endpoint) : "";
-          const n = perHost.get(host) ?? 0;
-          if (sub && n >= this.#perHost) {
+          const n = perHost.get(q.host) ?? 0;
+          if (q.host !== "" && n >= this.#perHost) {
             continue;
           }
-          perHost.set(host, n + 1);
+          perHost.set(q.host, n + 1);
           free--;
           const done = this.#sendOne(q).finally(() => {
             this.#inFlight.delete(q.id);
             this.kick();
           });
-          this.#inFlight.set(q.id, { host, done });
+          this.#inFlight.set(q.id, { host: q.host, done });
         }
       }
     } catch (e) {

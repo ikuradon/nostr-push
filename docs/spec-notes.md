@@ -55,7 +55,12 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 13. **Re-create body.** A create that matches a live subscription (same pubkey and endpoint)
     returns the stored settings with a new token and only takes the new `keys` and VAPID key;
     `lists`, `preferences`, `relays` and `label` in the body are ignored, as the NIP's "stored
-    settings stay" reads. A revived `gone` subscription becomes `active` again.
+    settings stay" reads. A revived `gone` subscription becomes `active` again, as the
+    NIP's Re-create rule says without exception, also when it went `gone` before its
+    activation completed; the unused code is dropped. Only a push service `404`/`410` makes a
+    subscription `gone`, so the endpoint that never proved delivery is one the push service
+    already called dead; a re-create that wants activation in that case would need the NIP
+    to say so.
 14. **Endpoints without `push_origins`.** When the operator configures no `push_origins`, every
     endpoint that passes the endpoint rules is accepted as `pending_activation` and an
     activation push is sent. The NIP describes activation but not this default.
@@ -65,9 +70,15 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 16. **Checkpoints with two connections.** The freshness checkpoint is kept per (subscription,
     relay, filter group, connection), because the privileged and anonymous REQs on one relay
     reach EOSE independently. The NIP speaks of one checkpoint per relay. A privileged
-    checkpoint advances only while that connection is authenticated: before AUTH, a relay may
-    answer a privileged REQ with an empty or partial result, and advancing on it would lose
-    the restricted events after a restart.
+    checkpoint does not advance while an AUTH challenge is outstanding or failed, or after an
+    `auth-required:` CLOSED: such an EOSE may cover only what anyone sees, and advancing on
+    it would lose restricted events after a restart. A relay that never challenges is the
+    NIP's `unverified` mode: its results are taken as they are and the checkpoint advances
+    (a relay that challenges only after the first EOSE is not detected). Advancement is
+    decided when the commit runs: work queued for a REQ that was closed or replaced
+    meanwhile does not move its checkpoint, and a privileged REQ whose EOSE did not count is
+    reported `subscribed`, not `caught-up`. An optional REQ (the anonymous public REQ when
+    the privileged one covers every public kind) records no `gap`.
 17. **`gap`.** Reported when a catch-up window was clamped to the retention bound, or when an
     event was dropped as stale after a disconnection. The NIP defines `gap` as "the latest
     window the gateway could not cover" and makes `readiness` `ok` require `gap: null`, but
@@ -88,8 +99,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     after a token rotation, `401 origin_change_requires_nip98` when a signed move changed
     the origin. The NIP does not describe concurrent replacements; no new error code is used.
 20. **Read policy failures.** The NIP's hook answers `allow | deny`. The gateway also has an
-    internal `error` (timeout, crash, plugin unavailable): it denies the event now but does
-    not mark it seen, so a later copy is evaluated again. A definite `deny` is final.
+    internal `error` (timeout, crash, plugin unavailable): it denies the event now, does not
+    mark it seen and freezes the REQ's checkpoint, which is replayed after the REQ timeout,
+    so the event is evaluated again. A definite `deny` is final.
 21. **Relay connection policy.** Attached relays must be `wss:` and must not resolve to a
     private, loopback, link-local or reserved address (checked at connect time on the
     resolved address, redirects refused). `ALLOW_PRIVATE_RELAYS=1` is the explicit operator

@@ -45,6 +45,11 @@ interface ReqState {
   delivered: boolean;
   /** An event of this REQ failed to commit: never advance its checkpoint. */
   failed: boolean;
+  /**
+   * EOSE was received while this REQ's results could be trusted for coverage (see
+   * `#mayAdvance`): only then does the REQ count as caught up and its checkpoint move.
+   */
+  covered: boolean;
   closed: string | null;
   timer: NodeJS.Timeout | undefined;
   retryTimer: NodeJS.Timeout | undefined;
@@ -169,12 +174,33 @@ export class RelayWatcher {
   }
 
   /**
-   * Whether REQs on this connection may advance their checkpoints now. A privileged REQ that
-   * is not authenticated sees only what anyone sees: its EOSE proves nothing about restricted
-   * events, so its checkpoint stays where it is.
+   * Whether this REQ may advance its checkpoint now: it is still the current REQ, sent on the
+   * current socket, open (no CLOSED) and without a failed commit. On the privileged
+   * connection an unauthenticated EOSE proves nothing while an AUTH challenge is outstanding
+   * or has failed, or after an `auth-required:` CLOSED; a relay that never challenged is in
+   * the NIP's `unverified` mode and its results are taken as they are.
    */
-  #mayAdvance(c: Role): boolean {
-    return c === "anon" || this.priv.state === "authenticated";
+  #mayAdvance(r: ReqState): boolean {
+    const c = this.#conn(r.conn);
+    if (
+      this.#stopped ||
+      this.#reqs.get(r.reqId) !== r ||
+      r.gen !== c.generation ||
+      !c.ready ||
+      r.closed !== null ||
+      r.failed ||
+      !this.#subs.has(r.subId)
+    ) {
+      return false;
+    }
+    return r.conn === "anon" || this.#privTrusted();
+  }
+
+  /** The privileged connection is authenticated, or open with no challenge at all. */
+  #privTrusted(): boolean {
+    return (
+      this.priv.state === "authenticated" || (this.priv.state === "open" && !this.priv.challenged)
+    );
   }
 
   #resolveLookups(): void {
@@ -303,12 +329,15 @@ export class RelayWatcher {
     const M = config.timing.marginSeconds;
     const R = config.timing.seenRetentionSeconds;
     const cp = store.getCheckpoint(sub.id, this.url, group, conn);
+    // An optional REQ (the anonymous public REQ when the privileged one covers every public
+    // kind) adds readability, not coverage: what it misses is no gap.
+    const needed = this.required(sub).some((n) => n.group === group && n.conn === conn);
     let phase: Phase;
     let since: number;
     if (cp === undefined) {
       phase = "baseline";
       since = group === "dm" ? now - TWO_DAYS - M : now;
-      if (sub.created_at < now - M) {
+      if (needed && sub.created_at < now - M) {
         // An older subscription without a checkpoint on this REQ (its first REQ never
         // reached EOSE, or the REQ is new): events before now are not covered.
         store.setGap(sub.id, Math.max(sub.created_at, now - R), now);
@@ -318,7 +347,9 @@ export class RelayWatcher {
       since = group === "dm" ? cp - TWO_DAYS - M : cp - M;
       const floor = now - R + M;
       if (since < floor) {
-        store.setGap(sub.id, since, floor);
+        if (needed) {
+          store.setGap(sub.id, since, floor);
+        }
         since = floor;
       }
     }
@@ -343,6 +374,7 @@ export class RelayWatcher {
       eoseReceived: false,
       delivered: false,
       failed: false,
+      covered: false,
       closed: null,
       timer: undefined,
       retryTimer: undefined,
@@ -434,15 +466,14 @@ export class RelayWatcher {
         relay: this.url,
         group: r.group,
         conn,
-        // After a failed commit the checkpoint stays frozen.
-        primary: !r.failed && this.#mayAdvance(conn),
+        // Checked when the queued work runs: the REQ must still be current and open, and
+        // after a failed commit the checkpoint stays frozen.
+        primary: () => this.#mayAdvance(r),
         phase,
         checkpoint: r.frozen,
         receivedAt,
       };
-      try {
-        await this.#d.intake.process(ctx, event);
-      } catch (e) {
+      const fail = () => {
         // Keep the checkpoint frozen and replay from it shortly.
         if (!r.failed) {
           r.failed = true;
@@ -452,6 +483,13 @@ export class RelayWatcher {
           );
           r.retryTimer.unref();
         }
+      };
+      try {
+        if ((await this.#d.intake.process(ctx, event)) === "deferred") {
+          fail();
+        }
+      } catch (e) {
+        fail();
         throw e;
       }
     });
@@ -483,18 +521,13 @@ export class RelayWatcher {
         if (
           r.conn === conn &&
           r.gen === probe.gen &&
-          r.eose &&
+          r.covered &&
           !r.failed &&
           r.closed === null &&
           r.sentAt <= probe.sentAt
         ) {
           void this.#chain(r.subId, () => {
-            if (
-              this.#reqs.get(r.reqId) === r &&
-              !r.failed &&
-              this.#mayAdvance(conn) &&
-              this.#subs.has(r.subId)
-            ) {
+            if (r.covered && this.#mayAdvance(r)) {
               this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, probe.sentAt);
             }
           });
@@ -513,9 +546,11 @@ export class RelayWatcher {
       if (this.#reqs.get(reqId) !== r) {
         return;
       }
-      // The checkpoint advances only after all preceding results have committed.
-      if (!r.failed && this.#mayAdvance(conn) && this.#subs.has(r.subId)) {
+      // The checkpoint advances only after all preceding results have committed, and only
+      // for an EOSE that proves coverage.
+      if (this.#mayAdvance(r)) {
         this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, r.conn, r.sentAt);
+        r.covered = true;
       }
       r.eose = true;
       r.phase = "live";
@@ -648,6 +683,11 @@ export class RelayWatcher {
     if (!r.eose || r.failed) {
       return { state: "subscribed", message: null };
     }
+    if (!r.covered) {
+      // EOSE arrived while a challenge was outstanding: the checkpoint is frozen and the
+      // REQ is sent again after AUTH, so it is not caught up yet.
+      return { state: "subscribed", message: null };
+    }
     if (group === "dm" && !r.delivered) {
       return conn.state === "authenticated"
         ? { state: "quiet", message: null }
@@ -682,7 +722,7 @@ export class RelayWatcher {
     const now = this.#d.now();
     return {
       subscribed,
-      caughtUp: subscribed && needed.every((r) => r?.eose === true && !r.failed),
+      caughtUp: subscribed && needed.every((r) => r?.covered === true && !r.failed),
       lastEventAt: Math.max(this.anon.lastEventAt, this.priv.lastEventAt),
       pendingReqs: [...this.#reqs.values()].filter((r) => !r.eose).length,
       probeAge: {

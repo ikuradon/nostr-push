@@ -34,14 +34,20 @@ export interface IntakeContext {
   conn: "anon" | "priv";
   /**
    * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
-   * after a failed commit on the REQ, which keeps the checkpoint frozen.
+   * after a failed commit on the REQ, which keeps the checkpoint frozen. A function is
+   * evaluated inside the commit transaction (the REQ may have been closed or replaced while
+   * the event waited on the read policy).
    */
-  primary: boolean;
+  primary: boolean | (() => boolean);
   phase: Phase;
   /** Frozen checkpoint T during catch-up. */
   checkpoint: number | undefined;
   receivedAt: number;
 }
+
+/** A live event that may advance its REQ's checkpoint, decided at commit time. */
+const advances = (ctx: IntakeContext): boolean =>
+  ctx.phase === "live" && (typeof ctx.primary === "function" ? ctx.primary() : ctx.primary);
 
 export type Outcome =
   | "duplicate"
@@ -53,6 +59,8 @@ export type Outcome =
   | "suppressed"
   | "stale"
   | "expired"
+  /** The read policy could not answer: not seen, the REQ's checkpoint must stay frozen. */
+  | "deferred"
   | "queued"
   | "coalesced";
 
@@ -102,7 +110,7 @@ export class Intake {
     const { store } = this.#d;
     store.tx(() => {
       store.markSeen(ctx.sub.id, eventId, ctx.receivedAt);
-      if (ctx.phase === "live" && ctx.primary) {
+      if (advances(ctx)) {
         store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, ctx.conn, ctx.receivedAt);
       }
     });
@@ -142,8 +150,9 @@ export class Intake {
       if (!recipientMay) {
         const decision = await policy.mayRead(sub.pubkey, event);
         if (decision === "error") {
-          // Transient: deny now without marking seen, so a later copy is evaluated again.
-          return "denied";
+          // Transient: deny now without marking seen; the watcher keeps the checkpoint frozen
+          // and replays from it, so this event is evaluated again.
+          return "deferred";
         }
         recipientMay = decision === "allow";
         anonymousReadable =
@@ -179,7 +188,7 @@ export class Intake {
           // Drops after a disconnection are reported as a gap.
           store.setGap(sub.id, Math.min(event.created_at, T - M), ctx.receivedAt);
         }
-        if (ctx.phase === "live" && ctx.primary) {
+        if (advances(ctx)) {
           store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.conn, ctx.receivedAt);
         }
       });
@@ -284,7 +293,7 @@ export class Intake {
         return "expired";
       }
       store.markSeen(sub.id, eventId, now);
-      if (ctx.phase === "live" && ctx.primary) {
+      if (advances(ctx)) {
         store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.conn, now);
       }
       const storm = store.getStorm(sub.id);

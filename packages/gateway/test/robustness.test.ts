@@ -3,10 +3,12 @@
  * AUTH-gated relays across restarts, per-connection checkpoints, anonymous lookups bound to
  * the anonymous socket.
  */
-import { CATEGORY_KINDS, unixNow } from "@nostr-push/protocol";
+import { CATEGORY_KINDS, finalizeEvent, generateSecretKey, unixNow } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { functionPolicy } from "../src/read-policy.ts";
 import { createHarness, type Harness, note, sleep, waitFor } from "./support/harness.ts";
+import { relayPolicy } from "./support/relay.ts";
 
 const { alice, bob } = TEST_SECRET_KEYS;
 const A = TEST_PUBKEYS.alice;
@@ -144,5 +146,113 @@ describe("anonymous-read lookups", () => {
     expect(p?.id).toBe(restricted.id);
     expect(p?.preview).toBeUndefined();
     expect(p?.from).toBeUndefined();
+  });
+});
+
+describe("review round 2: privileged checkpoints and coverage", () => {
+  const wrap = (content: string) =>
+    finalizeEvent(
+      { kind: 1059, created_at: unixNow(), tags: [["p", A]], content },
+      generateSecretKey(),
+    );
+
+  it("a relay that never challenges (unverified) keeps DM checkpoints and catches up across a restart", async () => {
+    h.relay.noChallenge = true;
+    await h.start();
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm"] } });
+    await h.ready();
+    const live = wrap("live");
+    h.relay.publish(live);
+    await waitFor(() => pushes("phone").some((p) => p.id === live.id), 8000, "live dm");
+    await waitFor(
+      () => h.gateway.store.getCheckpoint(sub.id, h.relay.url, "dm", "priv") !== undefined,
+      8000,
+      "dm checkpoint",
+    );
+
+    await h.gateway.stop();
+    const missed = wrap("while down");
+    h.relay.store(missed);
+    await sleep(1100);
+    await h.start();
+    await waitFor(
+      () => pushes("phone").some((p) => p.id === missed.id),
+      10000,
+      "dm caught up after restart",
+    );
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    expect(diag.body?.gap).toBeNull();
+    const relays = diag.body?.relays as { state: Record<string, string> }[];
+    expect(["caught-up", "unverified"]).toContain(relays[0]?.state.dm);
+  });
+
+  it("an EOSE while the AUTH challenge is outstanding is not coverage", async () => {
+    h.relay.ignoreAuth = true;
+    await h.start({ privilegedPublicKinds: [1], timing: { probeIntervalSeconds: 1 } });
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev);
+    // The privileged REQs go out after the AUTH wait and reach EOSE unauthenticated.
+    await waitFor(
+      () => h.relay.reqs.some((r) => r.subId === `pp:${sub.id}`),
+      8000,
+      "privileged REQ sent",
+    );
+    await sleep(2500);
+    expect(h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "priv")).toBeUndefined();
+    expect(h.gateway.health().ok).toBe(false);
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    expect((diag.body?.readiness as { public: string } | undefined)?.public).not.toBe("ok");
+    const relays = diag.body?.relays as { state: Record<string, string> }[];
+    expect(relays[0]?.state.public).toBe("subscribed");
+  });
+
+  it("an optional anonymous REQ on an AUTH-gated relay records no gap", async () => {
+    const kinds = [...new Set([...CATEGORY_KINDS.reply, ...CATEGORY_KINDS.mention])];
+    h.relay.authRequiredForAll = true;
+    const over = {
+      privilegedPublicKinds: kinds,
+      timing: { marginSeconds: 1, probeIntervalSeconds: 1, reqTimeoutSeconds: 2 },
+    };
+    await h.start(over);
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev, {
+      preferences: { categories: ["reply", "mention"] },
+    });
+    await h.ready();
+    await sleep(1600); // older than the margin
+    await h.restart(over);
+    await h.ready();
+    h.relay.dropConnections();
+    await sleep(500);
+    await h.ready();
+    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+    expect(diag.body?.gap).toBeNull();
+    expect(diag.body?.readiness).toMatchObject({ public: "ok" });
+  });
+
+  it("work queued for a REQ that was closed meanwhile does not advance its checkpoint", async () => {
+    let offset = 0;
+    const now = () => unixNow() + offset;
+    const slowPolicy = functionPolicy(async (who, e) => {
+      await sleep(400);
+      return relayPolicy(who, e);
+    }, 3000);
+    await h.start(
+      { privilegedPublicKinds: [1], timing: { probeIntervalSeconds: 3600 } },
+      { now, policy: slowPolicy },
+    );
+    const dev = await h.push.device("phone");
+    const sub = await h.subscribe(alice, dev);
+    await h.ready();
+    const before = h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "priv");
+    expect(before).toBeDefined();
+    offset = 100;
+    const restricted = reply(now(), "members only", [["acl", A]]);
+    h.relay.publish(restricted);
+    // The REQ is closed while the event waits on the read policy.
+    expect(h.relay.closeSubs(`pp:${sub.id}`, "error: shutting down")).toBe(1);
+    await waitFor(() => pushes("phone").some((p) => p.id === restricted.id), 8000, "push");
+    expect(h.gateway.store.getCheckpoint(sub.id, h.relay.url, "public", "priv")).toBe(before);
   });
 });

@@ -59,6 +59,9 @@ export interface CheckpointRow {
 
 export type ConnRole = "anon" | "priv";
 
+/** Bumped with every schema change; `#migrate` upgrades older files. */
+export const SCHEMA_VERSION = 1;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -141,6 +144,12 @@ const toSub = (r: Row | undefined): SubscriptionRow | undefined =>
       } as SubscriptionRow)
     : undefined;
 
+/** Authority of `s.endpoint` (scheme://HOST/...) in SQL; the sender's per-host key. */
+const HOST_SQL = `CASE WHEN instr(substr(s.endpoint, instr(s.endpoint, '://') + 3), '/') > 0
+  THEN substr(substr(s.endpoint, instr(s.endpoint, '://') + 3), 1,
+    instr(substr(s.endpoint, instr(s.endpoint, '://') + 3), '/') - 1)
+  ELSE substr(s.endpoint, instr(s.endpoint, '://') + 3) END`;
+
 export class Store {
   readonly db: DatabaseSync;
 
@@ -148,6 +157,40 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
+    this.#migrate();
+  }
+
+  /**
+   * Upgrades databases written by earlier versions (PRAGMA user_version):
+   * 0 → 1: checkpoints gain `conn` (one per connection role). A stage 1 round 0 checkpoint
+   * was kept per (sub, relay, group) and advanced by the anonymous REQ for `public` and the
+   * privileged REQ for `dm`, so it moves to that role; privileged public REQs start without
+   * one (baseline, reported as a gap), never from the anonymous one.
+   */
+  #migrate(): void {
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
+      .user_version;
+    if (version >= SCHEMA_VERSION) {
+      return;
+    }
+    this.tx(() => {
+      const cols = this.db.prepare("PRAGMA table_info(checkpoints)").all() as { name: string }[];
+      if (!cols.some((c) => c.name === "conn")) {
+        this.db.exec(`
+          ALTER TABLE checkpoints RENAME TO checkpoints_v0;
+          CREATE TABLE checkpoints (
+            sub_id TEXT NOT NULL, relay TEXT NOT NULL, grp TEXT NOT NULL, conn TEXT NOT NULL,
+            checkpoint INTEGER NOT NULL,
+            PRIMARY KEY (sub_id, relay, grp, conn)
+          );
+          INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+            SELECT sub_id, relay, grp, CASE grp WHEN 'dm' THEN 'priv' ELSE 'anon' END, checkpoint
+            FROM checkpoints_v0;
+          DROP TABLE checkpoints_v0;
+        `);
+      }
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
   }
 
   close(): void {
@@ -436,6 +479,37 @@ export class Store {
       .prepare("SELECT * FROM queue WHERE next_at <= ? ORDER BY next_at, id LIMIT ?")
       .all(now, limit + exclude.length) as unknown as QueueRow[];
     return rows.filter((r) => !exclude.includes(r.id)).slice(0, limit);
+  }
+
+  /**
+   * Due rows for the sender, fair across push hosts: at most `perHost` rows per host (in
+   * due order), interleaved host by host, skipping rows in flight and hosts already at their
+   * cap. One host's backlog therefore never hides another host's due rows.
+   */
+  dueQueueFair(
+    now: number,
+    limit: number,
+    perHost: number,
+    exclude: number[],
+    saturatedHosts: string[],
+  ): (QueueRow & { host: string })[] {
+    return this.db
+      .prepare(
+        `WITH due AS (
+           SELECT q.*, COALESCE(lower(${HOST_SQL}), '') AS host
+           FROM queue q LEFT JOIN subscriptions s ON s.id = q.sub_id
+           WHERE q.next_at <= ? AND q.id NOT IN (SELECT value FROM json_each(?))
+         ), ranked AS (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY host ORDER BY next_at, id) AS rn FROM due
+           WHERE host NOT IN (SELECT value FROM json_each(?))
+         )
+         SELECT * FROM ranked WHERE rn <= ? ORDER BY rn, next_at, id LIMIT ?`,
+      )
+      .all(now, JSON.stringify(exclude), JSON.stringify(saturatedHosts), perHost, limit)
+      .map((r) => {
+        const { rn: _rn, ...row } = r as Record<string, unknown>;
+        return row as unknown as QueueRow & { host: string };
+      });
   }
 
   updateQueue(id: number, fields: Partial<QueueRow>): void {

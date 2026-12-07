@@ -177,9 +177,15 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   if (!notification) {
     return fail("unsupported", { detail: "browser" });
   }
-  // Captured before anything is awaited: a disable after the tap must win.
-  const cached = ctx.cached();
-  let epoch = cached ? epochOf(cached, account) : undefined;
+  // Captured before the prompt: a disable after the tap must win. Without a state read yet,
+  // it is read first (it also tells which gateway the device uses).
+  let awaited = false;
+  let cached = ctx.cached();
+  if (!cached) {
+    cached = await ctx.read();
+    awaited = true;
+  }
+  const startEpoch = epochOf(cached, account);
   let gw = ctx.gateway();
   if (!gw) {
     const loaded = await ensureGateway(ctx);
@@ -187,10 +193,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       return loaded;
     }
     gw = loaded;
-    if (notification.permission !== "granted") {
-      // The prompt must follow the tap without network awaits: tap again.
-      return fail("needsUserGesture", { detail: "gatewayLoaded" });
-    }
+    awaited = true;
+  }
+  if (awaited && notification.permission !== "granted") {
+    // The prompt must follow the tap without network awaits: tap again.
+    return fail("needsUserGesture", { detail: "gatewayLoaded" });
   }
   if (ctx.presence(account) === "none") {
     return fail("signerUnavailable", { detail: "readOnlySigner" });
@@ -222,7 +229,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   } catch (e) {
     return fail("failed", { detail: "serviceWorker", cause: e });
   }
-  epoch ??= epochOf(await ctx.read(), account);
+  // Subscribing for another gateway's key would drop the browser subscription the device's
+  // registrations use: refused before anything changes (and again under the lock).
+  if (gatewayInUse(await ctx.records(), gw.api)) {
+    return gatewayInUseOutcome();
+  }
   let subscription: PushSubscriptionJson;
   try {
     ({ subscription } = await subscribeWithKey(pm, gw.key));
@@ -249,7 +260,6 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     }
   }
   const loaded = gw;
-  const startEpoch = epoch;
   return ctx.lock(async () => {
     const s = await ctx.read();
     if (ctx.account() !== account) {
@@ -259,6 +269,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     if (epochOf(s, account) !== startEpoch) {
       await undo();
       return fail("cancelled");
+    }
+    if (ctx.gateway()?.origin !== loaded.origin) {
+      // `setGateway` / `clearGateway` meanwhile: the user chose another gateway.
+      await undo();
+      return fail("cancelled", { detail: "gatewayChanged" });
     }
     const records = await ctx.records();
     if (gatewayInUse(records, loaded.api)) {
@@ -298,7 +313,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       dm: input.dm === undefined ? (a?.desired?.dm ?? false) : input.dm !== false,
     };
     const wire = wireOf(wanted, loaded, consent, false);
-    const client = ctx.client(signer);
+    const client = ctx.client(signer, loaded);
     let result: CreateResult;
     try {
       result = await client.create({
@@ -432,7 +447,7 @@ export const applyEdit = async (
   let effective = wanted;
   let settings: Settings;
   try {
-    settings = await ctx.client(signer).modify(live.sub, (cur) => {
+    settings = await ctx.client(signer, loaded).modify(live.sub, (cur) => {
       const wire = wireOf(wanted, loaded, consent, cur.preferences.categories.includes("dm"));
       effective = wire.desired;
       return categoryChange(cur, wire.categories);
@@ -541,7 +556,7 @@ export const bearer = async (
     return on;
   }
   try {
-    await call(ctx.client(neverSigner(on.account)), on.record.sub);
+    await call(ctx.client(neverSigner(on.account), on.gw), on.record.sub);
     return ok(undefined);
   } catch (e) {
     return classifyError(e);
@@ -582,7 +597,7 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
     }
     let settings: Settings;
     try {
-      settings = await ctx.client(signer).read(on.record.sub);
+      settings = await ctx.client(signer, on.gw).read(on.record.sub);
     } catch (e) {
       return classifyError(e);
     }
@@ -641,7 +656,7 @@ export const withClient = async <T>(
         })),
     };
     try {
-      return ok(await fn(ctx.client(signer), low));
+      return ok(await fn(ctx.client(signer, gw), low));
     } catch (e) {
       return classifyError(e);
     }

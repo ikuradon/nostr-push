@@ -234,7 +234,8 @@ export class Manager implements NostrPush, Ctx {
     return this.#gw;
   }
 
-  async loadGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
+  /** Fetches `origin`'s metadata without selecting it. */
+  async #fetchGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
     const loader = new NostrPushClient({
       gateway: origin,
       store: this.store(),
@@ -242,13 +243,20 @@ export class Manager implements NostrPush, Ctx {
       fetch: this.platform.fetch,
     });
     try {
-      const gw = loadedGateway(loader.origin, await loader.metadata(true));
-      this.#gw = gw;
-      this.#emit();
-      return gw;
+      return loadedGateway(loader.origin, await loader.metadata(true));
     } catch (e) {
       return classifyError(e);
     }
+  }
+
+  async loadGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
+    const gw = await this.#fetchGateway(origin);
+    // Never replaces another loaded gateway (only `setGateway` does).
+    if (!("ok" in gw) && (!this.#gw || this.#gw.origin === gw.origin)) {
+      this.#gw = gw;
+      this.#emit();
+    }
+    return gw;
   }
 
   gatewayTarget(): string | undefined {
@@ -281,34 +289,26 @@ export class Manager implements NostrPush, Ctx {
     return this.#pm;
   }
 
-  /** Requests of operation clients get the loaded metadata without another round trip. */
-  readonly #opFetch: typeof fetch = (input, init) => {
-    const gw = this.#gw;
-    if (
-      gw &&
-      (init?.method ?? "GET") === "GET" &&
-      String(input) === `${gw.origin}${WELL_KNOWN_PATH}`
-    ) {
-      return Promise.resolve(
-        new Response(JSON.stringify(gw.meta), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-      );
-    }
-    return this.platform.fetch(input, init);
-  };
+  /** Requests of `gw`'s operation clients get its loaded metadata without another round trip. */
+  #opFetch(gw: LoadedGateway): typeof fetch {
+    const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
+    return (input, init) =>
+      (init?.method ?? "GET") === "GET" && String(input) === wellKnown
+        ? Promise.resolve(
+            new Response(JSON.stringify(gw.meta), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          )
+        : this.platform.fetch(input, init);
+  }
 
-  client(signer: Nip07Signer): NostrPushClient {
-    const gw = this.#gw;
-    if (!gw) {
-      throw new Error("no gateway loaded");
-    }
+  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient {
     return new NostrPushClient({
       gateway: gw.origin,
       store: this.store(),
       signer,
-      fetch: this.#opFetch,
+      fetch: this.#opFetch(gw),
       now: () => Math.floor(this.now() / 1000),
     });
   }
@@ -572,16 +572,15 @@ export class Manager implements NostrPush, Ctx {
         return fail("unsupported", { detail: support === "installRequired" ? support : "browser" });
       }
       await this.read();
-      const before = this.#gw;
-      const gw = await this.loadGateway(origin);
+      const gw = await this.#fetchGateway(origin);
       if ("ok" in gw) {
         return gw;
       }
       if (gatewayInUse(this.#records, gw.api)) {
-        this.#gw = before;
-        this.#emit();
         return life.gatewayInUseOutcome();
       }
+      this.#gw = gw;
+      this.#emit();
       await this.#settlePresence();
       if (opts.verifyAccount) {
         const account = this.#account;

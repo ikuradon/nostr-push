@@ -179,6 +179,7 @@ export const OUTCOME_DETAILS = [
   "notSilent",
   // cancelled
   "staleConsent",
+  "gatewayChanged",
   // needsUserGesture
   "gatewayLoaded",
   "signerNotReady",

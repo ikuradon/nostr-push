@@ -11,7 +11,7 @@ import { classifyError, type FailOutcome, fail, type Outcome, ok } from "../outc
 import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../push.ts";
 import { retryRetiredDeletes } from "../switch.ts";
 import type { Ctx } from "./context.ts";
-import { adoptCreate, ensureGateway, notEnabled } from "./lifecycle.ts";
+import { adoptCreate, ensureGateway, gatewayInUseOutcome, notEnabled } from "./lifecycle.ts";
 import {
   appliedOf,
   categoryChange,
@@ -123,7 +123,7 @@ const checkAccounts = async (
   }
   const any = [...live.keys()][0] as string;
   try {
-    await ctx.client(neverSigner(any)).resumePendingActivations();
+    await ctx.client(neverSigner(any), gw).resumePendingActivations();
   } catch {
     // Kept for the next start.
   }
@@ -163,7 +163,7 @@ const checkAccounts = async (
     }
     try {
       await ctx
-        .client(neverSigner(account))
+        .client(neverSigner(account), gw)
         .replaceEndpoint(r.sub, subscription, { vapidPublicKey: gw.key });
       await ctx.update((st) => ({
         ...st,
@@ -182,7 +182,7 @@ const checkAccounts = async (
       continue;
     }
     try {
-      const res = await ctx.client(neverSigner(account)).reconcile({
+      const res = await ctx.client(neverSigner(account), gw).reconcile({
         subscription,
         pubkey: account,
         vapidPublicKey: gw.key,
@@ -214,12 +214,15 @@ const checkAccounts = async (
 const recreate = async (
   client: NostrPushClient,
   gw: LoadedGateway,
+  s: ManagerState,
   a: AccountState,
   subscription: PushSubscriptionJson,
 ): Promise<{ settings: Settings; desired: ManagedSettings; pending?: AccountState["pending"] }> => {
   const consent = consentFor(a, gw.origin);
   const wanted = a.desired ?? { categories: gw.info.categories, dm: false };
-  const wire = wireOf(wanted, gw, consent, a.applied?.dm === true);
+  // Applied `dm` counts only for the gateway it was applied at (the device gateway).
+  const heldDm = a.applied?.dm === true && s.device.gateway === gw.origin;
+  const wire = wireOf(wanted, gw, consent, heldDm);
   const result = await client.create({
     subscription,
     vapidPublicKey: gw.key,
@@ -255,6 +258,10 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
   if (isFail(gw)) {
     return gw;
   }
+  if (first.device.gateway !== undefined && first.device.gateway !== gw.origin) {
+    // Repair never moves the device to another gateway (a new `enable` there does).
+    return gatewayInUseOutcome();
+  }
   let pm: PushManagerLike;
   try {
     pm = await ctx.pushManager();
@@ -286,7 +293,7 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     if (ctx.platform.notification?.permission !== "granted") {
       return fail("permissionDenied");
     }
-    const client = ctx.client(signer);
+    const client = ctx.client(signer, gw);
     const resubscribe = async (): Promise<PushSubscriptionJson | FailOutcome> => {
       if (!opts.allowSubscribe) {
         return fail("needsUserGesture", { detail: "resubscribe" });
@@ -337,7 +344,7 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
         if (r && needsMove(r, endpoint.endpoint, gw.key)) {
           try {
             await ctx
-              .client(neverSigner(other))
+              .client(neverSigner(other), gw)
               .replaceEndpoint(r.sub, endpoint, { vapidPublicKey: gw.key, auth: "bearer" });
           } catch {
             // That account keeps `attention: "repair"` until its own repair.
@@ -417,7 +424,7 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     }
     if (mustCreate) {
       try {
-        next = await recreate(client, gw, a, sub);
+        next = await recreate(client, gw, s, a, sub);
       } catch (e) {
         return classifyError(e);
       }

@@ -1374,6 +1374,44 @@ describe("code review round 1", () => {
     );
   });
 
+  it("S4: a deferred commit of a superseded attempt does not re-send the current one", async () => {
+    let failFor: string | undefined;
+    const policy = functionPolicy(async (who, e) => {
+      if (who === failFor) {
+        await sleep(800);
+        return "error";
+      }
+      return relayPolicy(who, e);
+    }, 3000);
+    await h.start(
+      { privilegedPublicKinds: [1], timing: { reqTimeoutSeconds: 1, probeIntervalSeconds: 3600 } },
+      { policy },
+    );
+    const [a] = users(1) as [{ sk: Uint8Array; pk: string }];
+    const sub = await h.subscribe(a.sk, await h.push.device("a"), {
+      preferences: { categories: ["mention"] },
+    });
+    await h.ready();
+    failFor = a.pk;
+    h.relay.publish(note(carol, [["p", a.pk], ["-"], ["acl", a.pk]], "members only"));
+    await sleep(200);
+    // Replaced while the commit waits on the read policy.
+    const sent = h.relay.reqs.length;
+    await h.nip98(a.sk, "PATCH", `/subscriptions/${sub.id}`, {
+      generation: sub.generation + 1,
+      preferences: { categories: ["mention", "reply"] },
+    });
+    failFor = undefined;
+    await waitFor(
+      () => wireReqs(h.relay, a.pk, "public", "priv", sent).length === 1,
+      5000,
+      "re-sent by the PATCH",
+    );
+    // The old attempt's deferred commit (at ~800 ms) schedules no retry (1 s backoff).
+    await sleep(2500);
+    expect(wireReqs(h.relay, a.pk, "public", "priv", sent)).toHaveLength(1);
+  });
+
   it("S5: a wire that breaks a late NIP-11 limit while it may not move is re-planned once it may", async () => {
     let slow = false;
     const policy = functionPolicy(async (who, e) => {

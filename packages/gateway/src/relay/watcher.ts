@@ -89,6 +89,11 @@ interface ReqState {
   /** Connection generation the attempt was first sent on. */
   gen: number;
   /**
+   * Identity of the attempt across carried moves (a move before EOSE keeps it): a result of an
+   * earlier attempt of the key (superseded, re-sent) never acts on the current one.
+   */
+  lineage: number;
+  /**
    * What the privileged socket was when the attempt was first sent: authenticated with no
    * challenge pending (`auth`), never challenged (`unverified`), or neither (`none`: replaced
    * after the pending AUTH, never advances). Always `auth` on the anonymous connection.
@@ -291,6 +296,7 @@ export class RelayWatcher {
   #probes: Probe[] = [];
   #seq = 0;
   #wireSeq = 0;
+  #lineage = 0;
   /** Gateway clock of the last sign of life per connection (ready, or a probe's EOSE). */
   readonly liveAt: Record<Role, number> = { anon: 0, priv: 0 };
   #stopped = false;
@@ -1159,7 +1165,10 @@ export class RelayWatcher {
       for (const f of pw.filters) {
         for (const p of f.entries) {
           wire.members.push(this.#attempt(p, wire, now, trust));
-          pend.delete(p.key);
+          if (!p.carry) {
+            // A carried move keeps a queued re-send of its key (e.g. a retry): it still runs.
+            pend.delete(p.key);
+          }
         }
       }
       wire.timer = setTimeout(
@@ -1191,6 +1200,7 @@ export class RelayWatcher {
       kinds: p.kinds,
       wire,
       gen: m ? m.gen : c.generation,
+      lineage: m ? m.lineage : ++this.#lineage,
       trust: m ? m.trust : trust,
       epoch: m ? m.epoch : c.authEpoch,
       boundary: p.boundary,
@@ -1390,10 +1400,16 @@ export class RelayWatcher {
         receivedAt,
       };
       const fail = () => {
-        // Keep the checkpoint frozen and replay from it shortly.
-        if (!r.failed) {
-          r.failed = true;
-          this.#scheduleRetry(r.key);
+        // Keep the checkpoint frozen and replay from it shortly: the attempt's own (or, after a
+        // carried move, its successor's). A result of a superseded attempt changes nothing.
+        const cur = this.#reqs.get(r.key);
+        const first = !r.failed && !(cur?.lineage === r.lineage && cur.failed);
+        r.failed = true;
+        if (cur && cur.lineage === r.lineage) {
+          cur.failed = true;
+          if (first) {
+            this.#scheduleRetry(r.key);
+          }
         }
       };
       try {

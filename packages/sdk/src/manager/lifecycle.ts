@@ -36,6 +36,23 @@ export const gatewayInUseOutcome = (): FailOutcome =>
 export const notEnabled = (): FailOutcome => fail("refused", { detail: "notEnabled" });
 const stale = (): FailOutcome => fail("cancelled", { detail: "staleConsent" });
 
+/**
+ * A foreground call found the subscription missing or invalid (404, invalid token, gone,
+ * endpoint_exists): the account shows `attention: "repair"` (design §5.1).
+ */
+const flagRepair = async (
+  ctx: Ctx,
+  account: string,
+  epoch: number,
+  e: unknown,
+): Promise<FailOutcome> => {
+  const out = classifyError(e);
+  if (out.reason === "needsRepair") {
+    await ctx.commit(account, epoch, "enabled", (cur) => ({ ...cur, attention: "repair" }));
+  }
+  return out;
+};
+
 /** The loaded gateway, else the device's (or configured) one loaded now. */
 export const ensureGateway = async (ctx: Ctx): Promise<LoadedGateway | FailOutcome> => {
   const gw = ctx.gateway();
@@ -453,7 +470,7 @@ export const applyEdit = async (
       return categoryChange(cur, wire.categories);
     });
   } catch (e) {
-    return classifyError(e);
+    return flagRepair(ctx, account, epoch, e);
   }
   const done = await ctx.commit(account, epoch, "enabled", (cur) => {
     const { pending: _done, ...rest } = cur;
@@ -541,6 +558,10 @@ const onRecord = async (
   }
   const record = liveRecordOf(await ctx.records(), gw.api, account, a.sub);
   if (!record) {
+    await ctx.commit(account, epochOf(s, account), "enabled", (cur) => ({
+      ...cur,
+      attention: "repair",
+    }));
     return fail("needsRepair", { detail: "noRecord" });
   }
   return { account, s, gw, record };
@@ -559,7 +580,7 @@ export const bearer = async (
     await call(ctx.client(neverSigner(on.account), on.gw), on.record.sub);
     return ok(undefined);
   } catch (e) {
-    return classifyError(e);
+    return flagRepair(ctx, on.account, epochOf(on.s, on.account), e);
   }
 };
 
@@ -599,7 +620,7 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
     try {
       settings = await ctx.client(signer, on.gw).read(on.record.sub);
     } catch (e) {
-      return classifyError(e);
+      return flagRepair(ctx, account, epoch, e);
     }
     const done = await ctx.commit(account, epoch, "enabled", (cur) => {
       const gateway = managedOf(settings.preferences.categories);
@@ -609,7 +630,14 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
           keep.has("categories") && cur.desired ? cur.desired.categories : gateway.categories,
         dm: keep.has("dm") && cur.desired ? cur.desired.dm : gateway.dm,
       };
-      return { ...cur, sub: settings.id, desired, applied: appliedOf(settings) };
+      return {
+        ...cur,
+        sub: settings.id,
+        desired,
+        applied: appliedOf(settings),
+        // A dead push endpoint: repair resubscribes and moves the subscription.
+        ...(settings.status === "gone" ? { attention: "repair" as const } : {}),
+      };
     });
     return done ? ok(pushSettingsOf(settings)) : fail("cancelled");
   });

@@ -689,7 +689,9 @@ export class Manager implements NostrPush, Ctx {
     const needs =
       flagged.includes(account) || this.#persisted?.accounts[account]?.attention === "repair";
     if (needs && this.presence(account) === "silent") {
-      void this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: false }));
+      void this.#op("repair", "repair", () =>
+        keep.repair(this, { allowSubscribe: false, applyPending: false }),
+      );
     }
   }
 

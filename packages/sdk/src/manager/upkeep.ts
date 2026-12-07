@@ -2,7 +2,7 @@
  * Prompt-free upkeep (`start`, triggers) and its foreground counterpart `repair` (design §5.1,
  * §5.4). Upkeep never signs, never prompts and never re-creates.
  */
-import { canonicalBase64url, type Settings } from "@nostr-push/protocol";
+import { canonicalBase64url, type Preferences, type Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -12,6 +12,7 @@ import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../pus
 import { retryRetiredDeletes } from "../switch.ts";
 import type { Ctx } from "./context.ts";
 import { adoptCreate, ensureGateway, gatewayInUseOutcome, notEnabled } from "./lifecycle.ts";
+import { withTimeout } from "./platform.ts";
 import {
   appliedOf,
   categoryChange,
@@ -22,6 +23,9 @@ import {
 } from "./settings.ts";
 import { type AccountState, epochOf, liveRecordOf, type ManagerState, managedOf } from "./state.ts";
 import type { ManagedSettings, PushManagerLike } from "./types.ts";
+
+/** Bound on the browser's subscribe under the lock (ms). */
+const SUBSCRIBE_TIMEOUT_MS = 30_000;
 
 const isFail = (v: unknown): v is FailOutcome =>
   typeof v === "object" && v !== null && (v as { ok?: unknown }).ok === false;
@@ -210,30 +214,52 @@ const checkAccounts = async (
   }
 };
 
-/** Re-create for `account` (foreground): desired settings, adopted per design §5.4. */
+/**
+ * Re-create for `account` (foreground): desired categories with the record's other
+ * preferences carried (from, mutes, …), adopted per design §5.4. Preferences the gateway no
+ * longer accepts fall back to the categories alone, as `reconcile` does.
+ */
 const recreate = async (
   client: NostrPushClient,
   gw: LoadedGateway,
   s: ManagerState,
   a: AccountState,
   subscription: PushSubscriptionJson,
+  carry: Preferences | undefined,
 ): Promise<{ settings: Settings; desired: ManagedSettings; pending?: AccountState["pending"] }> => {
   const consent = consentFor(a, gw.origin);
   const wanted = a.desired ?? { categories: gw.info.categories, dm: false };
   // Applied `dm` counts only for the gateway it was applied at (the device gateway).
   const heldDm = a.applied?.dm === true && s.device.gateway === gw.origin;
   const wire = wireOf(wanted, gw, consent, heldDm);
-  const result = await client.create({
-    subscription,
-    vapidPublicKey: gw.key,
-    preferences: { categories: wire.categories },
-  });
+  const create = (preferences: Preferences | { categories: Preferences["categories"] }) =>
+    client.create({ subscription, vapidPublicKey: gw.key, preferences });
+  let result: Awaited<ReturnType<NostrPushClient["create"]>>;
+  try {
+    result = await create(
+      carry ? { ...carry, categories: wire.categories } : { categories: wire.categories },
+    );
+  } catch (e) {
+    const refusal =
+      e instanceof NostrPushError &&
+      e.status === 400 &&
+      (e.code === "preference" || e.code === "too_many");
+    if (!(carry && refusal)) {
+      throw e;
+    }
+    result = await create({ categories: wire.categories });
+  }
   return adoptCreate(client, result, wire.desired, false, gw, consent);
 };
 
 export interface RepairOptions {
   /** Whether `subscribe` may be called (false for autoRepair: no gesture). */
   allowSubscribe: boolean;
+  /**
+   * Whether pending changes are applied (false for autoRepair: pending changes of both kinds
+   * wait for the user's own `repair()`, design §5.4). Default true.
+   */
+  applyPending?: boolean;
 }
 
 /**
@@ -299,8 +325,12 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
         return fail("needsUserGesture", { detail: "resubscribe" });
       }
       try {
-        await (await pm.getSubscription())?.unsubscribe();
-        return (await subscribeWithKey(pm, gw.key)).subscription;
+        const fresh = async () => {
+          await (await pm.getSubscription())?.unsubscribe();
+          return (await subscribeWithKey(pm, gw.key)).subscription;
+        };
+        // Under the lock: bounded, so a stuck push service cannot hold every tab.
+        return await withTimeout(fresh(), SUBSCRIBE_TIMEOUT_MS, "subscribe");
       } catch (e) {
         const name = (e as { name?: unknown } | null)?.name;
         return name === "NotAllowedError"
@@ -347,7 +377,11 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
               .client(neverSigner(other), gw)
               .replaceEndpoint(r.sub, endpoint, { vapidPublicKey: gw.key, auth: "bearer" });
           } catch {
-            // That account keeps `attention: "repair"` until its own repair.
+            // That account needs its own repair.
+            await ctx.commit(other, epochOf(s, other), "enabled", (cur) => ({
+              ...cur,
+              attention: "repair",
+            }));
           }
         }
       }
@@ -375,10 +409,13 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     if (record && !mustCreate) {
       let res: Awaited<ReturnType<NostrPushClient["reconcile"]>>;
       try {
+        // Every record is contacted (not only those due for renewal): a 404, an invalid token
+        // or a dead endpoint is found now, not a day later.
         res = await client.reconcile({
           subscription: sub,
           pubkey: account,
           vapidPublicKey: gw.key,
+          renewAfterSeconds: 0,
         });
       } catch (e) {
         return classifyError(e);
@@ -424,7 +461,7 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     }
     if (mustCreate) {
       try {
-        next = await recreate(client, gw, s, a, sub);
+        next = await recreate(client, gw, s, a, sub, record?.preferences);
       } catch (e) {
         return classifyError(e);
       }
@@ -434,13 +471,21 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     if (!record) {
       return fail("needsRepair", { detail: "noRecord" });
     }
-    // Pending changes of both kinds.
-    const pending = next.pending ?? (next.settings ? undefined : a.pending);
+    // Pending changes of both kinds. An unaccepted user edit (a) outlives a re-create or an
+    // adoption (it is applied below); a follow-up (b) follows the adoption rule (design §5.4).
+    let pending = next.pending ?? (next.settings ? undefined : a.pending);
+    let desired = next.desired ?? a.desired;
+    if (a.pending?.kind === "edit") {
+      pending = {
+        kind: "edit",
+        fields: [...new Set([...a.pending.fields, ...(next.pending?.fields ?? [])])],
+      };
+      desired = a.desired;
+    }
     let applyError: unknown;
     let applied = next.settings;
-    let desired = next.desired ?? a.desired;
     let stillPending = pending;
-    if (pending && desired) {
+    if (pending && desired && opts.applyPending !== false) {
       const wanted = desired;
       const consent = consentFor(a, gw.origin);
       try {

@@ -18,6 +18,7 @@ export {
   tapKey,
   type ValueUpdateResult,
 } from "@nostr-push/sw/store";
+export * from "./binding.ts";
 export * from "./client.ts";
 export * from "./errors.ts";
 export * from "./push.ts";

@@ -5,7 +5,7 @@ import {
   type GatewayMetadata,
   type Settings,
 } from "@nostr-push/protocol";
-import type { AccountState, ManagerState } from "./state.ts";
+import type { AccountState, ManagerState, StoredDesired } from "./state.ts";
 import { isPublicCategory, managedOf } from "./state.ts";
 import type { GatewayInfo, ManagedSettings, PublicCategory, PushSettings } from "./types.ts";
 
@@ -96,10 +96,24 @@ export const categoryChange = (
   return { preferences: { ...current.preferences, categories: [...categories] } };
 };
 
-export const sameManaged = (a: ManagedSettings | undefined, b: ManagedSettings): boolean =>
-  a !== undefined &&
-  a.dm === b.dm &&
-  JSON.stringify([...a.categories].sort()) === JSON.stringify([...b.categories].sort());
+/**
+ * What to send for an edit of `fields`: those from `desired`, every other one as the gateway
+ * holds it now (an edit never rewrites what the user did not touch).
+ */
+export const mergeFields = (
+  current: Settings,
+  desired: StoredDesired,
+  fields: readonly (keyof ManagedSettings)[],
+): ManagedSettings => {
+  const now = managedOf(current.preferences.categories);
+  return {
+    categories:
+      fields.includes("categories") && desired.categories
+        ? [...desired.categories]
+        : now.categories,
+    dm: fields.includes("dm") ? desired.dm : now.dm,
+  };
+};
 
 /** Whether `origin` cannot be used: live records of another gateway (`api`) exist here. */
 export const gatewayInUse = (

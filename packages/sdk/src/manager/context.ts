@@ -40,14 +40,17 @@ export interface Ctx {
   update(fn: (s: ManagerState) => ManagerState | undefined): Promise<ManagerState>;
   /** The loaded gateway, if any. */
   gateway(): LoadedGateway | undefined;
-  /** Loads `origin` (metadata, version) as the device gateway; a failure is an outcome. */
+  /**
+   * Loads `origin` (metadata, version); it becomes the loaded gateway unless another one is
+   * loaded. A failure is an outcome.
+   */
   loadGateway(origin: string): Promise<LoadedGateway | FailOutcome>;
   /** The gateway `enable` uses when none is loaded: persisted or configured. */
   gatewayTarget(): string | undefined;
   /** The Service Worker's push manager (bounded wait for `ready`). */
   pushManager(): Promise<PushManagerLike>;
-  /** A client of the loaded gateway signing with `signer`. */
-  client(signer: Nip07Signer): NostrPushClient;
+  /** A client of `gw` (the gateway the operation started with) signing with `signer`. */
+  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient;
   /** The app's signer bound to `account` and bounded by `signTimeoutMs`; undefined if none. */
   boundSigner(account: string): Nip07Signer | undefined;
   /**

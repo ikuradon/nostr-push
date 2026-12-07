@@ -30,7 +30,13 @@ import type { Ctx } from "./context.ts";
 import * as life from "./lifecycle.ts";
 import { withLock } from "./lock.ts";
 import { resolvePlatform, withTimeout } from "./platform.ts";
-import { gatewayInUse, type LoadedGateway, loadedGateway, otherAccountsOf } from "./settings.ts";
+import {
+  advertisedOnly,
+  gatewayInUse,
+  type LoadedGateway,
+  loadedGateway,
+  otherAccountsOf,
+} from "./settings.ts";
 import {
   type AccountState,
   type CommitMode,
@@ -49,6 +55,7 @@ import type {
   EnableInput,
   GatewayInfo,
   LowLevelContext,
+  ManagedSettings,
   NostrPush,
   NostrPushOptions,
   PlatformSeams,
@@ -104,6 +111,22 @@ const sameState = (a: PushState, b: PushState): boolean => {
 
 type Busy = NonNullable<PushState["busy"]>;
 
+const freezeAll = (v: unknown): void => {
+  if (typeof v === "object" && v !== null && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const x of Object.values(v)) {
+      freezeAll(x);
+    }
+  }
+};
+
+/** The snapshot is immutable all the way down (its arrays are copies, never internal state). */
+const frozen = (s: PushState): PushState => {
+  const { lastOutcome, ...rest } = s;
+  freezeAll(rest);
+  return Object.freeze({ ...rest, lastOutcome });
+};
+
 export class Manager implements NostrPush, Ctx {
   readonly platform: PlatformSeams;
   readonly defaultCategories: PublicCategory[] | undefined;
@@ -134,6 +157,7 @@ export class Manager implements NostrPush, Ctx {
   #cleanups: (() => void)[] = [];
   #channel: ReturnType<NonNullable<PlatformSeams["broadcastChannel"]>> | undefined;
   #upkeepRun: Promise<string[]> | undefined;
+  #upkeepAgain = false;
   #lastUpkeepAt: number | undefined;
 
   constructor(opts: NostrPushOptions) {
@@ -158,7 +182,7 @@ export class Manager implements NostrPush, Ctx {
     this.platform = resolvePlatform(opts.platform);
     this.defaultCategories = opts.defaultCategories;
     this.upkeepOptions = opts.upkeep ?? {};
-    this.#snapshot = Object.freeze(this.#compute());
+    this.#snapshot = frozen(this.#compute());
   }
 
   // ---- Ctx ----
@@ -202,6 +226,10 @@ export class Manager implements NostrPush, Ctx {
     if (!update) {
       throw new TypeError("the manager needs a RecordStore with updateValue");
     }
+    if (!this.#persisted) {
+      // Never the first value under the key: bootstrap from the routing records first.
+      await this.read();
+    }
     const res = await update<ManagerState>(STATE_KEY, (cur) =>
       fn(cur === undefined ? (this.#persisted ?? emptyState()) : normalize(cur)),
     );
@@ -234,7 +262,8 @@ export class Manager implements NostrPush, Ctx {
     return this.#gw;
   }
 
-  async loadGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
+  /** Fetches `origin`'s metadata without selecting it. */
+  async #fetchGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
     const loader = new NostrPushClient({
       gateway: origin,
       store: this.store(),
@@ -242,13 +271,20 @@ export class Manager implements NostrPush, Ctx {
       fetch: this.platform.fetch,
     });
     try {
-      const gw = loadedGateway(loader.origin, await loader.metadata(true));
-      this.#gw = gw;
-      this.#emit();
-      return gw;
+      return loadedGateway(loader.origin, await loader.metadata(true));
     } catch (e) {
       return classifyError(e);
     }
+  }
+
+  async loadGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
+    const gw = await this.#fetchGateway(origin);
+    // Never replaces another loaded gateway (only `setGateway` does).
+    if (!("ok" in gw) && (!this.#gw || this.#gw.origin === gw.origin)) {
+      this.#gw = gw;
+      this.#emit();
+    }
+    return gw;
   }
 
   gatewayTarget(): string | undefined {
@@ -281,34 +317,26 @@ export class Manager implements NostrPush, Ctx {
     return this.#pm;
   }
 
-  /** Requests of operation clients get the loaded metadata without another round trip. */
-  readonly #opFetch: typeof fetch = (input, init) => {
-    const gw = this.#gw;
-    if (
-      gw &&
-      (init?.method ?? "GET") === "GET" &&
-      String(input) === `${gw.origin}${WELL_KNOWN_PATH}`
-    ) {
-      return Promise.resolve(
-        new Response(JSON.stringify(gw.meta), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-      );
-    }
-    return this.platform.fetch(input, init);
-  };
+  /** Requests of `gw`'s operation clients get its loaded metadata without another round trip. */
+  #opFetch(gw: LoadedGateway): typeof fetch {
+    const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
+    return (input, init) =>
+      (init?.method ?? "GET") === "GET" && String(input) === wellKnown
+        ? Promise.resolve(
+            new Response(JSON.stringify(gw.meta), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          )
+        : this.platform.fetch(input, init);
+  }
 
-  client(signer: Nip07Signer): NostrPushClient {
-    const gw = this.#gw;
-    if (!gw) {
-      throw new Error("no gateway loaded");
-    }
+  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient {
     return new NostrPushClient({
       gateway: gw.origin,
       store: this.store(),
       signer,
-      fetch: this.#opFetch,
+      fetch: this.#opFetch(gw),
       now: () => Math.floor(this.now() / 1000),
     });
   }
@@ -434,7 +462,7 @@ export class Manager implements NostrPush, Ctx {
     }
     const applied = a?.applied
       ? {
-          categories: a.applied.categories,
+          categories: [...a.applied.categories],
           dm: a.applied.dm,
           id: a.applied.id,
           status: a.applied.status,
@@ -446,9 +474,9 @@ export class Manager implements NostrPush, Ctx {
       permission,
       account,
       signer: typeof account === "string" ? this.presence(account) : "unknown",
-      gateway: this.#gw?.info ?? null,
+      gateway: this.#gw ? structuredClone(this.#gw.info) : null,
       status,
-      desired: a?.desired ?? null,
+      desired: a?.desired ? this.#desiredView(a) : null,
       applied,
       attention,
       busy: this.#busy.at(-1) ?? null,
@@ -457,12 +485,27 @@ export class Manager implements NostrPush, Ctx {
     };
   }
 
+  /** Desired categories not chosen yet show what `enable` (or the gateway) will use. */
+  #desiredView(a: AccountState): ManagedSettings {
+    const d = a.desired as NonNullable<AccountState["desired"]>;
+    const gw = this.#gw;
+    const fallback = this.defaultCategories ?? gw?.info.categories ?? [];
+    return {
+      categories: [
+        ...(d.categories ??
+          a.applied?.categories ??
+          (gw ? advertisedOnly(fallback, gw) : fallback)),
+      ],
+      dm: d.dm,
+    };
+  }
+
   #emit(): void {
     const next = this.#compute();
     if (sameState(next, this.#snapshot)) {
       return;
     }
-    this.#snapshot = Object.freeze(next);
+    this.#snapshot = frozen(next);
     for (const l of [...this.#listeners]) {
       try {
         l(this.#snapshot);
@@ -572,16 +615,15 @@ export class Manager implements NostrPush, Ctx {
         return fail("unsupported", { detail: support === "installRequired" ? support : "browser" });
       }
       await this.read();
-      const before = this.#gw;
-      const gw = await this.loadGateway(origin);
+      const gw = await this.#fetchGateway(origin);
       if ("ok" in gw) {
         return gw;
       }
       if (gatewayInUse(this.#records, gw.api)) {
-        this.#gw = before;
-        this.#emit();
         return life.gatewayInUseOutcome();
       }
+      this.#gw = gw;
+      this.#emit();
       await this.#settlePresence();
       if (opts.verifyAccount) {
         const account = this.#account;
@@ -653,29 +695,42 @@ export class Manager implements NostrPush, Ctx {
     await this.#upkeep();
   }
 
+  /**
+   * One upkeep at a time; a trigger that arrives during a run (e.g. endpoint-changed) runs it
+   * once more after it, and its caller waits for that run.
+   */
   #upkeep(): Promise<string[]> {
     if (this.#disposed) {
       return Promise.resolve([]);
     }
-    if (!this.#upkeepRun) {
-      this.#lastUpkeepAt = this.now();
-      this.#busy.push("upkeep");
-      this.#emit();
-      const run = keep
-        .upkeep(this)
-        .catch(() => [] as string[])
-        .finally(() => {
-          const i = this.#busy.lastIndexOf("upkeep");
-          if (i >= 0) {
-            this.#busy.splice(i, 1);
-          }
-          this.#upkeepRun = undefined;
-          this.#emit();
-        });
-      this.#upkeepRun = run;
-      void run.then((flagged) => this.#autoRepair(flagged));
+    if (this.#upkeepRun) {
+      this.#upkeepAgain = true;
+    } else {
+      this.#upkeepRun = this.#upkeepLoop();
     }
     return this.#upkeepRun;
+  }
+
+  async #upkeepLoop(): Promise<string[]> {
+    this.#busy.push("upkeep");
+    this.#emit();
+    let flagged: string[] = [];
+    try {
+      do {
+        this.#upkeepAgain = false;
+        this.#lastUpkeepAt = this.now();
+        flagged = await keep.upkeep(this).catch(() => [] as string[]);
+      } while (this.#upkeepAgain && !this.#disposed);
+    } finally {
+      const i = this.#busy.lastIndexOf("upkeep");
+      if (i >= 0) {
+        this.#busy.splice(i, 1);
+      }
+      this.#upkeepRun = undefined;
+      this.#emit();
+    }
+    this.#autoRepair(flagged);
+    return flagged;
   }
 
   #autoRepair(flagged: string[]): void {
@@ -690,7 +745,9 @@ export class Manager implements NostrPush, Ctx {
     const needs =
       flagged.includes(account) || this.#persisted?.accounts[account]?.attention === "repair";
     if (needs && this.presence(account) === "silent") {
-      void this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: false }));
+      void this.#op("repair", "repair", () =>
+        keep.repair(this, { allowSubscribe: false, applyPending: false }),
+      );
     }
   }
 
@@ -705,9 +762,21 @@ export class Manager implements NostrPush, Ctx {
     void this.#upkeep();
   };
 
+  /** The channel to other tabs, opened on first use (commits before `start()` are announced too). */
+  #openChannel(): ReturnType<NonNullable<PlatformSeams["broadcastChannel"]>> | undefined {
+    if (!this.#channel && !this.#disposed) {
+      try {
+        this.#channel = this.platform.broadcastChannel?.(CHANNEL);
+      } catch {
+        // Other tabs re-read on focus.
+      }
+    }
+    return this.#channel;
+  }
+
   #announce(): void {
     try {
-      this.#channel?.postMessage({ type: "state" });
+      this.#openChannel()?.postMessage({ type: "state" });
     } catch {
       // Other tabs re-read on focus.
     }
@@ -744,20 +813,18 @@ export class Manager implements NostrPush, Ctx {
       };
       sw.addEventListener("message", l);
       this.#cleanups.push(() => sw.removeEventListener("message", l));
+      // Messages queued before this listener existed are delivered now.
+      sw.startMessages?.();
     }
-    const channel = p.broadcastChannel?.(CHANNEL);
+    const channel = this.#openChannel();
     if (channel) {
-      this.#channel = channel;
       const l = (e: { data: unknown }) => {
         if ((e.data as { type?: unknown } | null)?.type === "state") {
           this.#reloadQuietly();
         }
       };
       channel.addEventListener("message", l);
-      this.#cleanups.push(() => {
-        channel.removeEventListener("message", l);
-        channel.close();
-      });
+      this.#cleanups.push(() => channel.removeEventListener("message", l));
     }
     const doc = p.document;
     const onVisible = () => {
@@ -855,6 +922,8 @@ export class Manager implements NostrPush, Ctx {
     if (input.categories !== undefined) {
       checkCategories(input.categories);
     }
+    // Without start() or setGateway() nothing else starts the wait for the signer extension.
+    void this.#settlePresence();
     return this.#op("enable", "enable", () => life.enable(this, input));
   }
 
@@ -940,8 +1009,42 @@ export class Manager implements NostrPush, Ctx {
         // Best effort.
       }
     }
+    try {
+      this.#channel?.close();
+    } catch {
+      // Best effort.
+    }
     this.#channel = undefined;
     this.#listeners.clear();
     this.#syncHandlers.clear();
   }
 }
+
+/** What `createNostrPush` returns: the `NostrPush` API only (the manager's internals stay unreachable). */
+export const facade = (m: Manager): NostrPush => {
+  const api: NostrPush = {
+    get state() {
+      return m.state;
+    },
+    getSnapshot: m.getSnapshot,
+    subscribe: m.subscribe,
+    setAccount: (pubkey) => m.setAccount(pubkey),
+    setGateway: (url, opts) => m.setGateway(url, opts),
+    clearGateway: () => m.clearGateway(),
+    start: () => m.start(),
+    handleMessage: (data) => m.handleMessage(data),
+    enable: (input) => m.enable(input),
+    disable: (opts) => m.disable(opts),
+    setCategories: (categories) => m.setCategories(categories),
+    setDm: (dm) => m.setDm(dm),
+    createDmConsent: () => m.createDmConsent(),
+    updateLists: (lists) => m.updateLists(lists),
+    refresh: (opts) => m.refresh(opts),
+    repair: () => m.repair(),
+    sendTest: () => m.sendTest(),
+    on: (event, handler) => m.on(event, handler),
+    withClient: (fn) => m.withClient(fn),
+    dispose: () => m.dispose(),
+  };
+  return Object.freeze(api);
+};

@@ -166,6 +166,13 @@ export class FakeServiceWorker {
     }
   }
 
+  /** Calls of `startMessages`. */
+  started = 0;
+
+  startMessages(): void {
+    this.started++;
+  }
+
   /** Message listeners installed now. */
   get listeners(): number {
     return this.#listeners.size;

@@ -120,6 +120,14 @@ if (!result.ok) showError(result.reason, result.action);
   `disable`, `setCategories`, `setDm`, `refresh`, `repair`, `sendTest`, `updateLists`,
   `setGateway` (the "Load" button; `refused`/`gatewayInUse` while another gateway has live
   registrations) and `withClient(fn)` (the bound `NostrPushClient` under the lock).
+- **Turning off** is always `disable()`. Do not delete the current subscription through
+  `withClient`: the account stays `on` in the manager's state, so `repair()` (and
+  `upkeep.autoRepair`) re-creates it. `disable()` also finishes later if the page closes
+  before its cleanup ran (the next `start()` takes the registrations down).
+- **Edits** send only what the user changed: `setCategories` and `setDm` PATCH those fields
+  and keep the rest as the gateway holds it; `enable()` without input while `on` sends
+  nothing. A change the gateway did not accept stays `pending` until the next edit or
+  `repair()`; `refresh()` and `autoRepair` never apply it.
 - **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
   `signTimeoutMs` (`signerUnavailable`). Background work (`start`, visibility and online

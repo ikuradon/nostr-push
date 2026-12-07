@@ -1,8 +1,9 @@
 /** Foreground operations: enable, disable, edits, refresh, bearer calls, withClient (design §5.1). */
-import type { NostrEvent, Settings } from "@nostr-push/protocol";
+import type { Nip07Signer, NostrEvent, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
+import { EndpointExistsError } from "../errors.ts";
 import { classifyError, type FailOutcome, fail, type Outcome, ok } from "../outcome.ts";
 import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../push.ts";
 import { retryRetiredDeletes } from "../switch.ts";
@@ -15,10 +16,19 @@ import {
   consentFor,
   gatewayInUse,
   type LoadedGateway,
+  mergeFields,
   pushSettingsOf,
   wireOf,
 } from "./settings.ts";
-import { type AccountState, epochOf, liveRecordOf, type ManagerState, managedOf } from "./state.ts";
+import {
+  type AccountState,
+  epochOf,
+  liveRecordOf,
+  type ManagerState,
+  managedOf,
+  needsMove,
+  type StoredDesired,
+} from "./state.ts";
 import type {
   EnableInput,
   LowLevelContext,
@@ -35,6 +45,23 @@ export const gatewayInUseOutcome = (): FailOutcome =>
   fail("refused", { detail: "gatewayInUse", action: "openSettings" });
 export const notEnabled = (): FailOutcome => fail("refused", { detail: "notEnabled" });
 const stale = (): FailOutcome => fail("cancelled", { detail: "staleConsent" });
+
+/**
+ * A foreground call found the subscription missing or invalid (404, invalid token, gone,
+ * endpoint_exists): the account shows `attention: "repair"` (design §5.1).
+ */
+const flagRepair = async (
+  ctx: Ctx,
+  account: string,
+  epoch: number,
+  e: unknown,
+): Promise<FailOutcome> => {
+  const out = classifyError(e);
+  if (out.reason === "needsRepair") {
+    await ctx.commit(account, epoch, "enabled", (cur) => ({ ...cur, attention: "repair" }));
+  }
+  return out;
+};
 
 /** The loaded gateway, else the device's (or configured) one loaded now. */
 export const ensureGateway = async (ctx: Ctx): Promise<LoadedGateway | FailOutcome> => {
@@ -102,14 +129,14 @@ const stillSubscribed = async (
 /**
  * The gateway answered a create: what to keep (design §5.4). A follow-up L1 could not do is
  * pending (b); a re-create of a subscription that is not this exact request's (or that was
- * edited since) is adopted, unless the call carries an explicit user choice: then that choice
- * is PATCHed as an edit (pending (a) if that fails).
+ * edited since) is adopted, unless the call carries an explicit user choice: then only the
+ * fields the user chose (`explicit`) are PATCHed as an edit (pending (a) if that fails).
  */
 export const adoptCreate = async (
   client: NostrPushClient,
   result: CreateResult,
   wanted: ManagedSettings,
-  explicit: boolean,
+  explicit: readonly (keyof ManagedSettings)[],
   gw: LoadedGateway,
   consent: boolean,
 ): Promise<{ settings: Settings; desired: ManagedSettings; pending?: AccountState["pending"] }> => {
@@ -122,16 +149,29 @@ export const adoptCreate = async (
     };
   }
   const adopted = !result.created && !result.patched;
-  if (adopted && explicit) {
+  if (adopted && explicit.length > 0) {
     try {
       settings = await client.modify(settings.id, (cur) =>
         categoryChange(
           cur,
-          wireOf(wanted, gw, consent, cur.preferences.categories.includes("dm")).categories,
+          wireOf(
+            mergeFields(cur, wanted, explicit),
+            gw,
+            consent,
+            cur.preferences.categories.includes("dm"),
+          ).categories,
         ),
       );
     } catch {
-      return { settings, desired: wanted, pending: { kind: "edit", fields: ["categories", "dm"] } };
+      const now = managedOf(settings.preferences.categories);
+      return {
+        settings,
+        desired: {
+          categories: explicit.includes("categories") ? wanted.categories : now.categories,
+          dm: explicit.includes("dm") ? wanted.dm : now.dm,
+        },
+        pending: { kind: "edit", fields: [...explicit] },
+      };
     }
   }
   return { settings, desired: managedOf(settings.preferences.categories) };
@@ -163,6 +203,12 @@ const enableEdit = (
   ...(input.dm !== undefined ? { dm: input.dm } : {}),
 });
 
+/** The fields an edit touches. */
+const fieldsOf = (change: { categories?: unknown; dm?: unknown }): (keyof ManagedSettings)[] => [
+  ...(change.categories !== undefined ? (["categories"] as const) : []),
+  ...(change.dm !== undefined ? (["dm"] as const) : []),
+];
+
 /** `enable` (GUIDE §4 order): nothing but the permission prompt and subscribe before the lock. */
 export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<PushSettings>> => {
   const account = ctx.account();
@@ -177,9 +223,15 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   if (!notification) {
     return fail("unsupported", { detail: "browser" });
   }
-  // Captured before anything is awaited: a disable after the tap must win.
-  const cached = ctx.cached();
-  let epoch = cached ? epochOf(cached, account) : undefined;
+  // Captured before the prompt: a disable after the tap must win. Without a state read yet,
+  // it is read first (it also tells which gateway the device uses).
+  let awaited = false;
+  let cached = ctx.cached();
+  if (!cached) {
+    cached = await ctx.read();
+    awaited = true;
+  }
+  const startEpoch = epochOf(cached, account);
   let gw = ctx.gateway();
   if (!gw) {
     const loaded = await ensureGateway(ctx);
@@ -187,10 +239,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       return loaded;
     }
     gw = loaded;
-    if (notification.permission !== "granted") {
-      // The prompt must follow the tap without network awaits: tap again.
-      return fail("needsUserGesture", { detail: "gatewayLoaded" });
-    }
+    awaited = true;
+  }
+  if (awaited && notification.permission !== "granted") {
+    // The prompt must follow the tap without network awaits: tap again.
+    return fail("needsUserGesture", { detail: "gatewayLoaded" });
   }
   if (ctx.presence(account) === "none") {
     return fail("signerUnavailable", { detail: "readOnlySigner" });
@@ -222,20 +275,26 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   } catch (e) {
     return fail("failed", { detail: "serviceWorker", cause: e });
   }
-  epoch ??= epochOf(await ctx.read(), account);
+  // Subscribing for another gateway's key would drop the browser subscription the device's
+  // registrations use: refused before anything changes (and again under the lock).
+  if (gatewayInUse(await ctx.records(), gw.api)) {
+    return gatewayInUseOutcome();
+  }
   let subscription: PushSubscriptionJson;
   try {
     ({ subscription } = await subscribeWithKey(pm, gw.key));
   } catch (e) {
     return subscribeFailure(e);
   }
+  // Under the lock, so it never drops a subscription another enable's create is using.
   const undo = async () => {
     await unsubscribeIfUnused(ctx, pm);
   };
+  const undoLocked = () => ctx.lock(undo);
   const signer = ctx.opSigner(account);
   const bound = ctx.boundSigner(account);
   if (!signer || !bound) {
-    await undo();
+    await undoLocked();
     return fail("signerUnavailable");
   }
   if (!ctx.verified(account)) {
@@ -244,12 +303,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       await bound.getPublicKey();
       ctx.markVerified(account);
     } catch (e) {
-      await undo();
+      await undoLocked();
       return classifyError(e);
     }
   }
   const loaded = gw;
-  const startEpoch = epoch;
   return ctx.lock(async () => {
     const s = await ctx.read();
     if (ctx.account() !== account) {
@@ -259,6 +317,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     if (epochOf(s, account) !== startEpoch) {
       await undo();
       return fail("cancelled");
+    }
+    if (ctx.gateway()?.origin !== loaded.origin) {
+      // `setGateway` / `clearGateway` meanwhile: the user chose another gateway.
+      await undo();
+      return fail("cancelled", { detail: "gatewayChanged" });
     }
     const records = await ctx.records();
     if (gatewayInUse(records, loaded.api)) {
@@ -270,12 +333,10 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       return fail("needsUserGesture", { detail: "subscriptionGone" });
     }
     const a = s.accounts[account];
-    if (a?.enabled && liveRecordOf(records, loaded.api, account, a.sub)) {
-      // Already on (another tab, or a second tap): the input is a user edit.
-      const edited = await applyEdit(ctx, account, startEpoch, s, enableEdit(input));
-      return edited.ok && edited.value === null
-        ? fail("refused", { detail: "notEnabled" })
-        : (edited as Outcome<PushSettings>);
+    const record = a?.enabled ? liveRecordOf(records, loaded.api, account, a.sub) : undefined;
+    if (a && record) {
+      // Already on (another tab, or a second tap).
+      return alreadyOn(ctx, account, startEpoch, s, a, record, loaded, signer, subscription, input);
     }
     let fromToken = false;
     if (input.dm) {
@@ -298,7 +359,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       dm: input.dm === undefined ? (a?.desired?.dm ?? false) : input.dm !== false,
     };
     const wire = wireOf(wanted, loaded, consent, false);
-    const client = ctx.client(signer);
+    const client = ctx.client(signer, loaded);
     let result: CreateResult;
     try {
       result = await client.create({
@@ -315,7 +376,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       }
       return out;
     }
-    const explicit = input.categories !== undefined || input.dm !== undefined;
+    const explicit = fieldsOf(enableEdit(input));
     const adopted = await adoptCreate(client, result, wire.desired, explicit, loaded, consent);
     const committed = await ctx.commit(
       account,
@@ -377,16 +438,17 @@ export const applyEdit = async (
     }
     consentGateway = b.gateway;
   }
-  const base: ManagedSettings = a?.desired ?? { categories: [], dm: false };
-  const wanted: ManagedSettings = {
-    categories:
-      change.categories !== undefined ? [...new Set(change.categories)] : [...base.categories],
-    dm: change.dm === undefined ? base.dm : change.dm !== false,
+  // Only what the user touched changes; categories are never invented (design §5.4).
+  const fields = fieldsOf(change);
+  const known = a?.desired?.categories;
+  const wanted: StoredDesired = {
+    ...(change.categories !== undefined
+      ? { categories: [...new Set(change.categories)] }
+      : known
+        ? { categories: [...known] }
+        : {}),
+    dm: change.dm === undefined ? (a?.desired?.dm ?? a?.applied?.dm ?? false) : change.dm !== false,
   };
-  const fields = [
-    ...(change.categories !== undefined ? (["categories"] as const) : []),
-    ...(change.dm !== undefined ? (["dm"] as const) : []),
-  ];
   const withConsent = (cur: AccountState): AccountState => {
     if (consentGateway !== undefined) {
       return { ...cur, dmConsent: { gateway: consentGateway } };
@@ -429,27 +491,82 @@ export const applyEdit = async (
     return fail("signerUnavailable");
   }
   const consent = consentGateway !== undefined || consentFor(a, loaded.origin);
-  let effective = wanted;
   let settings: Settings;
   try {
-    settings = await ctx.client(signer).modify(live.sub, (cur) => {
-      const wire = wireOf(wanted, loaded, consent, cur.preferences.categories.includes("dm"));
-      effective = wire.desired;
+    settings = await ctx.client(signer, loaded).modify(live.sub, (cur) => {
+      const merged = mergeFields(cur, wanted, pendingFields);
+      const wire = wireOf(merged, loaded, consent, cur.preferences.categories.includes("dm"));
       return categoryChange(cur, wire.categories);
     });
   } catch (e) {
-    return classifyError(e);
+    return flagRepair(ctx, account, epoch, e);
   }
   const done = await ctx.commit(account, epoch, "enabled", (cur) => {
     const { pending: _done, ...rest } = cur;
     return {
       ...rest,
       sub: settings.id,
-      desired: effective.dm === wanted.dm ? managedOf(settings.preferences.categories) : effective,
+      desired: managedOf(settings.preferences.categories),
       applied: appliedOf(settings),
     };
   });
   return done ? ok(pushSettingsOf(settings)) : fail("cancelled");
+};
+
+/**
+ * `enable` for an account that is already on (another tab, or a second tap): the record
+ * moves to a new browser subscription if there is one, and explicit input is a user edit.
+ * Without input nothing is sent (no PATCH without an explicit edit).
+ */
+const alreadyOn = async (
+  ctx: Ctx,
+  account: string,
+  epoch: number,
+  s: ManagerState,
+  a: AccountState,
+  record: RoutingRecord,
+  gw: LoadedGateway,
+  signer: Nip07Signer,
+  subscription: PushSubscriptionJson,
+  input: EnableInput,
+): Promise<Outcome<PushSettings>> => {
+  const client = ctx.client(signer, gw);
+  if (record.endpointNeedsUpdate || needsMove(record, subscription.endpoint, gw.key)) {
+    try {
+      await client.replaceEndpoint(record.sub, subscription, { vapidPublicKey: gw.key });
+    } catch (e) {
+      if (!(e instanceof EndpointExistsError && e.removed)) {
+        return flagRepair(ctx, account, epoch, e);
+      }
+    }
+    await ctx.update((st) => ({
+      ...st,
+      device: { ...st.device, endpoint: subscription.endpoint },
+    }));
+  }
+  const change = enableEdit(input);
+  if (fieldsOf(change).length > 0) {
+    const edited = await applyEdit(ctx, account, epoch, s, change);
+    return edited.ok && edited.value === null ? notEnabled() : (edited as Outcome<PushSettings>);
+  }
+  if (a.applied && a.applied.id === record.sub) {
+    const { relays: _r, ...applied } = a.applied;
+    return ok(applied);
+  }
+  // Nothing known about it yet (a bootstrapped record): read it.
+  let settings: Settings;
+  try {
+    settings = await client.read(record.sub);
+  } catch (e) {
+    return flagRepair(ctx, account, epoch, e);
+  }
+  await ctx.commit(account, epoch, "enabled", (cur) => ({
+    ...cur,
+    sub: settings.id,
+    applied: appliedOf(settings),
+    ...(cur.desired ? {} : { desired: managedOf(settings.preferences.categories) }),
+  }));
+  return ok(pushSettingsOf(settings));
 };
 
 /** `setCategories` / `setDm`: under the lock, as an explicit edit. */
@@ -478,6 +595,9 @@ export const disable = async (
   ctx: Ctx,
   account: string,
 ): Promise<Outcome<{ pendingDeletes: number }>> => {
+  // Bootstraps first: the intent must not be the first value under the key (it would hide
+  // every other account's registrations).
+  await ctx.read();
   const now = ctx.now();
   await ctx.update((s) => {
     const a = s.accounts[account];
@@ -526,6 +646,10 @@ const onRecord = async (
   }
   const record = liveRecordOf(await ctx.records(), gw.api, account, a.sub);
   if (!record) {
+    await ctx.commit(account, epochOf(s, account), "enabled", (cur) => ({
+      ...cur,
+      attention: "repair",
+    }));
     return fail("needsRepair", { detail: "noRecord" });
   }
   return { account, s, gw, record };
@@ -541,10 +665,10 @@ export const bearer = async (
     return on;
   }
   try {
-    await call(ctx.client(neverSigner(on.account)), on.record.sub);
+    await call(ctx.client(neverSigner(on.account), on.gw), on.record.sub);
     return ok(undefined);
   } catch (e) {
-    return classifyError(e);
+    return flagRepair(ctx, on.account, epochOf(on.s, on.account), e);
   }
 };
 
@@ -582,19 +706,28 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
     }
     let settings: Settings;
     try {
-      settings = await ctx.client(signer).read(on.record.sub);
+      settings = await ctx.client(signer, on.gw).read(on.record.sub);
     } catch (e) {
-      return classifyError(e);
+      return flagRepair(ctx, account, epoch, e);
     }
     const done = await ctx.commit(account, epoch, "enabled", (cur) => {
       const gateway = managedOf(settings.preferences.categories);
       const keep = new Set(cur.pending?.fields ?? []);
       const desired: ManagedSettings = {
         categories:
-          keep.has("categories") && cur.desired ? cur.desired.categories : gateway.categories,
+          keep.has("categories") && cur.desired?.categories
+            ? cur.desired.categories
+            : gateway.categories,
         dm: keep.has("dm") && cur.desired ? cur.desired.dm : gateway.dm,
       };
-      return { ...cur, sub: settings.id, desired, applied: appliedOf(settings) };
+      return {
+        ...cur,
+        sub: settings.id,
+        desired,
+        applied: appliedOf(settings),
+        // A dead push endpoint: repair resubscribes and moves the subscription.
+        ...(settings.status === "gone" ? { attention: "repair" as const } : {}),
+      };
     });
     return done ? ok(pushSettingsOf(settings)) : fail("cancelled");
   });
@@ -641,7 +774,7 @@ export const withClient = async <T>(
         })),
     };
     try {
-      return ok(await fn(ctx.client(signer), low));
+      return ok(await fn(ctx.client(signer, gw), low));
     } catch (e) {
       return classifyError(e);
     }

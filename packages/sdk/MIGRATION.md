@@ -45,9 +45,9 @@ No IndexedDB schema change; records of 0.1.0 keep working.
   label and lists stay as the gateway has them) and PATCHes them onto an adopted subscription
   when they differ (one more NIP-98 signature; two if it was edited meanwhile). They are not
   carried when the adopted subscription's settings are newer: edited after its creation
-  (`generation` > 1), or from this device's own create whose response was lost. Preferences
-  the gateway refuses (`400 preference` / `too_many`) do not block the repair: the create is
-  retried without them. Each re-create is in `recreated` (`from`, `id`, `settings`,
+  (`generation` > 1), or this device's own create whose response was lost (same `create_id`).
+  Preferences the gateway refuses (`400 preference` / `too_many`) do not block the repair: the
+  create is retried without them (a second signed POST). Each re-create is in `recreated` (`from`, `id`, `settings`,
   `preferences: "applied" | "kept" | "none" | "failed"`, `wanted`, `error`). Records written
   before this release have no preferences (`"none"`): the gateway's settings are left as they
   are, so re-apply the user's preferences with `modify`. Records gain them on the next

@@ -269,19 +269,42 @@ describe("reconcile re-creates with the record's last known preferences", () => 
       gateway: API,
       to: TEST_PUBKEYS.alice,
       endpoint: E2,
-      createId: "lost",
+      createId: y.create_id as string,
       startedAt: gw.now,
     });
     const out = await client.reconcile({ subscription: input(E2).subscription });
     expect(out.recreated).toMatchObject([
       { from: x.sub, id: y.id, preferences: "kept", wanted: dmOnly },
     ]);
-    const posts = gw.seen.filter((s) => s.method === "POST" && s.path === "/v1/subscriptions");
-    expect(
-      (posts.at(-1)?.body as { preferences?: unknown } | undefined)?.preferences,
-    ).toBeUndefined();
     expect(gw.seen.some((s) => s.method === "PATCH")).toBe(false);
+    expect(gw.subs.get(y.id)?.settings.preferences.categories).not.toEqual(["dm"]);
   });
+
+  for (const holder of ["kept", "gone"] as const) {
+    it(`applies them after an earlier re-create failed (holder ${holder})`, async () => {
+      const { x, y } = await setup(dmOnly);
+      gw.overrides.push({
+        method: "POST",
+        path: /^\/v1\/subscriptions$/,
+        respond: fail(500, "internal"),
+      });
+      const first = await client.reconcile({ subscription: input(E2).subscription });
+      expect(first.failures).toMatchObject([{ id: x.sub, code: "endpoint_exists" }]);
+      if (holder === "gone") {
+        gw.subs.delete(y.id);
+      }
+      gw.overrides.push({
+        method: "PUT",
+        path: /\/endpoint$/,
+        respond: () =>
+          new Response(JSON.stringify({ error: "endpoint_exists", id: y.id }), { status: 409 }),
+      });
+      const out = await client.reconcile({ subscription: input(E2).subscription });
+      expect(out.recreated).toMatchObject([{ from: x.sub, preferences: "applied" }]);
+      const id = out.recreated[0]?.id as string;
+      expect(gw.subs.get(id)?.settings.preferences.categories).toEqual(["dm"]);
+    });
+  }
 
   it("keeps settings edited between the create and the PATCH (409 generation)", async () => {
     const { x, y } = await setup(dmOnly);

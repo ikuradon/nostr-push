@@ -151,8 +151,8 @@ export interface ReconcileRecreate {
    * - `"applied"`: they are on `id` (sent with the create, or PATCHed onto an adopted
    *   subscription);
    * - `"kept"`: not applied on purpose, `id`'s own settings are newer: it was edited after its
-   *   creation (`generation` > 1), or it comes from this device's own create whose response
-   *   was lost (a pending create for this endpoint);
+   *   creation (`generation` > 1), or it is this device's own create whose response was lost
+   *   (its `create_id` is the pending one for this endpoint);
    * - `"none"`: the record had none (written before records kept them), `id` keeps the
    *   gateway's settings;
    * - `"failed"`: they could not be applied (`error`), e.g. the gateway refused them (the
@@ -365,12 +365,14 @@ export class NostrPushClient {
    * `owner`: the account the create is bound to (reconcile passes the record's account);
    * otherwise the signer's account, resolved once. Every POST is refused before sending if
    * its NIP-98 event is signed by another account, so records, retirement and the token
-   * always belong to the account the gateway created for.
+   * always belong to the account the gateway created for. `patchLost: false` (reconcile)
+   * never PATCHes the differences onto a lost create: its settings are this device's newer ones.
    */
   async #create(
     input: CreateInput,
     opts: CallOptions,
     owner: string | undefined,
+    patchLost = true,
   ): Promise<CreateResult> {
     const meta = await this.metadata(false, opts);
     const api = await this.api(opts);
@@ -487,7 +489,7 @@ export class NostrPushClient {
       vapidPublicKey,
       preferences: settings.preferences,
     });
-    // Best effort from here on: a leftover pending `create_id` is harmless, and the selected
+    // Best effort from here on: a leftover pending `create_id` is only reused, and the selected
     // gateway was already written before the POST.
     try {
       await this.store.deleteValue(pendingKey);
@@ -532,7 +534,7 @@ export class NostrPushClient {
     }
 
     let patched = false;
-    if (res.status === 200) {
+    if (res.status === 200 && patchLost) {
       // Re-create: adopt stored settings; patch only our own lost, never-edited create.
       if (settings.create_id === createId && settings.generation === 1) {
         const diff = this.#diff(input, settings, meta);
@@ -1065,12 +1067,12 @@ export class NostrPushClient {
             );
             continue;
           }
-          // A pending create for this endpoint is this device's own later create whose
-          // response was lost: its settings are newer than the record's, so none are carried.
-          const lostCreate = await this.store.getValue<PendingCreate>(
+          // A pending create for this endpoint may be this device's own later create whose
+          // response was lost (or only a POST that failed): decided from the answer below.
+          const pending = await this.store.getValue<PendingCreate>(
             pendingCreateKey(r.gateway, r.to, opts.subscription.endpoint),
           );
-          const carry = lostCreate ? undefined : r.preferences;
+          const carry = r.preferences;
           const recreate = (preferences: Preferences | undefined) =>
             this.#create(
               {
@@ -1080,6 +1082,7 @@ export class NostrPushClient {
               },
               call,
               r.to,
+              false,
             );
           let created: CreateResult;
           let refused: unknown;
@@ -1107,7 +1110,16 @@ export class NostrPushClient {
             }
           }
           out.recreated.push(
-            await this.#carryPreferences(r, created, lostCreate !== undefined, refused, call),
+            await this.#carryPreferences(
+              r,
+              created,
+              // The gateway adopted the very create whose response was lost.
+              !created.created &&
+                pending !== undefined &&
+                created.settings.create_id === pending.createId,
+              refused,
+              call,
+            ),
           );
           continue;
         }
@@ -1151,10 +1163,6 @@ export class NostrPushClient {
     });
     if (refused !== undefined) {
       return failed(created.settings, refused);
-    }
-    const lost = created.incomplete.find((i) => i.stage === "settings");
-    if (lost) {
-      return failed(created.settings, lost.error);
     }
     try {
       const meta = await this.metadata(false, opts);

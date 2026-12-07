@@ -104,7 +104,17 @@ describe("other tabs before start() (nit)", () => {
 describe("createNostrPush returns the NostrPush API only (nit)", () => {
   it("no internal method or buffer is reachable", () => {
     const push = createNostrPush({ gateway: "https://push.example.com" });
-    for (const name of ["read", "commit", "update", "client", "boundSigner", "clicks", "lock"]) {
+    for (const name of [
+      "read",
+      "commit",
+      "update",
+      "client",
+      "boundSigner",
+      "fetcher",
+      "whenAccount",
+      "verifier",
+      "lock",
+    ]) {
       expect((push as unknown as Record<string, unknown>)[name]).toBeUndefined();
     }
     expect(Object.isFrozen(push)).toBe(true);

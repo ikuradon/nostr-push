@@ -1,5 +1,5 @@
 /** Foreground operations: enable, disable, edits, refresh, bearer calls, withClient (design §5.1). */
-import type { Nip07Signer, NostrEvent, Settings } from "@nostr-push/protocol";
+import type { Nip07Signer, NostrEvent, Relays, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -360,7 +360,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       dm: input.dm === undefined ? (a?.desired?.dm ?? false) : input.dm !== false,
     };
     const wire = wireOf(wanted, loaded, consent, false);
-    const client = ctx.client(signer, loaded);
+    const client = ctx.client(signer, loaded, account);
     let result: CreateResult;
     try {
       result = await client.create({
@@ -494,7 +494,7 @@ export const applyEdit = async (
   const consent = consentGateway !== undefined || consentFor(a, loaded.origin);
   let settings: Settings;
   try {
-    settings = await ctx.client(signer, loaded).modify(live.sub, (cur) => {
+    settings = await ctx.client(signer, loaded, account).modify(live.sub, (cur) => {
       const merged = mergeFields(cur, wanted, pendingFields);
       const wire = wireOf(merged, loaded, consent, cur.preferences.categories.includes("dm"));
       return categoryChange(cur, wire.categories);
@@ -531,7 +531,7 @@ const alreadyOn = async (
   subscription: PushSubscriptionJson,
   input: EnableInput,
 ): Promise<Outcome<PushSettings>> => {
-  const client = ctx.client(signer, gw);
+  const client = ctx.client(signer, gw, account);
   // Explicit input first: it is recorded (desired + pending (a)) before anything can fail.
   const change = enableEdit(input);
   let edited: Outcome<PushSettings | null> | undefined;
@@ -714,7 +714,7 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
     }
     let settings: Settings;
     try {
-      settings = await ctx.client(signer, on.gw).read(on.record.sub);
+      settings = await ctx.client(signer, on.gw, account).read(on.record.sub);
     } catch (e) {
       return flagRepair(ctx, account, epoch, e);
     }
@@ -765,24 +765,32 @@ export const withClient = async <T>(
       account,
       signer,
       commit: (next) =>
-        ctx.commit(account, epoch, "enabled", (cur) => ({
-          ...cur,
-          ...(next.sub !== undefined ? { sub: next.sub } : {}),
-          ...(next.applied !== undefined
-            ? {
-                applied: {
-                  categories: [...next.applied.categories],
-                  dm: next.applied.dm,
-                  id: next.applied.id,
-                  status: next.applied.status,
-                  expiresAt: next.applied.expiresAt,
-                },
-              }
-            : {}),
-        })),
+        ctx.commit(account, epoch, "enabled", (cur) => {
+          const a = next.applied;
+          // The relay sources approve tapped events: the given ones (a `Settings` from the
+          // gateway), else the stored ones while the subscription is the same.
+          const relays = a?.relays ?? (cur.applied?.id === a?.id ? cur.applied?.relays : undefined);
+          return {
+            ...cur,
+            ...(next.sub !== undefined ? { sub: next.sub } : {}),
+            ...(a !== undefined
+              ? {
+                  applied: {
+                    categories: [...a.categories],
+                    dm: a.dm,
+                    id: a.id,
+                    status: a.status,
+                    expiresAt: a.expiresAt,
+                    // A copy, as for categories (the app's object may be a reactive proxy).
+                    ...(relays ? { relays: JSON.parse(JSON.stringify(relays)) as Relays } : {}),
+                  },
+                }
+              : {}),
+          };
+        }),
     };
     try {
-      return ok(await fn(ctx.client(signer, gw), low));
+      return ok(await fn(ctx.client(signer, gw, account), low));
     } catch (e) {
       return classifyError(e);
     }

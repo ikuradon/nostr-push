@@ -16,6 +16,18 @@ describe("bundle size", () => {
     expect(result.status, result.stdout).toBe(0);
   });
 
+  it("manager-core bundles no curve code (design §17); manager brings the built-in verifier", () => {
+    const inputs = (entry: string) => {
+      const result = run("--inputs", entry);
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.split("\n").filter(Boolean);
+    };
+    const core = inputs("manager-core");
+    expect(core.some((i) => i.includes("/src/manager/core.ts"))).toBe(true);
+    expect(core.filter((i) => i.includes("/@noble/curves/"))).toEqual([]);
+    expect(inputs("manager").some((i) => i.includes("/@noble/curves/"))).toBe(true);
+  });
+
   it("fails for an entry over budget, without one, or unknown", () => {
     const dir = mkdtempSync(join(tmpdir(), "size-"));
     try {

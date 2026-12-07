@@ -13,7 +13,7 @@ import {
   MESSAGE_SYNC,
 } from "@nostr-push/sw/messages";
 import { IndexedDbRecordStore, type RecordStore, type RoutingRecord } from "@nostr-push/sw/store";
-import { bindSigner, neverSigner } from "../binding.ts";
+import { bindSignerWith, neverSigner } from "../binding.ts";
 import { NostrPushClient } from "../client.ts";
 import { SignerMismatchError } from "../errors.ts";
 import {
@@ -24,7 +24,10 @@ import {
   ok,
   safeSummary,
 } from "../outcome.ts";
+import { confirmAttachedRelays, type EventFetcher, nip11Fetch } from "../relays.ts";
 import { windowNostrSigner } from "../signer.ts";
+import type { Verifier } from "../verifier.ts";
+import { builtinFetcher, type WebSocketLike } from "../ws-fetcher.ts";
 import { type DmConsent, makeConsent } from "./consent.ts";
 import type { Ctx } from "./context.ts";
 import * as life from "./lifecycle.ts";
@@ -51,18 +54,22 @@ import {
   normalize,
   STATE_KEY,
 } from "./state.ts";
+import { coldTap, runTap, type TapCtx } from "./taps.ts";
 import type {
   EnableInput,
   GatewayInfo,
   LowLevelContext,
   ManagedSettings,
   NostrPush,
+  NostrPushCoreOptions,
   NostrPushOptions,
+  NotificationClick,
   PlatformSeams,
   PublicCategory,
   PushManagerLike,
   PushSettings,
   PushState,
+  RelaySource,
   SignerPresence,
   SignerPresenceState,
   UpkeepOptions,
@@ -72,8 +79,9 @@ import * as keep from "./upkeep.ts";
 const SW_READY_TIMEOUT_MS = 10_000;
 const PRESENCE_READY_TIMEOUT_MS = 10_000;
 const CHANNEL = "nostr-push";
-/** Click messages kept for the tap pipeline (oldest dropped first). */
+/** Clicks kept until the first handler (oldest dropped first). */
 const MAX_CLICKS = 32;
+const NIP11_TIMEOUT_MS = 5_000;
 
 const UNKNOWN_PRESENCE: SignerPresence = { state: () => "unknown" };
 
@@ -127,8 +135,20 @@ const frozen = (s: PushState): PushState => {
   return Object.freeze({ ...rest, lastOutcome });
 };
 
-export class Manager implements NostrPush, Ctx {
+const positive = (v: unknown, fallback: number, name: string): number => {
+  const n = v ?? fallback;
+  if (!(typeof n === "number" && n > 0)) {
+    throw new TypeError(`${name} must be a positive number`);
+  }
+  return n;
+};
+
+export class Manager implements NostrPush, Ctx, TapCtx {
   readonly platform: PlatformSeams;
+  /** Checks every signature the manager relies on (NIP-98 events, fetched events). */
+  readonly verifier: Verifier;
+  readonly relaySource: RelaySource | undefined;
+  readonly tapTimeouts: { account: number; relays: number; fetch: number };
   readonly defaultCategories: PublicCategory[] | undefined;
   readonly upkeepOptions: UpkeepOptions;
   readonly #opts: NostrPushOptions;
@@ -149,8 +169,15 @@ export class Manager implements NostrPush, Ctx {
   #snapshot: PushState;
   readonly #listeners = new Set<(s: PushState) => void>();
   readonly #syncHandlers = new Set<(e: { account: string }) => void>();
-  /** `nostr-push:click` messages for the tap pipeline (taps land in a later phase). */
-  readonly clicks: unknown[] = [];
+  readonly #clickHandlers = new Set<(c: NotificationClick) => void | Promise<void>>();
+  /** Clicks waiting for the first handler. */
+  readonly #clicks: NotificationClick[] = [];
+  readonly #life = new AbortController();
+  readonly #accountWaiters = new Set<() => void>();
+  #fetcher: EventFetcher | undefined;
+  #loading: Promise<unknown> | undefined;
+  /** The cold-tap fragment handled last (a second call does not take it again). */
+  #coldHref: string | undefined;
 
   #started: Promise<void> | undefined;
   #disposed = false;
@@ -160,14 +187,31 @@ export class Manager implements NostrPush, Ctx {
   #upkeepAgain = false;
   #lastUpkeepAt: number | undefined;
 
-  constructor(opts: NostrPushOptions) {
+  constructor(opts: NostrPushCoreOptions) {
+    if (typeof opts.verifier !== "function") {
+      throw new TypeError(
+        "the manager needs a verifier (e.g. verifyEvent from @nostr-push/sdk/verify)",
+      );
+    }
+    this.verifier = opts.verifier;
     if (opts.store && typeof opts.store.updateValue !== "function") {
       throw new TypeError("the manager needs a RecordStore with updateValue");
     }
-    const ms = opts.signTimeoutMs ?? 120_000;
-    if (!(typeof ms === "number" && ms > 0)) {
-      throw new TypeError("signTimeoutMs must be a positive number");
+    const ms = positive(opts.signTimeoutMs, 120_000, "signTimeoutMs");
+    const t = opts.tapTimeouts ?? {};
+    this.tapTimeouts = {
+      account: positive(t.account, 10_000, "tapTimeouts.account"),
+      relays: positive(t.relays, 8_000, "tapTimeouts.relays"),
+      fetch: positive(t.fetch, 8_000, "tapTimeouts.fetch"),
+    };
+    if (
+      opts.relays !== undefined &&
+      !Array.isArray(opts.relays) &&
+      typeof opts.relays !== "function"
+    ) {
+      throw new TypeError("relays must be an array of relay URLs or a function");
     }
+    this.relaySource = opts.relays;
     if (opts.defaultCategories !== undefined) {
       checkCategories(opts.defaultCategories);
     }
@@ -299,12 +343,36 @@ export class Manager implements NostrPush, Ctx {
     }
   }
 
+  /**
+   * Selects `gw`; the first time, starts the NIP-11 back-link check of its attached relays
+   * (`info.attachedRelays` lists the confirmed ones once it ends).
+   */
+  #select(gw: LoadedGateway): void {
+    this.#gw = gw;
+    if (!gw.attached) {
+      const listed = gw.meta.attached_relays;
+      gw.attached = confirmAttachedRelays(
+        gw.origin,
+        Array.isArray(listed) ? listed : [],
+        nip11Fetch(this.platform.fetch, NIP11_TIMEOUT_MS),
+      ).catch(() => []);
+      void gw.attached.then((attachedRelays) => {
+        if (attachedRelays.length > 0) {
+          gw.info = { ...gw.info, attachedRelays };
+          if (this.#gw === gw) {
+            this.#emit();
+          }
+        }
+      });
+    }
+    this.#emit();
+  }
+
   async loadGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
     const gw = await this.#fetchGateway(origin);
     // Never replaces another loaded gateway (only `setGateway` does).
     if (!("ok" in gw) && (!this.#gw || this.#gw.origin === gw.origin)) {
-      this.#gw = gw;
-      this.#emit();
+      this.#select(gw);
     }
     return gw;
   }
@@ -339,26 +407,35 @@ export class Manager implements NostrPush, Ctx {
     return this.#pm;
   }
 
-  /** Requests of `gw`'s operation clients get its loaded metadata without another round trip. */
-  #opFetch(gw: LoadedGateway): typeof fetch {
-    const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
-    return (input, init) =>
-      (init?.method ?? "GET") === "GET" && String(input) === wellKnown
-        ? Promise.resolve(
-            new Response(JSON.stringify(gw.meta), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
-          )
-        : this.platform.fetch(input, init);
+  /** Throws `SignerMismatchError` unless `account` is the active account. */
+  #active(account: string): void {
+    if (this.#account !== account) {
+      throw new SignerMismatchError(account, this.#account ?? "");
+    }
   }
 
-  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient {
+  /**
+   * Requests of `gw`'s operation clients get its loaded metadata without another round trip.
+   * With `account`, nothing is sent once another account is active (design §4).
+   */
+  #opFetch(gw: LoadedGateway, account?: string): typeof fetch {
+    const wellKnown = `${gw.origin}${WELL_KNOWN_PATH}`;
+    return async (input, init) => {
+      if (account !== undefined) {
+        this.#active(account);
+      }
+      return (init?.method ?? "GET") === "GET" && String(input) === wellKnown
+        ? new Response(JSON.stringify(gw.meta))
+        : this.platform.fetch(input, init);
+    };
+  }
+
+  client(signer: Nip07Signer, gw: LoadedGateway, account?: string): NostrPushClient {
     return new NostrPushClient({
       gateway: gw.origin,
       store: this.store(),
       signer,
-      fetch: this.#opFetch(gw),
+      fetch: this.#opFetch(gw, account),
       now: () => Math.floor(this.now() / 1000),
     });
   }
@@ -402,7 +479,16 @@ export class Manager implements NostrPush, Ctx {
 
   boundSigner(account: string): Nip07Signer | undefined {
     const raw = this.#rawSigner(account);
-    return raw ? bindSigner(this.#timed(raw), account, () => this.#account) : undefined;
+    return raw
+      ? bindSignerWith(
+          this.#timed(raw),
+          account,
+          () => this.#account,
+          (e) =>
+            // Bounded like the signer: a hanging verifier cannot hold the lock.
+            withTimeout(Promise.resolve(this.verifier(e)), this.#signTimeoutMs, "verify"),
+        )
+      : undefined;
   }
 
   opSigner(account: string): Nip07Signer | undefined {
@@ -412,9 +498,7 @@ export class Manager implements NostrPush, Ctx {
     }
     return {
       getPublicKey: async () => {
-        if (this.#account !== account) {
-          throw new SignerMismatchError(account, this.#account ?? "");
-        }
+        this.#active(account);
         return account;
       },
       signEvent: (t) => bound.signEvent(t),
@@ -596,6 +680,9 @@ export class Manager implements NostrPush, Ctx {
     }
     this.#account = next;
     this.#emit();
+    for (const w of [...this.#accountWaiters]) {
+      w();
+    }
     if (this.#started && typeof next === "string") {
       // Not awaited: the upkeep may wait for the lock behind a user's operation.
       void this.#upkeep();
@@ -644,8 +731,7 @@ export class Manager implements NostrPush, Ctx {
       if (gatewayInUse(this.#records, gw.api)) {
         return life.gatewayInUseOutcome();
       }
-      this.#gw = gw;
-      this.#emit();
+      this.#select(gw);
       await this.#settlePresence();
       if (opts.verifyAccount) {
         const account = this.#account;
@@ -695,6 +781,13 @@ export class Manager implements NostrPush, Ctx {
   async #start(): Promise<void> {
     this.#listen();
     void this.#settlePresence();
+    if (this.#opts.listen?.coldTap !== false) {
+      void this.handleColdTap().catch(() => false);
+    }
+    let loaded: () => void = () => {};
+    this.#loading = new Promise<void>((r) => {
+      loaded = r;
+    });
     try {
       await this.read();
       const configured =
@@ -714,6 +807,7 @@ export class Manager implements NostrPush, Ctx {
     } catch {
       // Upkeep below and later triggers retry.
     }
+    loaded();
     await this.#upkeep();
   }
 
@@ -903,22 +997,142 @@ export class Manager implements NostrPush, Ctx {
     }
     const type = (data as { type: string }).type;
     if (type === MESSAGE_CLICK) {
-      this.clicks.push(data);
-      if (this.clicks.length > MAX_CLICKS) {
-        this.clicks.shift();
-      }
+      const routing = (data as { notification?: unknown }).notification;
+      void this.#deliver(
+        runTap(this, typeof routing === "object" && routing !== null ? routing : {}, "warm"),
+      );
     } else if (type === MESSAGE_ENDPOINT_CHANGED) {
       await this.#upkeep();
     } else if (type === MESSAGE_SYNC) {
       const to = (data as { to?: unknown }).to;
       if (typeof to === "string") {
-        this.#sync(to);
+        this.sync(to);
       }
     }
     return true;
   }
 
-  #sync(account: string): void {
+  // ---- taps ----
+
+  get signal(): AbortSignal {
+    return this.#life.signal;
+  }
+
+  fetcher(): EventFetcher {
+    this.#fetcher ??=
+      this.#opts.fetcher ??
+      builtinFetcher({
+        // Per relay well under the fetch budget: silent relays cannot hold back the rest.
+        timeoutMs: this.tapTimeouts.fetch / 2,
+        // Without a WebSocket the call throws and the relay is skipped.
+        webSocket: (url) => (this.platform.webSocket as (url: string) => WebSocketLike)(url),
+      });
+    return this.#fetcher;
+  }
+
+  async loaded(): Promise<LoadedGateway | undefined> {
+    await this.#loading;
+    return this.#gw;
+  }
+
+  whenAccount(account: string, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.#accountWaiters.delete(check);
+        resolve();
+      };
+      const check = () => {
+        if (this.#account === account || this.#disposed) {
+          done();
+        }
+      };
+      const timer = setTimeout(done, ms);
+      this.#accountWaiters.add(check);
+      check();
+    });
+  }
+
+  async #deliver(pending: Promise<NotificationClick>): Promise<void> {
+    let click: NotificationClick;
+    try {
+      click = await pending;
+    } catch {
+      return;
+    }
+    if (this.#disposed) {
+      return;
+    }
+    this.#clicks.push(click);
+    if (this.#clicks.length > MAX_CLICKS) {
+      this.#clicks.shift();
+    }
+    this.#flush();
+  }
+
+  /**
+   * Delivers the waiting clicks, one at a time, to the handlers registered at that moment: a
+   * handler that unsubscribes on its first click leaves the rest waiting for the next one.
+   * (`dispose()` clears the handlers, so nothing is delivered after it.)
+   */
+  #flush(): void {
+    while (this.#clicks.length > 0 && this.#clickHandlers.size > 0) {
+      const click = this.#clicks.shift() as NotificationClick;
+      // Computed at delivery: the active account may have changed while it waited.
+      const c = {
+        ...click,
+        forActiveAccount: click.account !== null && click.account === this.#account,
+      };
+      for (const h of [...this.#clickHandlers]) {
+        try {
+          void Promise.resolve(h(c)).catch(() => undefined);
+        } catch {
+          // A handler's error is its own.
+        }
+      }
+    }
+  }
+
+  onNotificationClick(handler: (click: NotificationClick) => void | Promise<void>): () => void {
+    this.#alive();
+    if (typeof handler !== "function") {
+      throw new TypeError("onNotificationClick takes a function");
+    }
+    this.#clickHandlers.add(handler);
+    // Later, to whichever handlers are registered then (subscribe, unsubscribe, subscribe).
+    queueMicrotask(() => this.#flush());
+    return () => {
+      this.#clickHandlers.delete(handler);
+    };
+  }
+
+  async handleColdTap(): Promise<boolean> {
+    this.#alive();
+    const href = this.platform.location?.href;
+    if (!href || href === this.#coldHref) {
+      return false;
+    }
+    this.#coldHref = href;
+    const clear =
+      this.#opts.clearTapFragment ??
+      ((url: URL) => {
+        const h = this.platform.history;
+        h?.replaceState(h.state, "", url.href);
+      });
+    let pending: { click: Promise<NotificationClick> } | undefined;
+    try {
+      pending = await coldTap(this, href, clear);
+    } catch {
+      return false;
+    }
+    if (!pending) {
+      return false;
+    }
+    void this.#deliver(pending.click);
+    return true;
+  }
+
+  sync(account: string): void {
     for (const h of [...this.#syncHandlers]) {
       try {
         h({ account });
@@ -1024,6 +1238,7 @@ export class Manager implements NostrPush, Ctx {
       return;
     }
     this.#disposed = true;
+    this.#life.abort();
     for (const c of this.#cleanups.splice(0)) {
       try {
         c();
@@ -1039,6 +1254,11 @@ export class Manager implements NostrPush, Ctx {
     this.#channel = undefined;
     this.#listeners.clear();
     this.#syncHandlers.clear();
+    this.#clickHandlers.clear();
+    this.#clicks.length = 0;
+    for (const w of [...this.#accountWaiters]) {
+      w();
+    }
   }
 }
 
@@ -1065,6 +1285,8 @@ export const facade = (m: Manager): NostrPush => {
     repair: () => m.repair(),
     sendTest: () => m.sendTest(),
     on: (event, handler) => m.on(event, handler),
+    onNotificationClick: (handler) => m.onNotificationClick(handler),
+    handleColdTap: () => m.handleColdTap(),
     withClient: (fn) => m.withClient(fn),
     dispose: () => m.dispose(),
   };

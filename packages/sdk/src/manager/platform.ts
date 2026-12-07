@@ -1,4 +1,5 @@
 /** Browser seams with lazy global defaults: importing (and constructing) never touches a global. */
+import type { WebSocketLike } from "../ws-fetcher.ts";
 import type { PlatformSeams, PushState } from "./types.ts";
 
 interface Globals {
@@ -17,6 +18,9 @@ interface Globals {
   ) => ReturnType<NonNullable<PlatformSeams["broadcastChannel"]>>;
   document?: PlatformSeams["document"];
   window?: PlatformSeams["window"];
+  location?: PlatformSeams["location"];
+  history?: PlatformSeams["history"];
+  WebSocket?: new (url: string) => WebSocketLike;
   fetch?: typeof fetch;
 }
 
@@ -46,6 +50,12 @@ const DEFAULTS: { [K in keyof PlatformSeams]: () => PlatformSeams[K] } = {
   },
   document: () => g().document,
   window: () => g().window,
+  location: () => g().location,
+  history: () => g().history,
+  webSocket: () => {
+    const WS = g().WebSocket;
+    return WS ? (url: string) => new WS(url) : undefined;
+  },
   fetch: () => (input, init) => {
     const f = g().fetch;
     if (!f) {

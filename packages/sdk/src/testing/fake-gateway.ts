@@ -54,6 +54,8 @@ export class FakeGateway {
   overrides: { method: string; path: RegExp; respond: () => Response; process?: boolean }[] = [];
   maxBodyBytes = 524288;
   denied = new Set<string>();
+  /** Requests to other origins (e.g. a relay's NIP-11 document); default 404, never recorded. */
+  elsewhere: typeof fetch = async () => new Response(null, { status: 404 });
 
   constructor(origin = "https://push.example.com", meta: Partial<GatewayMetadata> = {}) {
     this.origin = origin;
@@ -152,6 +154,9 @@ export class FakeGateway {
 
   fetch: typeof fetch = async (input, init) => {
     const url = String(input);
+    if (new URL(url).origin !== this.origin) {
+      return this.elsewhere(input, init);
+    }
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? init.body : undefined;
     const headers = new Headers(init?.headers);
@@ -280,6 +285,12 @@ export class FakeGateway {
         }
         if (parsed.label !== undefined) {
           sub.settings.label = parsed.label;
+        }
+        if (parsed.relays) {
+          sub.settings.relays = offeredRelays(
+            fillRelays(parsed.relays),
+            unsupportedSources(parsed.relays, this.meta),
+          );
         }
         sub.settings.generation++;
         return this.#json(200, sub.settings);

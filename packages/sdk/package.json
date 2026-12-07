@@ -16,10 +16,20 @@
       "types": "./dist/manager/index.d.ts",
       "default": "./dist/manager/index.js"
     },
+    "./manager/core": {
+      "@nostr-push/source": "./src/manager/core-index.ts",
+      "types": "./dist/manager/core-index.d.ts",
+      "default": "./dist/manager/core-index.js"
+    },
     "./ndk": {
       "@nostr-push/source": "./src/adapters/ndk.ts",
       "types": "./dist/adapters/ndk.d.ts",
       "default": "./dist/adapters/ndk.js"
+    },
+    "./nostr-login": {
+      "@nostr-push/source": "./src/adapters/nostr-login.ts",
+      "types": "./dist/adapters/nostr-login.d.ts",
+      "default": "./dist/adapters/nostr-login.js"
     },
     "./nostr-tools": {
       "@nostr-push/source": "./src/adapters/nostr-tools.ts",
@@ -30,6 +40,11 @@
       "@nostr-push/source": "./src/adapters/rx-nostr.ts",
       "types": "./dist/adapters/rx-nostr.d.ts",
       "default": "./dist/adapters/rx-nostr.js"
+    },
+    "./verify": {
+      "@nostr-push/source": "./src/verify.ts",
+      "types": "./dist/verify.d.ts",
+      "default": "./dist/verify.js"
     }
   },
   "files": [

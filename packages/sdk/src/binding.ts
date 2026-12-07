@@ -1,6 +1,7 @@
 /** Signers bound to one account, for operations that must not act for any other. */
 import { type Nip07Signer, type NostrEvent, verifyEvent } from "@nostr-push/protocol";
 import { NeedsSignerError, SignerMismatchError, SignerUnavailableError } from "./errors.ts";
+import { checkEvent, type Verifier } from "./verifier.ts";
 
 /**
  * A signer for start-up upkeep: it answers `getPublicKey` with the known `account` but never
@@ -45,14 +46,25 @@ const plainEvent = (e: NostrEvent): NostrEvent => ({
 /**
  * `signer` bound to `account`: `getPublicKey` must answer `account`, and every signed event
  * must be a valid event (id and signature) of `account`, else `SignerMismatchError`. With
- * `activeAccount` (the account logged in now), it must still be `account` before and after
- * signing. Errors of the signer itself become `SignerUnavailableError`. `nip44` has only
- * `encrypt`, and only if `signer` has it.
+ * `activeAccount` (the account logged in now), it must still be `account` before signing,
+ * after signing and after the (possibly asynchronous) verification. Errors of the signer
+ * itself become `SignerUnavailableError`. `nip44` has only `encrypt`, and only if `signer`
+ * has it. `opts.verify` replaces the built-in signature check (design §17); the id is still
+ * recomputed by the SDK.
  */
 export const bindSigner = (
   signer: Nip07Signer,
   account: string,
   activeAccount?: () => string | null | undefined,
+  opts: { verify?: Verifier } = {},
+): Nip07Signer => bindSignerWith(signer, account, activeAccount, opts.verify ?? verifyEvent);
+
+/** `bindSigner` with a required verifier; uses no curve code itself. */
+export const bindSignerWith = (
+  signer: Nip07Signer,
+  account: string,
+  activeAccount: (() => string | null | undefined) | undefined,
+  verify: Verifier,
 ): Nip07Signer => {
   const checkActive = (): void => {
     if (!activeAccount) {
@@ -84,9 +96,11 @@ export const bindSigner = (
       checkActive();
       // Verify and return a plain copy: the signer's object could change after the check.
       const event = signed ? plainEvent(signed) : undefined;
-      if (event?.pubkey !== account || !verifyEvent(event)) {
+      if (event?.pubkey !== account || !(await checkEvent(verify, event))) {
         throw new SignerMismatchError(account, event?.pubkey ?? "");
       }
+      // The verifier may be asynchronous: the account can have changed meanwhile.
+      checkActive();
       return event;
     },
     ...(nip44

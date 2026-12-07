@@ -34,6 +34,10 @@ describe("callback URL form", () => {
   }
 });
 
+it("isCallbackUrl refuses userinfo (local policy)", () => {
+  expect(isCallbackUrl("https://u:p@push.example.com/v1/9a/x")).toBe(false);
+});
+
 describe("answerChallenge", () => {
   for (const [kind, vectors] of [
     ["portable", challengeVectors],

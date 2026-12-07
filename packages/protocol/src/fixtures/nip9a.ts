@@ -74,7 +74,6 @@ export const callbackVectors: {
   { name: "empty query", callback: `${challengeCallback}?`, valid: false },
   { name: "fragment", callback: `${challengeCallback}#x`, valid: false },
   { name: "plain http", callback: `http://push.example.com/v1/9a/${SECRET}`, valid: false },
-  { name: "userinfo", callback: `https://u:p@push.example.com/v1/9a/${SECRET}`, valid: false },
   { name: "not absolute", callback: `/v1/9a/${SECRET}`, valid: false },
 ];
 

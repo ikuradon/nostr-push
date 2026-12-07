@@ -58,7 +58,8 @@ export const answerChallenge = (query: string): ChallengeAnswer => {
 
 /**
  * Whether `url` has the form NIP-WP requires of an issued callback URL: absolute `https`, a host,
- * no userinfo, no query and no fragment, so a relay can append `?challenge=<c>` unambiguously.
+ * no query and no fragment, so a relay can append `?challenge=<c>` unambiguously. Userinfo is
+ * also refused (local policy, not a NIP-WP rule).
  */
 export const isCallbackUrl = (url: string): boolean => {
   if (url.includes("?") || url.includes("#")) {

@@ -201,7 +201,8 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     The gateway (callback ingest, stage 2) compares it with the callback's relay after
     normalising both (NIP-WP "Relay URLs"); relays are not required to send that exact form.
 34. **Fields not relied on.** NIP-WP makes `include_event` a SHOULD (a MUST only for DM or
-    AUTH-gated filters); the reference client always sends it, and a missing `event` falls back
-    to refetch or `callback-degraded`. NIP-9A has no expiry and asks clients to re-sync
-    periodically (relays may also drop subscriptions at their discretion); the weekly re-send
-    is the reference client's default, not a rule.
+    AUTH-gated filters); the reference client will always send it once it publishes
+    `kind:30390` (stage 2), and a missing `event` falls back to refetch or `callback-degraded`.
+    NIP-9A has no expiry and asks clients to re-sync periodically (relays may also drop
+    subscriptions at their discretion); the planned weekly re-send is a reference default, not
+    a rule.

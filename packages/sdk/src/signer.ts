@@ -26,3 +26,19 @@ export const windowNostrSigner = (): Nip07Signer => {
     },
   };
 };
+
+/**
+ * Whether a NIP-07 signer is present at `window.nostr`, without calling it: `getPublicKey`
+ * may open a login UI (for example nostr-login). Bearer operations (`renew`, `remove`,
+ * `updateLists`, `activate`, `test`, `suppress`, `rotateToken`, `diagnostics`, bearer
+ * `replaceEndpoint`) never touch the signer, so they need no such check.
+ */
+export const hasWindowNostr = (): boolean => {
+  const g = globalThis as unknown as { nostr?: unknown; window?: { nostr?: unknown } };
+  const n = g.window?.nostr ?? g.nostr;
+  return (
+    typeof n === "object" &&
+    n !== null &&
+    typeof (n as { getPublicKey?: unknown }).getPublicKey === "function"
+  );
+};

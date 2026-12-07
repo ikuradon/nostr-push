@@ -31,16 +31,34 @@ Behaviour:
   `to` and event id (or push type). The current subscription is also renewed at most once a
   day from push traffic.
 - **notificationclick**: posts `{type: "nostr-push:click", notification}` to the focused (or
-  visible, or first) open window and focuses it. Otherwise it opens `/#nostr-push-tap=<id>`
+  visible, or first) open window, focuses it, then deletes the stored tap record (the
+  message carries the full routing). Otherwise it opens `/#nostr-push-tap=<id>`
   (configurable): the full routing (gateway, `sub`, `to`, `id`, `kind`, `category`) is kept
   in IndexedDB under that opaque id, written before the notification is shown (if that
   bounded write fails, the notification carries no tap id and a cold tap just opens the
   app), pruned after 7 days, read with the SDK's `takeNotificationTap`, and the
   fetched event is checked with `checkTappedEvent`. Nothing identifying is put in the URL.
-- **pushsubscriptionchange**: bearer `PUT /endpoint` for every current record; failures
-  (origin change needing NIP-98, `404`, network) set `endpointNeedsUpdate` for the page.
+- **pushsubscriptionchange**: bearer `PUT /endpoint` for every current record, newest first,
+  storing the new endpoint and VAPID key on success; failures (origin change needing NIP-98,
+  `404`, network) set `endpointNeedsUpdate` for the page. On `409 endpoint_exists` the record
+  is deleted with its own token (retired if that fails) only when this device holds a current
+  record of the other subscription and that one takes the new endpoint with its own token
+  (bearer `PUT` answered `200`); otherwise it is kept with `endpointNeedsUpdate`.
   Record writes are conditional (one IndexedDB transaction, only if the record still has the
   token used), so a concurrent token rotation or retirement is never undone.
 
 Options: `store`, `fetch`, `texts`, `icon`, `badge`, `clickUrl`, `renewIntervalSeconds`,
 `storeTimeoutMs`, `networkTimeoutMs`, `onError`.
+
+`texts` are plain strings, so they can be loaded from JSON. `wakeBody` is used for a wake push
+with no count or a count of 1, `wakeBodyCount` (`{count}` is replaced) above 1; overriding
+`wakeBody` alone uses it for every count. A function `wakeBody(count)` still works.
+
+```js
+// push-texts.ja.json: {"wakeTitle": "新しい通知", "wakeBody": "アプリを開いてください", "wakeBodyCount": "新着 {count} 件"}
+import texts from "./push-texts.ja.json" with { type: "json" };
+installNostrPush(self, { texts });
+```
+
+`installNostrPush(self)` type-checks against lib `webworker`'s `ServiceWorkerGlobalScope`
+without a cast.

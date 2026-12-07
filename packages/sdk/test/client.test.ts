@@ -220,11 +220,13 @@ describe("other operations", () => {
     expect(gw.seen.slice(-2).map((s) => s.auth)).toEqual(["bearer", "nip98"]);
   });
 
-  it("deletes with the bearer token and treats a repeat 404 as done", async () => {
+  it("deletes with the bearer token; a repeat (NIP-98) 404 rejects", async () => {
     const { settings } = await client.create(input());
-    await client.remove(settings.id);
+    expect(await client.remove(settings.id)).toBe("deleted");
+    expect(gw.seen.at(-1)).toMatchObject({ method: "DELETE", auth: "bearer" });
     expect(await client.record(settings.id)).toBeUndefined();
-    await client.remove(settings.id);
+    // No local record: NIP-98, whose 404 cannot tell "already gone" from "not this account's".
+    await expect(client.remove(settings.id)).rejects.toMatchObject({ status: 404 });
     expect(gw.seen.at(-1)).toMatchObject({ method: "DELETE", auth: "nip98" });
   });
 

@@ -169,7 +169,13 @@ describe("reconcile", () => {
         keys: { p256dh: "BAAA", auth: "AAAA" },
       },
     });
-    expect(out).toEqual({ renewed: [settings.id], repaired: [settings.id], failed: [] });
+    expect(out).toEqual({
+      renewed: [settings.id],
+      repaired: [settings.id],
+      failed: [],
+      failures: [],
+      removed: [],
+    });
     expect((await c.record(settings.id))?.endpointNeedsUpdate).toBe(false);
   });
 

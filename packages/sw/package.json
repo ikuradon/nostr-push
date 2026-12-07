@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "build": "node build.mjs && tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json"
   },
   "devDependencies": {
     "@nostr-push/protocol": "workspace:*",

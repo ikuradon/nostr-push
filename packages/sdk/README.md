@@ -1,0 +1,42 @@
+# @nostr-push/sdk
+
+Library-agnostic client SDK for [NIP-WP](../../spec/NIP-WP.md) push gateways. No Nostr
+library dependency: it needs a NIP-07-shaped signer (`getPublicKey`, `signEvent`, optional
+`nip44.encrypt`), defaulting to `window.nostr`.
+
+```ts
+import { IndexedDbRecordStore, NostrPushClient, subscribeWithKey } from "@nostr-push/sdk";
+
+const client = new NostrPushClient({ gateway: "https://push.example.com", store: new IndexedDbRecordStore() });
+const meta = await client.metadata(true); // re-read on start
+const registration = await navigator.serviceWorker.ready;
+const { subscription } = await subscribeWithKey(registration.pushManager, meta.vapid_public_key);
+const { settings } = await client.create({ subscription, preferences: { categories: ["reply", "mention"] } });
+```
+
+Adapters (separate entry points, optional peer dependencies):
+
+| Library | Import |
+| --- | --- |
+| NDK | `import { ndkSigner } from "@nostr-push/sdk/ndk"` — `ndkSigner(ndk.signer)` |
+| nostr-tools | `import { nostrToolsSigner } from "@nostr-push/sdk/nostr-tools"` — `nostrToolsSigner(secretKey)` |
+| rx-nostr | `import { rxNostrSigner } from "@nostr-push/sdk/rx-nostr"` — `rxNostrSigner(seckeySigner(sk))` |
+
+What the client implements:
+
+- Create / re-create: `create_id` persisted before sending and reused for a retried create;
+  on `200` the stored settings are adopted, and differences are PATCHed automatically only
+  when the returned `create_id` is the one sent and `generation` is `1` (`409` → adopt).
+  `413` → retry without `lists`, then bearer `POST /lists` per list. `401` → re-sign once.
+- `change` (PATCH with `generation`), `modify` (read, merge, retry on `409 generation`),
+  `list`, `read`, `remove`, `renew` (never for a retired record), `replaceEndpoint`
+  (bearer, NIP-98 on `origin_change_requires_nip98`), `updateLists`, `activate`, `test`,
+  `suppress`, `rotateToken`, `diagnostics`, `resumePendingActivations`.
+- Routing records `(gateway api, sub, to) → token, retired` in a `RecordStore`
+  (`IndexedDbRecordStore` is shared with the Service Worker; `MemoryRecordStore` for tests).
+- `switchGateway`: uncoordinated switch per GUIDE §5 (metadata/version, access probe and
+  losses confirmed before the endpoint is released, new endpoint, creates with the client's
+  own settings and lists, retire + best-effort bearer DELETE at the old gateway;
+  `retryRetiredDeletes` on later starts). NIP-9A republishing (step 5) arrives with stage 2.
+
+Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script.

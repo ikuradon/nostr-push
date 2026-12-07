@@ -1,0 +1,37 @@
+{
+  "name": "@nostr-push/sw",
+  "version": "0.1.0",
+  "description": "Dependency-free Service Worker module for NIP-WP push notifications (ESM and importScripts)",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": [
+    "./dist/nostr-push-sw.js",
+    "./src/iife.ts"
+  ],
+  "exports": {
+    ".": {
+      "@nostr-push/source": "./src/index.ts",
+      "types": "./dist/types/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./store": {
+      "@nostr-push/source": "./src/store.ts",
+      "types": "./dist/types/store.d.ts",
+      "default": "./dist/store.js"
+    },
+    "./nostr-push-sw.js": "./dist/nostr-push-sw.js"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "node build.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@nostr-push/protocol": "workspace:*",
+    "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.9"
+  }
+}

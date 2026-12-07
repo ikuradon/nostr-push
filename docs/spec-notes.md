@@ -24,3 +24,20 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 6. **GUIDE §3 vector.** The bridge_proof vector is now checked by a second implementation
    (`@noble/curves` BIP-340 with all-zero auxiliary randomness): the serialised array, its
    SHA-256 and the signature all match the published values.
+
+## SDK and Service Worker (`packages/sdk`, `packages/sw`)
+
+7. **Gateway of the receiving endpoint.** A Service Worker cannot tell which endpoint a push
+   arrived on. Following GUIDE §5 ("a web origin has one endpoint, so its gateway is the
+   selected one"), the worker routes by the selected gateway stored by the SDK.
+8. **"Current subscription" for `expiring`.** The worker treats every non-retired record of
+   the selected gateway as the current subscription of its account.
+9. **`pushsubscriptionchange` across origins.** A worker holds no signer, so an endpoint
+   replacement that changes origin (`401 origin_change_requires_nip98`), a `404`, or a
+   network failure is flagged on the record for the page to finish with NIP-98 in the
+   foreground (re-creation is foreground-only per the NIP).
+10. **Generic text for an unmatched activation push.** The NIP keeps early activation codes
+    "with its `sub` and `to`"; the worker shows generic text and stores the code under
+    (selected gateway, `sub`, `to`) until the create returns (dropped after 10 minutes).
+11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is out of scope until
+    stage 2 (NIP-9A ingest); `switchGateway` performs the other steps.

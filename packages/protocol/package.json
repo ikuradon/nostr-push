@@ -11,6 +11,11 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./light": {
+      "@nostr-push/source": "./src/light.ts",
+      "types": "./dist/light.d.ts",
+      "default": "./dist/light.js"
+    },
     "./webpush": {
       "@nostr-push/source": "./src/webpush/index.ts",
       "types": "./dist/webpush/index.d.ts",

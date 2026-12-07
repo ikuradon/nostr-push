@@ -1,5 +1,5 @@
 /** Public types of the managed API (`@nostr-push/sdk/manager`). */
-import type { Category, Nip07Signer, NostrEvent, Settings } from "@nostr-push/protocol";
+import type { Category, Nip07Signer, NostrEvent, Relays, Settings } from "@nostr-push/protocol";
 import type { RecordStore } from "@nostr-push/sw/store";
 import type { NostrPushClient } from "../client.ts";
 import type { FailOutcome, Outcome } from "../outcome.ts";
@@ -94,8 +94,10 @@ export interface LowLevelContext {
   /**
    * Stores `sub` and/or `applied` for the account, only if it was not disabled since `withClient`
    * started (and is still enabled). Never changes `enabled`, the epoch or the DM consent.
+   * Pass the gateway's `Settings` to keep the relay sources current (tapped events are approved
+   * from them); without `relays` the stored ones are kept for the same subscription.
    */
-  commit(next: { sub?: string; applied?: PushSettings }): Promise<boolean>;
+  commit(next: { sub?: string; applied?: PushSettings & { relays?: Relays } }): Promise<boolean>;
 }
 
 /** The push manager of the Service Worker registration (as `subscribeWithKey` takes it). */
@@ -287,12 +289,17 @@ export interface NostrPush {
 
   /** Prompt-free upkeep and listeners; idempotent. */
   start(): Promise<void>;
-  /** Forward a Service Worker message (with `listen.serviceWorkerMessages: false`); `true` if it was nostr-push's. */
+  /**
+   * Forward a Service Worker message (with `listen.serviceWorkerMessages: false`); `true` if it
+   * was nostr-push's. Call after `start()`: before it no gateway is loaded, and a click's
+   * default relay sources have no lookup relays (`noRelays`).
+   */
   handleMessage(data: unknown): Promise<boolean>;
   /**
    * Handles the cold-tap fragment of `location` now (with `listen.coldTap: false`, once the
    * router is ready): the fragment is removed first, then the stored tap is taken. `true` if
-   * there was a tap; its click is delivered to `onNotificationClick` handlers.
+   * there was a tap; its click is delivered to `onNotificationClick` handlers. Call after
+   * `start()` (see `handleMessage`).
    */
   handleColdTap(): Promise<boolean>;
   /** Call from a user gesture. */

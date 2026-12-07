@@ -30,6 +30,8 @@ export interface RelayCtx {
   fetcher(): EventFetcher;
   /** Checks the signature of every fetched event (after the SDK's own checks). */
   readonly verifier: Verifier;
+  /** Aborted by `dispose()`: nothing is fetched or opened afterwards. */
+  readonly signal: AbortSignal;
   /** The loaded gateway, after a load that is in flight. */
   loaded(): Promise<LoadedGateway | undefined>;
   read(): Promise<ManagerState>;
@@ -37,47 +39,14 @@ export interface RelayCtx {
 }
 
 /**
- * The account's NIP-65 read relays: the cache when younger than 24 h, else the newest
- * verified `kind:10002` from `lookup` (a cached list is kept when nothing newer is found).
- */
-export const readRelaysOf = async (
-  ctx: RelayCtx,
-  account: string,
-  lookup: readonly string[],
-  timeoutMs: number,
-): Promise<string[]> => {
-  const store = ctx.store();
-  const key = nip65Key(account);
-  let cache = await store.getValue<Nip65Cache>(key).catch(() => undefined);
-  if (!(Array.isArray(cache?.relays) && typeof cache.createdAt === "number")) {
-    cache = undefined;
-  }
-  if (cache && ctx.now() - cache.at < NIP65_TTL_MS) {
-    return normalizeRelays(cache.relays);
-  }
-  const [newest] = (
-    await queryVerified(
-      ctx.fetcher(),
-      { kinds: [KIND.relayList], authors: [account], limit: 1 },
-      lookup,
-      { timeoutMs, verify: ctx.verifier },
-    )
-  )
-    .map((v) => v.event)
-    .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
-  if (newest) {
-    if (!cache || newest.created_at > cache.createdAt) {
-      cache = { relays: nip65ReadRelays(newest), createdAt: newest.created_at, at: 0 };
-    }
-    cache.at = ctx.now();
-    await store.setValue(key, cache).catch(() => undefined);
-  }
-  return normalizeRelays(cache?.relays ?? []);
-};
-
-/**
  * The approved relays for a tap of `account` notified by the gateway `origin` (routing
  * `gateway`), within `budgetMs`. A source that fails or times out gives `[]`.
+ *
+ * NIP-65: the cached list when younger than 24 h; else the newest verified `kind:10002` found
+ * on the lookup relays (confirmed attached and the gateway's `fallback_relays`) before the
+ * budget ends, or the cached list (even an expired one) when the lookup finds nothing newer.
+ * The cache is read before anything else; the gateway and its NIP-11 check get at most half
+ * of the budget, and the lookup (self-bounded, never cut short from outside) the rest.
  */
 export const approvedRelays = async (
   ctx: RelayCtx,
@@ -86,10 +55,9 @@ export const approvedRelays = async (
   origin: string | null,
   budgetMs: number,
 ): Promise<string[]> => {
-  const deadline = ctx.now() + budgetMs;
-  const left = () => Math.max(0, deadline - ctx.now());
-  const bounded = <T>(p: Promise<T>, fallback: T): Promise<T> =>
-    withTimeout(p, left(), "relays").catch(() => fallback);
+  const start = Date.now();
+  const bounded = <T>(p: Promise<T>, fallback: T, until = budgetMs): Promise<T> =>
+    withTimeout(p, Math.max(0, start + until - Date.now()), "relays").catch(() => fallback);
   if (source !== undefined) {
     const relays = await bounded(
       Promise.resolve().then(() => (typeof source === "function" ? source(account) : source)),
@@ -97,22 +65,39 @@ export const approvedRelays = async (
     );
     return Array.isArray(relays) ? normalizeRelays(relays) : [];
   }
-  const gw = await bounded(ctx.loaded(), undefined);
+  const store = ctx.store();
+  const key = nip65Key(account);
+  let cache = await bounded(store.getValue<Nip65Cache>(key), undefined);
+  if (!(Array.isArray(cache?.relays) && typeof cache.createdAt === "number")) {
+    cache = undefined;
+  }
+  const gw = await bounded(ctx.loaded(), undefined, budgetMs / 2);
   const own = gw !== undefined && gw.origin === origin;
-  const confirmed = own && gw.attached ? await bounded(gw.attached, []) : [];
-  const applied = (ctx.cached() ?? (await bounded(ctx.read(), undefined)))?.accounts[account]
-    ?.applied?.relays;
-  const nip65 = await bounded(
-    readRelaysOf(
-      ctx,
-      account,
-      [...confirmed, ...(own ? (gw.meta.fallback_relays ?? []) : [])],
-      left(),
-    ),
-    [],
-  );
+  const confirmed = own && gw.attached ? await bounded(gw.attached, [], budgetMs / 2) : [];
+  const applied = (ctx.cached() ?? (await bounded(ctx.read(), undefined, budgetMs / 2)))?.accounts[
+    account
+  ]?.applied?.relays;
+  if (!cache || ctx.now() - cache.at >= NIP65_TTL_MS) {
+    const [newest] = (
+      await queryVerified(
+        ctx.fetcher(),
+        { kinds: [KIND.relayList], authors: [account], limit: 1 },
+        [...confirmed, ...(own ? (gw.meta.fallback_relays ?? []) : [])],
+        { timeoutMs: start + budgetMs - Date.now(), verify: ctx.verifier, signal: ctx.signal },
+      )
+    )
+      .map((v) => v.event)
+      .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
+    if (newest) {
+      if (!cache || newest.created_at > cache.createdAt) {
+        cache = { relays: nip65ReadRelays(newest), createdAt: newest.created_at, at: 0 };
+      }
+      cache.at = ctx.now();
+      void store.setValue(key, cache).catch(() => undefined);
+    }
+  }
   return normalizeRelays([
-    ...nip65,
+    ...(cache?.relays ?? []),
     ...(Array.isArray(applied?.extra) ? applied.extra : []),
     ...(applied?.attached === true ? confirmed : []),
   ]);

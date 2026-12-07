@@ -172,6 +172,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   readonly #clickHandlers = new Set<(c: NotificationClick) => void | Promise<void>>();
   /** Clicks waiting for the first handler. */
   readonly #clicks: NotificationClick[] = [];
+  readonly #life = new AbortController();
   readonly #accountWaiters = new Set<() => void>();
   #fetcher: EventFetcher | undefined;
   #loading: Promise<unknown> | undefined;
@@ -999,10 +1000,16 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   // ---- taps ----
 
+  get signal(): AbortSignal {
+    return this.#life.signal;
+  }
+
   fetcher(): EventFetcher {
     this.#fetcher ??=
       this.#opts.fetcher ??
       builtinFetcher({
+        // Per relay well under the fetch budget: silent relays cannot hold back the rest.
+        timeoutMs: this.tapTimeouts.fetch / 2,
         webSocket: (url) => {
           const open = this.platform.webSocket;
           if (!open) {
@@ -1047,23 +1054,31 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (this.#disposed) {
       return;
     }
-    if (this.#clickHandlers.size === 0) {
-      this.#clicks.push(click);
-      if (this.#clicks.length > MAX_CLICKS) {
-        this.#clicks.shift();
-      }
-      return;
+    this.#clicks.push(click);
+    if (this.#clicks.length > MAX_CLICKS) {
+      this.#clicks.shift();
     }
-    for (const h of [...this.#clickHandlers]) {
-      this.#call(h, click);
-    }
+    this.#flush();
   }
 
-  #call(h: (c: NotificationClick) => void | Promise<void>, click: NotificationClick): void {
-    try {
-      void Promise.resolve(h(click)).catch(() => undefined);
-    } catch {
-      // A handler's error is its own.
+  /** Delivers the waiting clicks to the handlers registered now (none: they keep waiting). */
+  #flush(): void {
+    if (this.#clickHandlers.size === 0 || this.#disposed) {
+      return;
+    }
+    for (const click of this.#clicks.splice(0)) {
+      // Computed at delivery: the active account may have changed while it waited.
+      const c = {
+        ...click,
+        forActiveAccount: click.account !== null && click.account === this.#account,
+      };
+      for (const h of [...this.#clickHandlers]) {
+        try {
+          void Promise.resolve(h(c)).catch(() => undefined);
+        } catch {
+          // A handler's error is its own.
+        }
+      }
     }
   }
 
@@ -1073,14 +1088,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       throw new TypeError("onNotificationClick takes a function");
     }
     this.#clickHandlers.add(handler);
-    const buffered = this.#clicks.splice(0);
-    if (buffered.length > 0) {
-      queueMicrotask(() => {
-        for (const click of buffered) {
-          this.#call(handler, click);
-        }
-      });
-    }
+    // Later, to whichever handlers are registered then (subscribe, unsubscribe, subscribe).
+    queueMicrotask(() => this.#flush());
     return () => {
       this.#clickHandlers.delete(handler);
     };
@@ -1218,6 +1227,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       return;
     }
     this.#disposed = true;
+    this.#life.abort();
     for (const c of this.#cleanups.splice(0)) {
       try {
         c();

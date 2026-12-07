@@ -765,21 +765,28 @@ export const withClient = async <T>(
       account,
       signer,
       commit: (next) =>
-        ctx.commit(account, epoch, "enabled", (cur) => ({
-          ...cur,
-          ...(next.sub !== undefined ? { sub: next.sub } : {}),
-          ...(next.applied !== undefined
-            ? {
-                applied: {
-                  categories: [...next.applied.categories],
-                  dm: next.applied.dm,
-                  id: next.applied.id,
-                  status: next.applied.status,
-                  expiresAt: next.applied.expiresAt,
-                },
-              }
-            : {}),
-        })),
+        ctx.commit(account, epoch, "enabled", (cur) => {
+          const a = next.applied;
+          // The relay sources approve tapped events: the given ones (a `Settings` from the
+          // gateway), else the stored ones while the subscription is the same.
+          const relays = a?.relays ?? (cur.applied?.id === a?.id ? cur.applied?.relays : undefined);
+          return {
+            ...cur,
+            ...(next.sub !== undefined ? { sub: next.sub } : {}),
+            ...(a !== undefined
+              ? {
+                  applied: {
+                    categories: [...a.categories],
+                    dm: a.dm,
+                    id: a.id,
+                    status: a.status,
+                    expiresAt: a.expiresAt,
+                    ...(relays ? { relays } : {}),
+                  },
+                }
+              : {}),
+          };
+        }),
     };
     try {
       return ok(await fn(ctx.client(signer, gw), low));

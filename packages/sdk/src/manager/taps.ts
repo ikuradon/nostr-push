@@ -16,6 +16,7 @@ import {
   tapTarget,
 } from "../tap.ts";
 import type { Verifier } from "../verifier.ts";
+import { withTimeout } from "./platform.ts";
 import { approvedRelays, type RelayCtx } from "./relay-source.ts";
 import { isPublicCategory } from "./state.ts";
 import type { NotificationClick, RelaySource } from "./types.ts";
@@ -46,7 +47,7 @@ export const runTap = async (
   const click = (extra: Partial<NotificationClick> = {}): NotificationClick => ({
     source,
     account: to,
-    forActiveAccount: to !== null && ctx.account() === to,
+    forActiveAccount: false, // set when delivered
     type,
     ...(typeof category === "string" ? { category } : {}),
     ...extra,
@@ -65,7 +66,7 @@ export const runTap = async (
   }
   const t = ctx.tapTimeouts;
   await ctx.whenAccount(to, t.account);
-  if (ctx.account() !== to) {
+  if (ctx.account() !== to || ctx.signal.aborted) {
     return click({ failure: "otherAccount" });
   }
   const relays = await approvedRelays(
@@ -82,16 +83,24 @@ export const runTap = async (
     timeoutMs: t.fetch,
     verify: ctx.verifier,
     first: true,
+    signal: ctx.signal,
   });
-  if (!found) {
+  // The final check is bounded too: a verifier that hangs here ends as notFound.
+  const check =
+    found &&
+    (await withTimeout(
+      checkTappedEventWith(
+        { id, to, kind: kind as number, category },
+        found.event,
+        { fetchedFrom: found.relay, approvedRelays: relays },
+        ctx.verifier,
+      ),
+      t.fetch,
+      "tap",
+    ).catch(() => undefined));
+  if (!check) {
     return failed("notFound");
   }
-  const check = await checkTappedEventWith(
-    { id, to, kind: kind as number, category },
-    found.event,
-    { fetchedFrom: found.relay, approvedRelays: relays },
-    ctx.verifier,
-  );
   if (!check.ok) {
     return failed("invalid");
   }
@@ -116,10 +125,18 @@ export const coldTap = async (
   const rest = new URLSearchParams(url.hash.slice(1));
   rest.delete(TAP_FRAGMENT_PARAM);
   url.hash = rest.toString();
+  // A manager disposed right after start() leaves the fragment and the record alone.
+  await undefined;
+  if (ctx.signal.aborted) {
+    return undefined;
+  }
   try {
     await clear(url);
   } catch {
     // The tap is still handled.
+  }
+  if (ctx.signal.aborted) {
+    return undefined;
   }
   let stored: unknown;
   let tap: StoredTap | undefined;

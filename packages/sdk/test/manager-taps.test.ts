@@ -2,7 +2,7 @@
  * Manager tap pipeline (design §7) and approved relays (§6.2) on fake relays: what is fetched,
  * from where, what is accepted, and what reaches `onNotificationClick`.
  */
-import { finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
+import { fillRelays, finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { MESSAGE_CLICK } from "@nostr-push/sw/messages";
 import { tapKey } from "@nostr-push/sw/store";
@@ -94,10 +94,20 @@ interface World {
 
 const world = (
   net: FakeRelays,
-  o: { options?: NostrPushOptions; href?: string; handler?: boolean } = {},
+  o: {
+    options?: NostrPushOptions;
+    href?: string;
+    handler?: boolean;
+    fallback?: string[];
+    /** Serves NIP-11 (default: the fake relays). */
+    nip11?: typeof fetch;
+  } = {},
 ): World => {
-  const gateway = new FakeGateway(ORIGIN, { attached_relays: [ATT], fallback_relays: [FB] });
-  gateway.elsewhere = net.fetch;
+  const gateway = new FakeGateway(ORIGIN, {
+    attached_relays: [ATT],
+    fallback_relays: o.fallback ?? [FB],
+  });
+  gateway.elsewhere = o.nip11 ?? net.fetch;
   const loc = { href: o.href ?? "https://app.example/home" };
   const cleared: string[] = [];
   const t = createTestPush({
@@ -535,6 +545,259 @@ describe("cold taps", () => {
     const w = await ready(world(standard()));
     expect(await w.t.push.handleColdTap()).toBe(false);
     expect(w.cleared).toEqual([]);
+    w.t.push.dispose();
+  });
+});
+
+describe("review r1 fixes", () => {
+  const DEAD = "wss://silent.example/";
+  const list = (url: string, at: number) =>
+    finalizeEvent(
+      { kind: 10002, created_at: at, tags: [["r", url]], content: "" },
+      TEST_SECRET_KEYS.recipient,
+    );
+  // The per-relay timeout (fetch / 2) is longer than the relay budget: a silent lookup relay
+  // stays open until the budget ends.
+  const fast = { account: 300, relays: 600, fetch: 2000 };
+
+  it("M1: one silent lookup relay does not hide the list another one returned", async () => {
+    const net = new FakeRelays()
+      .set(FB, { events: [relayList] })
+      .set(DEAD, { silent: true })
+      .set(READ, { events: [reply] });
+    const w = await ready(world(net, { fallback: [FB, DEAD], options: { tapTimeouts: fast } }));
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+
+  it("M1: every lookup relay silent: the cached list is used, even an expired one", async () => {
+    const net = new FakeRelays().set(FB, { silent: true }).set(READ, { events: [reply] });
+    const w = await ready(world(net, { options: { tapTimeouts: fast } }));
+    await w.t.store.setValue(nip65Key(ME), { relays: [READ], createdAt: 1, at: 0 });
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+
+  it("M1: a NIP-11 check that hangs does not use up the budget before the cached list", async () => {
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const w = await ready(
+      world(net, { nip11: () => new Promise<Response>(() => {}), options: { tapTimeouts: fast } }),
+    );
+    await w.t.store.setValue(nip65Key(ME), { relays: [READ], createdAt: 1, at: w.t.clock.now() });
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+
+  it("M1: a hanging NIP-11 check leaves the lookup half of the budget", async () => {
+    const net = new FakeRelays().set(FB, { events: [relayList] }).set(READ, { events: [reply] });
+    const w = await ready(
+      world(net, { nip11: () => new Promise<Response>(() => {}), options: { tapTimeouts: fast } }),
+    );
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+
+  it("m1: behind 4 silent relays the 5th is still reached (per-relay timeout)", async () => {
+    const dead = [1, 2, 3, 4].map((i) => `wss://dead${i}.example/`);
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    for (const d of dead) {
+      net.set(d, { silent: true });
+    }
+    const w = await ready(
+      world(net, { options: { relays: [...dead, READ], tapTimeouts: { fetch: 800 } } }),
+    );
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+
+  it("m2: forActiveAccount is computed when the click is delivered", async () => {
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const w = await ready(world(net, { options: { relays: [READ] }, handler: false }));
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(100);
+    await w.t.push.setAccount(TEST_PUBKEYS.alice);
+    const got: NotificationClick[] = [];
+    w.t.push.onNotificationClick((c) => {
+      got.push(c);
+    });
+    await settle(10);
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({
+      account: ME,
+      forActiveAccount: false,
+      verified: { relay: READ },
+    });
+    w.t.push.dispose();
+  });
+
+  it("m3: subscribe, unsubscribe, subscribe in one tick: the live handler gets the buffer", async () => {
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const w = await ready(world(net, { options: { relays: [READ] }, handler: false }));
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(100);
+    const a: NotificationClick[] = [];
+    const b: NotificationClick[] = [];
+    w.t.push.onNotificationClick((c) => {
+      a.push(c);
+    })();
+    w.t.push.onNotificationClick((c) => {
+      b.push(c);
+    });
+    await settle(10);
+    expect([a.length, b.length]).toEqual([0, 1]);
+    expect(b[0]?.forActiveAccount).toBe(true);
+    // Everyone unsubscribed: the clicks keep waiting.
+    const c: NotificationClick[] = [];
+    w.t.push.onNotificationClick((x) => {
+      c.push(x);
+    })();
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(10);
+    expect([b.length, c.length]).toEqual([2, 0]);
+    w.t.push.dispose();
+  });
+
+  it("m4: dispose during relay approval: nothing opened, called or delivered afterwards", async () => {
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const verified: string[] = [];
+    const w = await ready(
+      world(net, {
+        options: {
+          relays: async () => {
+            await settle(80);
+            return [READ];
+          },
+          verifier: (e) => {
+            verified.push(e.id);
+            return verifyEvent(e);
+          },
+        },
+      }),
+    );
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(20);
+    w.t.push.dispose();
+    await settle(200);
+    expect(net.opened).toEqual([]);
+    expect(verified).toEqual([]);
+    expect(w.clicks).toEqual([]);
+  });
+
+  it("m4: disposed while the tap waits for its account: the app's relays are not asked", async () => {
+    const asked: string[] = [];
+    const w = await ready(
+      world(standard(), {
+        options: {
+          relays: (account) => {
+            asked.push(account);
+            return [READ];
+          },
+        },
+      }),
+    );
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    w.t.push.dispose();
+    await settle(50);
+    expect(asked).toEqual([]);
+    expect(w.net.opened).toEqual([]);
+  });
+
+  it("m4: dispose during the fetch closes the sockets; nothing delivered", async () => {
+    const net = new FakeRelays().set(READ, { events: [reply], delayMs: 200 });
+    const w = await ready(world(net, { options: { relays: [READ] } }));
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await until(() => net.reqs(READ).length > 0);
+    w.t.push.dispose();
+    await settle(300);
+    expect(net.live.size).toBe(0);
+    expect(w.clicks).toEqual([]);
+  });
+
+  it("m4: disposed right after start(): the cold-tap fragment and record are left alone", async () => {
+    const TAP = "Tap_id-0123456789abcd";
+    const w = world(standard(), {
+      href: `https://app.example/home#${TAP_FRAGMENT_PARAM}=${TAP}`,
+    });
+    await w.t.store.setValue(tapKey(TAP), {
+      ...routing({ tap: TAP }),
+      shownAt: Math.floor(w.t.clock.now() / 1000),
+    });
+    void w.t.push.start();
+    w.t.push.dispose();
+    await settle(50);
+    expect(w.cleared).toEqual([]);
+    expect(await w.t.store.getValue(tapKey(TAP))).toBeDefined();
+  });
+
+  it("m7: the newest kind:10002 wins over an older one served first", async () => {
+    const net = new FakeRelays()
+      .set(FB, { events: [list(R2, 100)] })
+      .set(DEAD, { events: [list(READ, 200)], delayMs: 30 })
+      .set(READ, { events: [reply] })
+      .set(R2, { events: [reply] });
+    const w = await ready(world(net, { fallback: [FB, DEAD] }));
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    expect(w.net.opened).not.toContain(R2);
+    w.t.push.dispose();
+  });
+
+  it("m7: the NIP-65 cache is per account", async () => {
+    const net = new FakeRelays().set(FB, { events: [] }).set(READ, { events: [reply] });
+    const w = await ready(world(net));
+    await w.t.store.setValue(nip65Key(TEST_PUBKEYS.author), {
+      relays: [READ],
+      createdAt: 1,
+      at: w.t.clock.now(),
+    });
+    expect((await warm(w)).failure).toBe("noRelays");
+    expect(net.opened).not.toContain(READ);
+    w.t.push.dispose();
+  });
+
+  it("nit: a verifier that hangs on the final check ends as notFound + sync", async () => {
+    let n = 0;
+    const verifier: Verifier = (e) =>
+      e.kind === 1 && ++n === 2 ? new Promise<boolean>(() => {}) : verifyEvent(e);
+    const net = new FakeRelays().set(READ, { events: [reply] });
+    const w = await ready(
+      world(net, { options: { relays: [READ], verifier, tapTimeouts: { fetch: 300 } } }),
+    );
+    expect((await warm(w)).failure).toBe("notFound");
+    expect(w.syncs).toEqual([ME]);
+    w.t.push.dispose();
+  });
+
+  it("m8: withClient's commit keeps the relay sources (or takes the gateway's)", async () => {
+    const net = new FakeRelays().set(FB, { events: [] }).set(EXTRA, { events: [reply] });
+    const w = await ready(world(net), true);
+    await w.t.manager.update((s) => {
+      const a = s.accounts[ME];
+      if (!a?.applied?.relays) {
+        return undefined;
+      }
+      a.applied.relays = { ...a.applied.relays, extra: [EXTRA] };
+      return s;
+    });
+    const applied = w.t.push.state.applied;
+    const settings = {
+      categories: ["reply" as const],
+      dm: false,
+      id: w.t.manager.cached()?.accounts[ME]?.applied?.id as string,
+      status: "active" as const,
+      expiresAt: 1,
+    };
+    expect(applied).not.toBeNull();
+    expect((await w.t.push.withClient((_c, low) => low.commit({ applied: settings }))).ok).toBe(
+      true,
+    );
+    expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays?.extra).toEqual([EXTRA]);
+    expect((await warm(w)).verified?.relay).toBe(EXTRA);
+    // Relays given with the settings replace them; another subscription drops the old ones.
+    const relays = { ...fillRelays(undefined), extra: [R2] };
+    await w.t.push.withClient((_c, low) => low.commit({ applied: { ...settings, relays } }));
+    expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays?.extra).toEqual([R2]);
+    await w.t.push.withClient((_c, low) => low.commit({ applied: { ...settings, id: "other" } }));
+    expect(w.t.manager.cached()?.accounts[ME]?.applied?.relays).toBeUndefined();
     w.t.push.dispose();
   });
 });

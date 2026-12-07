@@ -86,6 +86,14 @@ export class FakePushManager {
       this.failSubscribe = undefined;
       throw failure;
     }
+    const key = base64urlEncode(opts.applicationServerKey);
+    if (this.subscription) {
+      // As browsers do: the same key returns the existing subscription, another key is refused.
+      if (this.subscription.vapidPublicKey === key) {
+        return this.subscription;
+      }
+      throw new DOMException("subscribed with another key", "InvalidStateError");
+    }
     this.subscription = new FakePushSubscription(
       `${this.endpointOrigin}/send/${++this.#n}-${base64urlEncode(randomBytes(6))}`,
       opts.applicationServerKey,

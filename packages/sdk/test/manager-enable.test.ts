@@ -1,14 +1,14 @@
 /** Manager enable / disable: GUIDE §4 order, races (design §5.3), signer binding, DM consent. */
 import { generateSecretKey } from "@nostr-push/protocol";
-import { describe, expect, it } from "vitest";
-import { STATE_KEY } from "../src/manager/state.ts";
 import {
   createTestPush,
   type FakeSigner,
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { describe, expect, it } from "vitest";
+import { STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 

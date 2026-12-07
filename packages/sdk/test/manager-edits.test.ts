@@ -1,8 +1,8 @@
 /** Manager edits, pending kinds and adoption (design §5.4), refresh, bearer calls, withClient. */
 import { sampleContactList } from "@nostr-push/protocol/fixtures";
+import { createTestPush, type TestPush } from "@nostr-push/sdk/testing";
 import { describe, expect, it } from "vitest";
 import { NostrPushError, subscribeWithKey } from "../src/index.ts";
-import { createTestPush, type TestPush } from "../src/testing/index.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const ONE = /^\/v1\/subscriptions\/[^/]+$/;

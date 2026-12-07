@@ -1,6 +1,7 @@
 /** The injectable verifier (design §17): fetch verification, checkTappedEvent, bindSigner. */
 import { finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { createTestPush } from "@nostr-push/sdk/testing";
 import { verifyEvent as nostrToolsVerify } from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -17,7 +18,6 @@ import {
 } from "../src/index.ts";
 import { createNostrPush as createCorePush } from "../src/manager/core-index.ts";
 import { createNostrPush } from "../src/manager/index.ts";
-import { createTestPush } from "../src/testing/index.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";

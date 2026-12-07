@@ -1,4 +1,6 @@
 /** Manager core: construction, state contract, persistence, bootstrap, account and gateway. */
+
+import { createTestPush, FakeGateway, FakePushManager, fakeSigner } from "@nostr-push/sdk/testing";
 import { describe, expect, it } from "vitest";
 import {
   MemoryRecordStore,
@@ -8,7 +10,6 @@ import {
 } from "../src/index.ts";
 import { createNostrPush, type PushState } from "../src/manager/index.ts";
 import { STATE_KEY } from "../src/manager/state.ts";
-import { createTestPush, FakeGateway, FakePushManager, fakeSigner } from "../src/testing/index.ts";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 

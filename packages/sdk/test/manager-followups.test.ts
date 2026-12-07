@@ -1,8 +1,9 @@
 /** Follow-ups of the r2 review: N1 (enable input recorded first), N2 (repair flag kept), N3 (stale loaded gateway). */
+
+import { createTestPush, FakeGateway, idle, type TestPush } from "@nostr-push/sdk/testing";
 import { MESSAGE_ENDPOINT_CHANGED } from "@nostr-push/sw/messages";
 import { describe, expect, it } from "vitest";
 import { STATE_KEY } from "../src/manager/state.ts";
-import { createTestPush, FakeGateway, idle, type TestPush } from "../src/testing/index.ts";
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
 

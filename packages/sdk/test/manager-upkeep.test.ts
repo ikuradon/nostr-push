@@ -1,14 +1,14 @@
 /** Prompt-free upkeep and repair (design §5.1 `start` steps 1–6, `repair`, §5.5 autoRepair). */
 import { base64urlEncode, generateSecretKey, randomBytes } from "@nostr-push/protocol";
-import { describe, expect, it } from "vitest";
-import type { NostrPushOptions } from "../src/manager/index.ts";
 import {
   createTestPush,
   type FakeSigner,
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { describe, expect, it } from "vitest";
+import type { NostrPushOptions } from "../src/manager/index.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const RENEW = /\/renew$/;

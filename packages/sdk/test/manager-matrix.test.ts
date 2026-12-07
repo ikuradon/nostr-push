@@ -1,8 +1,5 @@
 /** Exit-matrix properties asserted one by one (review r1: M10). */
-import { MemoryRecordStore } from "@nostr-push/sw/store";
-import { describe, expect, it } from "vitest";
-import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
-import { casAccount, emptyState, STATE_KEY } from "../src/manager/state.ts";
+
 import {
   createTestPush,
   FakeGateway,
@@ -11,7 +8,11 @@ import {
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { MemoryRecordStore } from "@nostr-push/sw/store";
+import { describe, expect, it } from "vitest";
+import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
+import { casAccount, emptyState, STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const ONE = /^\/v1\/subscriptions\/[^/]+$/;

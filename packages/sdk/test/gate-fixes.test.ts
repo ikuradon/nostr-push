@@ -3,6 +3,7 @@
  * unit-level tests are next to the code they cover.
  */
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { createTestPush, FakeGateway, fakeSigner } from "@nostr-push/sdk/testing";
 import {
   IndexedDbRecordStore,
   MemoryRecordStore,
@@ -12,7 +13,7 @@ import {
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { describe, expect, it } from "vitest";
 import { SignerMismatchError, takeNotificationTap } from "../src/index.ts";
-import { createTestPush, FakeGateway, fakeSigner } from "../src/testing/index.ts";
+import { createTestPushWithManager } from "../src/testing/test-push.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 // listValues (tap pruning) uses the global IDBKeyRange.
@@ -92,7 +93,7 @@ describe("gate G3: the account changes while a NIP-98 request is prepared", () =
 
   it("the manager's operation client refuses a signed request once the account changed", async () => {
     const gateway = new FakeGateway();
-    const t = createTestPush({
+    const t = createTestPushWithManager({
       gateway,
       signer: fakeSigner({ secretKey: TEST_SECRET_KEYS.recipient }),
     });

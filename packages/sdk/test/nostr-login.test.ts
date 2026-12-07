@@ -1,8 +1,9 @@
 /** `@nostr-push/sdk/nostr-login`: presence from nostr-login's nlAuth events. */
+
+import { createTestPush, idle } from "@nostr-push/sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { trackNostrLogin } from "../src/adapters/nostr-login.ts";
 import type { SignerPresence } from "../src/manager/index.ts";
-import { createTestPush, idle } from "../src/testing/index.ts";
 
 const A = "a".repeat(64);
 const B = "b".repeat(64);

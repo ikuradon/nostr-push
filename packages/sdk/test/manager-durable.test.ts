@@ -1,8 +1,5 @@
 /** A disable is finished whatever happens to the page, and never hides other accounts (review r1: M6, M7, m3). */
-import { MemoryRecordStore } from "@nostr-push/sw/store";
-import { describe, expect, it } from "vitest";
-import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
-import { STATE_KEY } from "../src/manager/state.ts";
+
 import {
   createTestPush,
   FakeGateway,
@@ -10,7 +7,11 @@ import {
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { MemoryRecordStore } from "@nostr-push/sw/store";
+import { describe, expect, it } from "vitest";
+import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
+import { STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const tick = () => new Promise((r) => setTimeout(r, 5));

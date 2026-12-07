@@ -41,6 +41,11 @@
       "types": "./dist/adapters/rx-nostr.d.ts",
       "default": "./dist/adapters/rx-nostr.js"
     },
+    "./testing": {
+      "@nostr-push/source": "./src/testing/index.ts",
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    },
     "./verify": {
       "@nostr-push/source": "./src/verify.ts",
       "types": "./dist/verify.d.ts",

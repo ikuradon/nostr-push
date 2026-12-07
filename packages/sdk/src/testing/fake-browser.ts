@@ -4,6 +4,7 @@
  * document/window events, the Permissions API and a clock. Test-framework-agnostic.
  */
 import { base64urlEncode, randomBytes } from "@nostr-push/protocol";
+import { MESSAGE_CLICK, MESSAGE_ENDPOINT_CHANGED, MESSAGE_SYNC } from "@nostr-push/sw/messages";
 
 type Listener = (event: { data: unknown }) => void;
 
@@ -117,6 +118,9 @@ export class FakePushManager {
   }
 }
 
+/** `registration.pushManager` stand-in. */
+export const fakePushManager = (): FakePushManager => new FakePushManager();
+
 /** `Notification` stand-in: `permission`, and `requestPermission` answering `answer`. */
 export interface FakeNotification {
   permission: "default" | "granted" | "denied";
@@ -184,7 +188,27 @@ export class FakeServiceWorker {
       l({ data });
     }
   }
+
+  /** A notification was clicked: `notification` is its routing, as the worker posts it. */
+  postClick(notification: object): void {
+    this.post({ type: MESSAGE_CLICK, notification });
+  }
+
+  /** The browser replaced the push subscription. */
+  postEndpointChanged(): void {
+    this.post({ type: MESSAGE_ENDPOINT_CHANGED });
+  }
+
+  /** A wake push: sync the account `to`. */
+  postSync(to: string): void {
+    this.post({ type: MESSAGE_SYNC, to });
+  }
 }
+
+/** `navigator.serviceWorker` stand-in on `pushManager`. */
+export const fakeServiceWorker = (
+  pushManager: FakePushManager = new FakePushManager(),
+): FakeServiceWorker => new FakeServiceWorker(pushManager);
 
 /** `navigator.locks` stand-in: one FIFO per lock name (share it between "tabs"). */
 export class FakeLocks {
@@ -206,6 +230,9 @@ export class FakeLocks {
     return run;
   }
 }
+
+/** `navigator.locks` stand-in. */
+export const fakeLocks = (): FakeLocks => new FakeLocks();
 
 export class FakeChannel {
   readonly name: string;
@@ -276,6 +303,9 @@ export class FakeBroadcastHub {
     }
   }
 }
+
+/** `BroadcastChannel` stand-in: its `open` is the `broadcastChannel` platform seam. */
+export const fakeBroadcastChannel = (): FakeBroadcastHub => new FakeBroadcastHub();
 
 /** An event target for `document` (with `visibilityState`) or `window` events. */
 export class FakeEventTarget {

@@ -1,14 +1,15 @@
 /** repair() and autoRepair (review r1: M2, M8, M9, m1, m9). */
-import { describe, expect, it } from "vitest";
-import type { NostrPushOptions } from "../src/manager/index.ts";
-import { STATE_KEY } from "../src/manager/state.ts";
+
 import {
   createTestPush,
   type FakeSigner,
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { describe, expect, it } from "vitest";
+import type { NostrPushOptions } from "../src/manager/index.ts";
+import { STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const tick = () => new Promise((r) => setTimeout(r, 5));

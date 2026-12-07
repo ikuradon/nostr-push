@@ -1,7 +1,5 @@
 /** Only explicit user edits change the gateway's settings (review r1: M4, M5, m4, m8). */
-import { MemoryRecordStore } from "@nostr-push/sw/store";
-import { describe, expect, it } from "vitest";
-import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
+
 import {
   createTestPush,
   FakeGateway,
@@ -9,7 +7,10 @@ import {
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { MemoryRecordStore } from "@nostr-push/sw/store";
+import { describe, expect, it } from "vitest";
+import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const ONE = /^\/v1\/subscriptions\/[^/]+$/;

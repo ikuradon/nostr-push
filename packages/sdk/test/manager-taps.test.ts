@@ -6,6 +6,7 @@
 import { getEventListeners } from "node:events";
 import { fillRelays, finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { FakeGateway, FakeRelays, fakeSigner } from "@nostr-push/sdk/testing";
 import { MESSAGE_CLICK } from "@nostr-push/sw/messages";
 import { IndexedDbRecordStore, MemoryRecordStore, tapKey } from "@nostr-push/sw/store";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
@@ -18,8 +19,8 @@ import type {
   Verifier,
 } from "../src/manager/index.ts";
 import { nip65Key } from "../src/manager/relay-source.ts";
-import { FakeRelays } from "../src/testing/fake-relays.ts";
-import { createTestPush, FakeGateway, fakeSigner, type TestPush } from "../src/testing/index.ts";
+// The manager behind `push` (internals such as its gateway and abort signal).
+import { createTestPushWithManager } from "../src/testing/test-push.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 // listValues (tap pruning) uses the global IDBKeyRange.
@@ -93,7 +94,7 @@ const until = async (cond: () => boolean, ms = 4000): Promise<void> => {
 };
 
 interface World {
-  t: TestPush;
+  t: ReturnType<typeof createTestPushWithManager>;
   net: FakeRelays;
   loc: { href: string };
   cleared: string[];
@@ -125,7 +126,7 @@ const world = (
   gateway.elsewhere = o.nip11 ?? net.fetch;
   const loc = { href: o.href ?? "https://app.example/home" };
   const cleared: string[] = [];
-  const t = createTestPush({
+  const t = createTestPushWithManager({
     gateway,
     ...(o.store ? { store: o.store } : {}),
     signer: fakeSigner({ secretKey: TEST_SECRET_KEYS.recipient }),

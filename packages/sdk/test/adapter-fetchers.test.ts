@@ -6,6 +6,7 @@
 import NDK from "@nostr-dev-kit/ndk";
 import { finalizeEvent, type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { FakeRelays } from "@nostr-push/sdk/testing";
 import { AbstractSimplePool } from "nostr-tools/abstract-pool";
 import { useWebSocketImplementation } from "nostr-tools/pool";
 import { createRxNostr, noopVerifier, type RxNostr } from "rx-nostr";
@@ -14,7 +15,6 @@ import { ndkFetcher } from "../src/adapters/ndk.ts";
 import { nostrToolsFetcher } from "../src/adapters/nostr-tools.ts";
 import { rxNostrFetcher } from "../src/adapters/rx-nostr.ts";
 import { type EventFetcher, type FetchCandidate, queryVerified } from "../src/index.ts";
-import { FakeRelays } from "../src/testing/fake-relays.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";

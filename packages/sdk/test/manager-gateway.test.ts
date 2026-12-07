@@ -1,13 +1,14 @@
 /** Operations stay on the gateway they started with (review r1: M1, M3, m2). */
-import { describe, expect, it } from "vitest";
-import { STATE_KEY } from "../src/manager/state.ts";
+
 import {
   createTestPush,
   FakeGateway,
   fakeSigner,
   idle,
   type TestPush,
-} from "../src/testing/index.ts";
+} from "@nostr-push/sdk/testing";
+import { describe, expect, it } from "vitest";
+import { STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const tick = () => new Promise((r) => setTimeout(r, 5));

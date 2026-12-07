@@ -348,6 +348,35 @@ describe("reconcile re-creates with the record's last known preferences", () => 
     });
   });
 
+  it("reports an unreadable record per record and goes on", async () => {
+    const { x } = await setup(dmOnly);
+    const other = new MemoryRecordStore();
+    const z = await new NostrPushClient({
+      gateway: gw.origin,
+      store: other,
+      signer: alice,
+      fetch: gw.fetch,
+      now: () => gw.now,
+    }).create(input("https://web.push.apple.com/send/three"));
+    const zr = (await other.getRecord(API, z.settings.id, TEST_PUBKEYS.alice)) as RoutingRecord;
+    await store.putRecord({ ...zr, createdAt: x.createdAt - 1 });
+    const getRecord = store.getRecord.bind(store);
+    const broken = new Error("idb");
+    store.getRecord = async (gateway, sub, to) => {
+      if (sub === x.sub) {
+        throw broken;
+      }
+      return getRecord(gateway, sub, to);
+    };
+    const out = await client.reconcile({
+      subscription: input(E2).subscription,
+      renewAfterSeconds: 0,
+    });
+    expect(out.failures).toEqual([{ id: x.sub, stage: "repair", error: broken }]);
+    expect(out.failed).toEqual([x.sub]);
+    expect(out.renewed).toEqual([zr.sub]);
+  });
+
   it("keeps settings edited between the create and the PATCH (409 generation)", async () => {
     const { x, y } = await setup(dmOnly);
     gw.overrides.push({ method: "PATCH", path: PATCH, respond: fail(409, "generation") });

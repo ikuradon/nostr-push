@@ -269,32 +269,58 @@ export const victimOrder = <W extends VictimCandidate>(wires: readonly W[]): W[]
   [...wires].sort((a, b) => a.live - b.live || b.dead - a.dead || a.seq - b.seq);
 
 /**
- * Splits entries in arrival order into the longest prefix that, packed together with the
- * priority entries, needs at most `slots` wires (binary search on the prefix length).
- * Returns the packing and how many of `rest` it places.
+ * Places the priority entries and then as many of `rest` as fit in `slots` wires, in arrival
+ * order: the longest prefix that fits (binary search), then, past an entry that does not fit,
+ * the rest after it. An entry that does not fit is skipped, never a stop: entries of another
+ * kinds set (or group) behind it may still fit. Once a new pubkey of one kinds set did not
+ * fit, later entries of that set are skipped too unless their pubkey is already placed with it
+ * (then they share its `#p` value). Returns the packing and the `rest` entries placed, or
+ * `placed: -1` if the priority entries alone do not fit.
  */
-export const placePrefix = <T>(
+export const place = <T>(
   priority: readonly PlanEntry<T>[],
   rest: readonly PlanEntry<T>[],
   slots: number,
   packFn: (entries: readonly PlanEntry<T>[]) => PackedWire<T>[],
-): { wires: PackedWire<T>[]; placed: number } => {
+): { wires: PackedWire<T>[]; placed: number; entries: PlanEntry<T>[] } => {
   let best = packFn(priority);
   if (best.length > slots) {
-    return { wires: [], placed: -1 };
+    return { wires: [], placed: -1, entries: [] };
   }
-  let lo = 0;
-  let hi = rest.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    const p = packFn([...priority, ...rest.slice(0, mid)]);
-    if (p.length <= slots) {
-      lo = mid;
-      best = p;
-    } else {
-      hi = mid - 1;
+  const all = packFn([...priority, ...rest]);
+  if (all.length <= slots) {
+    return { wires: all, placed: rest.length, entries: [...rest] };
+  }
+  const unit = (e: PlanEntry<T>) => `${kindsKey(e.kinds)}|${e.pubkey}`;
+  const accepted: PlanEntry<T>[] = [];
+  const units = new Set(priority.map(unit));
+  const failed = new Set<string>();
+  let remaining = [...rest];
+  while (remaining.length > 0) {
+    let lo = 0;
+    let hi = remaining.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const p = packFn([...priority, ...accepted, ...remaining.slice(0, mid)]);
+      if (p.length <= slots) {
+        lo = mid;
+        best = p;
+      } else {
+        hi = mid - 1;
+      }
     }
+    // `best` is the packing of priority, accepted and the `lo` entries that fitted.
+    for (const e of remaining.slice(0, lo)) {
+      accepted.push(e);
+      units.add(unit(e));
+    }
+    if (lo === remaining.length) {
+      break;
+    }
+    failed.add(kindsKey((remaining[lo] as PlanEntry<T>).kinds));
+    remaining = remaining
+      .slice(lo + 1)
+      .filter((e) => !failed.has(kindsKey(e.kinds)) || units.has(unit(e)));
   }
-  // `best` is the packing of the last prefix that fitted, i.e. of `lo` entries.
-  return { wires: best, placed: lo };
+  return { wires: best, placed: accepted.length, entries: accepted };
 };

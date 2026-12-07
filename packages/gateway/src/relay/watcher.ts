@@ -58,7 +58,7 @@ import {
   type PackedWire,
   type PlanEntry,
   pack,
-  placePrefix,
+  place,
   reqBytes,
   resolveLimits,
   victimOrder,
@@ -655,8 +655,9 @@ export class RelayWatcher {
 
   /**
    * New NIP-11 limits: open wires that now break `max_filters` or `max_message_length`, and
-   * the excess over the new budget, are re-planned (moves); a lower truncation cap reports the
-   * windows of covered merged wires it would have truncated. A raise changes nothing sent.
+   * the excess over the new budget, are re-planned (moves; a wire that may not move yet is
+   * re-planned once it may, see `#needsFlush`); a lower truncation cap reports the windows of
+   * covered merged wires it would have truncated. A raise changes nothing sent.
    */
   #applyRelayInfo(limits: LimitValues): void {
     const before = { anon: this.#limits("anon"), priv: this.#limits("priv") };
@@ -666,16 +667,18 @@ export class RelayWatcher {
       if (after.truncationCap < before[c].truncationCap) {
         this.#lateCap(c, after.truncationCap);
       }
-      const violators = this.#openWires(c).filter(
-        (w) =>
-          w.filters.length > after.maxFilters ||
-          reqBytes(w.id, this.#filtersOf(w)) > after.maxMessageLength,
-      );
       if (this.#conn(c).ready) {
-        this.#flush(c, violators);
+        this.#flush(c);
       }
     }
     this.#pumpLookups();
+  }
+
+  /** Whether an open wire breaks the connection's current `max_filters` or message size. */
+  #violates(w: Wire, lim: EffectiveLimits): boolean {
+    return (
+      w.filters.length > lim.maxFilters || reqBytes(w.id, this.#filtersOf(w)) > lim.maxMessageLength
+    );
   }
 
   /**
@@ -752,13 +755,20 @@ export class RelayWatcher {
     this.#flush(conn);
   }
 
-  /** Whether a flush has work: queued intents, wires over budget, or wires to rebuild. */
+  /**
+   * Whether a flush has work: queued intents, wires over budget, wires to rebuild, or wires
+   * that break the current limits and may now move.
+   */
   #needsFlush(conn: Role): boolean {
     if (this.#pending[conn].size > 0) {
       return true;
     }
     const open = this.#openWires(conn);
-    return open.length > this.#budget(conn).wires || open.some((w) => this.#rebuild(w));
+    const lim = this.#limits(conn);
+    return (
+      open.length > this.#budget(conn).wires ||
+      open.some((w) => this.#rebuild(w) || (this.#violates(w, lim) && this.#movable(w)))
+    );
   }
 
   /** A wire with as many dead entries as live ones is rebuilt (when it may move). */
@@ -943,12 +953,14 @@ export class RelayWatcher {
 
   /**
    * Sends what is queued for one connection (rx-nostr `batch()`): new logical REQs go to new
-   * wires; open wires are left alone unless all their live members are being re-sent, they
-   * are `forced` out (limit change), dead entries dominate, or the budget is short
+   * wires; open wires are left alone unless all their live members are being re-sent anyway
+   * (always retired: their slots are for those re-sends), they break the current limits or
+   * dead entries dominate (retired when all their members fit), or the budget is short
    * (compaction: retire the wires with the fewest live members and re-plan those members
-   * first). What does not fit stays queued for the next flush.
+   * first, only if that really places more waiting REQs, or lowers the open count while over
+   * the budget). What does not fit stays queued for the next flush.
    */
-  #flush(conn: Role, forced: readonly Wire[] = []): void {
+  #flush(conn: Role): void {
     clearTimeout(this.#flushTimers[conn]);
     this.#flushTimers[conn] = undefined;
     const c = this.#conn(conn);
@@ -969,105 +981,98 @@ export class RelayWatcher {
       sends.push(this.#plan(it, sub, kinds, now, trust));
     }
     const open = this.#openWires(conn);
-    const displaced = new Set(sends.map((p) => p.key));
-    // Wires retired in any case: all their live members are being re-sent, they break new
-    // limits, or dead entries dominate.
-    const retire = new Set<Wire>(forced.filter((w) => w.open && this.#movable(w)));
-    for (const w of open) {
-      const live = this.#live(w);
-      if ((live.length > 0 && live.every((m) => displaced.has(m.key))) || this.#rebuild(w)) {
-        retire.add(w);
-      }
-    }
-    // Members of retired wires first (a subscribed member never loses its REQ because of a
-    // newcomer), then intents in arrival order.
-    const order = (retired: ReadonlySet<Wire>) => {
-      const on = new Set([...retired].flatMap((w) => this.#live(w).map((m) => m.key)));
-      const moves = this.#movesOf([...retired], now, trust).filter((p) => !displaced.has(p.key));
-      return {
-        priority: [...moves, ...sends.filter((p) => on.has(p.key))],
-        rest: sends.filter((p) => !on.has(p.key)),
-      };
-    };
+    const lim = this.#limits(conn);
     const B = this.#budget(conn).wires;
-    let kept = open.filter((w) => !retire.has(w));
-    let { priority, rest } = order(retire);
-    let plan = this.#pack(conn, [...priority, ...rest], true);
-    if (kept.length + plan.length > B) {
-      // The learned split cap applies only while the plan fits the budget.
-      const flat = this.#pack(conn, [...priority, ...rest], false);
-      if (flat.length < plan.length && kept.length + flat.length <= B) {
-        this.#d.logger.warn("relay split cap ignored (subscription limit)", {
-          relay: this.url,
-          conn,
-        });
+    const displaced = new Set(sends.map((p) => p.key));
+    // Retired in any case: every live member is being re-sent (AUTH OK, retries).
+    const mandatory = new Set(
+      open.filter((w) => {
+        const live = this.#live(w);
+        return live.length > 0 && live.every((m) => displaced.has(m.key));
+      }),
+    );
+    // Retired when all their members fit: they break the limits, or dead entries dominate.
+    const optional = open.filter(
+      (w) => !mandatory.has(w) && this.#movable(w) && (this.#violates(w, lim) || this.#rebuild(w)),
+    );
+    // The learned split cap applies only while everything fits the budget with it.
+    let soft: boolean = this.#softCaps[conn].size > 0;
+    if (soft) {
+      const all = [...this.#movesOf(optional, now, trust), ...sends];
+      const keptN = open.length - mandatory.size - optional.length;
+      if (keptN + this.#pack(conn, all, true).length > B) {
+        soft = false;
+        if (keptN + this.#pack(conn, all, false).length <= B) {
+          this.#d.logger.warn("relay split cap ignored (subscription limit)", {
+            relay: this.url,
+            conn,
+          });
+        }
       }
-      plan = flat;
     }
-    if (kept.length + plan.length > B) {
-      // Compaction: retire victims in order until the plan fits; keep the shortest run of
-      // victims that fits, or else the one that makes open + new smallest, and only if that
-      // is strictly smaller than without compaction.
-      let total = kept.length + plan.length;
-      const candidates = kept
-        .filter((w) => this.#movable(w))
+    const packFn = (es: readonly PlanEntry<Planned>[]) =>
+      this.#pack(
+        conn,
+        es.map((e) => e.ref),
+        soft,
+      );
+    /** The real placement with `set` retired besides the mandatory wires. */
+    const evaluate = (set: ReadonlySet<Wire>) => {
+      const retired = new Set([...mandatory, ...set]);
+      const kept = open.filter((w) => !retired.has(w));
+      const on = new Set([...retired].flatMap((w) => this.#live(w).map((m) => m.key)));
+      // Members of retired wires first (a subscribed member never loses its REQ because of a
+      // newcomer), then intents in arrival order.
+      const moves = this.#movesOf([...set], now, trust).filter((p) => !displaced.has(p.key));
+      const rest = [...sends.filter((p) => on.has(p.key)), ...sends.filter((p) => !on.has(p.key))];
+      const r = place(
+        moves.map((p) => this.#entry(p)),
+        rest.map((p) => this.#entry(p)),
+        Math.max(0, B - kept.length),
+        packFn,
+      );
+      return r.placed < 0
+        ? undefined
+        : { retired, wires: r.wires, placed: r.placed, total: kept.length + r.wires.length };
+    };
+    const full = (e: { placed: number; total: number }) =>
+      e.placed === sends.length && e.total <= B;
+    let best =
+      (optional.length > 0 ? evaluate(new Set(optional)) : undefined) ??
+      (evaluate(new Set()) as NonNullable<ReturnType<typeof evaluate>>);
+    if (!full(best)) {
+      // Compaction: add victims in order; keep the shortest run that does strictly better.
+      const run = new Set([...best.retired].filter((w) => !mandatory.has(w)));
+      const candidates = open
+        .filter((w) => !mandatory.has(w) && !run.has(w) && this.#movable(w))
         .map((w) => {
           const live = this.#live(w).length;
           return { w, live, dead: w.members.length - live, seq: w.seq };
         });
-      const run = new Set(retire);
-      let best: { retire: Set<Wire>; plan: PackedWire<Planned>[]; total: number } | undefined;
       for (const { w } of victimOrder(candidates)) {
         run.add(w);
-        const next = order(run);
-        const nextPlan = this.#pack(conn, [...next.priority, ...next.rest], false);
-        const nextTotal = open.filter((x) => !run.has(x)).length + nextPlan.length;
-        if (nextTotal < (best?.total ?? total)) {
-          best = { retire: new Set(run), plan: nextPlan, total: nextTotal };
-        }
-        if (nextTotal <= B) {
-          break;
-        }
-      }
-      if (best) {
-        for (const w of best.retire) {
-          retire.add(w);
-        }
-        ({ priority, rest } = order(retire));
-        kept = open.filter((w) => !retire.has(w));
-        plan = best.plan;
-        total = best.total;
-      }
-      if (total > B) {
-        const packFn = (es: readonly PlanEntry<Planned>[]) =>
-          this.#pack(
-            conn,
-            es.map((e) => e.ref),
-            false,
-          );
-        const placed = placePrefix(
-          priority.map((p) => this.#entry(p)),
-          rest.map((p) => this.#entry(p)),
-          B - kept.length,
-          packFn,
-        );
-        if (placed.placed >= 0) {
-          plan = placed.wires;
-        } else {
-          // Not even the re-sent members fit (the limit dropped): retire nothing, place what
-          // fits beside the open wires.
-          retire.clear();
-          kept = open;
-          plan = placePrefix(
-            [],
-            sends.map((p) => this.#entry(p)),
-            B - kept.length,
-            packFn,
-          ).wires;
+        const e = evaluate(run);
+        if (
+          e &&
+          (e.placed > best.placed ||
+            (e.placed === best.placed && best.total > B && e.total < best.total))
+        ) {
+          best = e;
+          if (full(best)) {
+            break;
+          }
         }
       }
     }
-    this.#send(conn, [...retire], plan, now, trust);
+    // Live members of mandatory wires before the send: those not placed lose their attempt
+    // (their wire is closed) and wait in the queue.
+    const left = [...mandatory].flatMap((w) => this.#live(w));
+    this.#send(conn, [...best.retired], best.wires, now, trust);
+    for (const m of left) {
+      if (this.#reqs.get(m.key) === m) {
+        this.#reqs.delete(m.key);
+      }
+    }
     // A wire that lost its last live member to this flush is closed.
     for (const w of this.#openWires(conn)) {
       if (this.#live(w).length === 0) {

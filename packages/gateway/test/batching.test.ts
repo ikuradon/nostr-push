@@ -1147,3 +1147,124 @@ describe("C2 per-subscription correctness", () => {
     await h.ready();
   });
 });
+
+describe("code review round 1", () => {
+  it("B1: an unplaceable newcomer ahead of a placeable one causes no compaction churn and the placeable one is placed", async () => {
+    // Anonymous budget: 3 less the probe and one lookup = one wire of one filter.
+    await h.start({
+      timing: { probeIntervalSeconds: 3600 },
+      reqPlanning: { limits: { "*": { max_subscriptions: 3, max_filters: 1 } } },
+    });
+    const [a, y, z] = users(3) as { sk: Uint8Array; pk: string }[] as [
+      { sk: Uint8Array; pk: string },
+      { sk: Uint8Array; pk: string },
+      { sk: Uint8Array; pk: string },
+    ];
+    await h.subscribe(a.sk, await h.push.device("a"), { preferences: { categories: ["mention"] } });
+    await h.ready();
+    // Y's kinds cannot share A's only filter; Z's can.
+    await h.subscribe(y.sk, await h.push.device("y"), {
+      preferences: { categories: ["reaction"] },
+    });
+    await h.subscribe(z.sk, await h.push.device("z"), { preferences: { categories: ["mention"] } });
+    await waitFor(
+      () => wireReqs(h.relay, z.pk, "public", "anon").length > 0,
+      5000,
+      "Z placed with A",
+    );
+    const zWire = wireReqs(h.relay, z.pk, "public", "anon")[0];
+    expect(zWire && carries(zWire.filters, a.pk, "public")).toBe(true);
+    const sent = wiresSince("anon").length;
+    await sleep(2500);
+    // Bounded: nothing more is sent while Y waits for room.
+    expect(wiresSince("anon").length - sent).toBe(0);
+    expect(wireReqs(h.relay, y.pk, "public", "anon")).toHaveLength(0);
+    expect(watcher().planning().unplaced).toBe(1);
+    expect(h.relay.peakSubs).toBeLessThanOrEqual(3);
+    const e = mentionOf([a.pk, z.pk]);
+    h.relay.publish(e);
+    await waitFor(() => pushed("a", e.id) && pushed("z", e.id), 5000, "A and Z live");
+  });
+
+  it("S2: an AUTH OK re-send is not cancelled when the re-sent members exceed a lowered budget", async () => {
+    h.relay.nip11 = {};
+    await h.start({
+      timing: { probeIntervalSeconds: 3600 },
+      reqPlanning: { maxPubkeysPerFilter: 1, limits: { "*": { max_filters: 1 } } },
+    });
+    const people = users(5);
+    for (const [i, u] of people.slice(0, 4).entries()) {
+      await h.subscribe(u.sk, await h.push.device(`d${i}`), {
+        preferences: { categories: ["dm"] },
+      });
+    }
+    await h.ready();
+    expect(watcher().planning().wires.priv).toBe(4);
+    // A challenge left unanswered: no privileged wire may move.
+    h.relay.ignoreAuth = true;
+    h.relay.rechallenge();
+    await waitFor(() => watcher().priv.authPending, 5000, "AUTH pending");
+    // A fifth wire is refused for the subscription count: the limit (4 open) is learned.
+    h.relay.maxSubs = 4;
+    const u5 = people[4] as { sk: Uint8Array; pk: string };
+    await h.subscribe(u5.sk, await h.push.device("d4"), { preferences: { categories: ["dm"] } });
+    await waitFor(() => watcher().planning().maxSubscriptions.priv === 4, 5000, "limit learned");
+    expect(watcher().planning().wires.priv).toBe(4);
+    // The AUTH's OK re-sends every member: three fit the budget (4 less the probe).
+    h.relay.ignoreAuth = false;
+    const sent = h.relay.reqs.length;
+    h.relay.rechallenge();
+    await waitFor(() => wiresSince("priv", sent).length >= 3, 5000, "members re-sent");
+    await sleep(300);
+    expect(wiresSince("priv", sent)).toHaveLength(3);
+    expect(watcher().planning().wires.priv).toBe(3);
+    expect(watcher().planning().unplaced).toBe(2);
+  });
+
+  it("S5: a wire that breaks a late NIP-11 limit while it may not move is re-planned once it may", async () => {
+    let slow = false;
+    const policy = functionPolicy(async (who, e) => {
+      if (slow) {
+        await sleep(700);
+      }
+      return relayPolicy(who, e);
+    }, 3000);
+    const cfg = {
+      timing: { probeIntervalSeconds: 3600 },
+      privilegedPublicKinds: [1, 1111, 30023],
+    };
+    await h.start(cfg, { policy });
+    const people = users(2);
+    // Different kinds: two filters in one privileged wire.
+    const cats = [["reply"], ["mention"]];
+    for (const [i, u] of people.entries()) {
+      await h.subscribe(u.sk, await h.push.device(`d${i}`), {
+        preferences: { categories: cats[i] as string[] },
+      });
+    }
+    await h.ready();
+    await h.gateway.stop();
+    await sleep(1100);
+    for (const u of people) {
+      h.relay.store(note(carol, [["p", u.pk], ["-"], ["acl", u.pk]], "x", unixNow()));
+    }
+    slow = true;
+    h.relay.nip11 = { limitation: { max_filters: 1 } };
+    h.relay.nip11DelayMs = 300;
+    const sent = h.relay.reqs.length;
+    await h.start(cfg, { policy });
+    await waitFor(() => watcher().planning().wires.priv > 0, 5000, "privileged wire");
+    const privOpen = () =>
+      h.relay
+        .openSubs()
+        .flatMap((c) => c.subs)
+        .filter((x) => isWireOf(x.subId, "priv"));
+    await waitFor(
+      () => privOpen().length === 2 && privOpen().every((x) => x.filters.length === 1),
+      8000,
+      "one filter per privileged wire",
+    );
+    expect(wiresSince("priv", sent).some((r) => r.filters.length === 2)).toBe(true);
+    await h.ready();
+  }, 20000);
+});

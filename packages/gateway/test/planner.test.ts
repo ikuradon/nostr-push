@@ -18,7 +18,7 @@ import {
   type PlanEntry,
   pack,
   parseNip11Limits,
-  placePrefix,
+  place,
   reqBytes,
   resolveLimits,
   victimOrder,
@@ -151,7 +151,7 @@ describe("placement and compaction choice (C1b)", () => {
   it("places priority entries first, then the longest arrival-order prefix that fits", () => {
     const priority = [entry(1), entry(2)];
     const rest = [entry(3), entry(4), entry(5)];
-    const r = placePrefix(priority, rest, 4, packFn);
+    const r = place(priority, rest, 4, packFn);
     expect(r.placed).toBe(2);
     expect(r.wires).toHaveLength(4);
     expect(r.wires.flatMap((w) => w.filters.flatMap((f) => f.entries)).sort()).toEqual([
@@ -159,10 +159,34 @@ describe("placement and compaction choice (C1b)", () => {
     ]);
     // The budget is never exceeded.
     for (const slots of [0, 1, 2, 3, 5, 9]) {
-      const p = placePrefix(priority, rest, slots, packFn);
+      const p = place(priority, rest, slots, packFn);
       expect(p.wires.length).toBeLessThanOrEqual(slots);
     }
-    expect(placePrefix(priority, rest, 1, packFn).placed).toBe(-1);
+    expect(place(priority, rest, 1, packFn).placed).toBe(-1);
+  });
+
+  it("skips an entry that does not fit instead of stopping there (B1)", () => {
+    // One filter per wire: A's wire has room for Z (same kinds) but not for Y (other kinds).
+    const fn = (es: readonly PlanEntry<number>[]) => pack(es, opts({ maxFilters: 1 }));
+    const a = entry(1, 1000, [1, 1111]);
+    const y = entry(2, 1000, [7]);
+    const z = entry(3, 1000, [1, 1111]);
+    const r = place([a], [y, z], 1, fn);
+    expect(r.placed).toBe(1);
+    expect(r.entries.map((e) => e.ref)).toEqual([3]);
+    expect(r.wires).toHaveLength(1);
+    expect(r.wires[0]?.filters[0]?.entries.sort()).toEqual([1, 3]);
+    // Past a kinds set that no longer fits, its later new pubkeys are skipped, but one that is
+    // already placed with it still shares its #p value.
+    const fn2 = (es: readonly PlanEntry<number>[]) =>
+      pack(es, opts({ maxFilters: 1, maxPubkeysPerFilter: 1 }));
+    const p = place(
+      [],
+      [entry(1, 1000, [7]), entry(2, 1000, [7]), entry(3, 1000, [7], pk(1))],
+      1,
+      fn2,
+    );
+    expect(p.entries.map((e) => e.ref)).toEqual([1, 3]);
   });
 
   it("orders victims: fewest live, then most dead, then oldest", () => {

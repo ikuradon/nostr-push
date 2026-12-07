@@ -26,6 +26,9 @@ export interface HandleRow {
   challenge_attempts: number;
 }
 
+/** Bumped with every schema change; `#migrate` upgrades older files. */
+export const SCHEMA_VERSION = 1;
+
 export const hashSecret = (s: string): string => createHash("sha256").update(s).digest("hex");
 
 export class HandleStore {
@@ -53,6 +56,50 @@ export class HandleStore {
         challenge_attempts INTEGER NOT NULL DEFAULT 0
       );
     `);
+    this.#migrate();
+  }
+
+  /**
+   * Upgrades files from earlier versions (PRAGMA user_version). 0 → 1 adds the
+   * device-possession columns. Handles issued before the check existed are kept verified
+   * (grandfathered): marking them unverified would answer `404` to their gateways, which
+   * then mark every subscription on them `gone`. Their next token change is challenged.
+   */
+  #migrate(): void {
+    const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
+      .user_version;
+    if (version >= SCHEMA_VERSION) {
+      return;
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const cols = new Set(
+        (this.db.prepare("PRAGMA table_info(handles)").all() as { name: string }[]).map(
+          (c) => c.name,
+        ),
+      );
+      const add: [string, string][] = [
+        ["verified", "INTEGER NOT NULL DEFAULT 0"],
+        ["pending_token", "TEXT"],
+        ["challenge_hash", "TEXT"],
+        ["challenge_expires", "INTEGER NOT NULL DEFAULT 0"],
+        ["challenge_attempts", "INTEGER NOT NULL DEFAULT 0"],
+      ];
+      const legacy = !cols.has("verified");
+      for (const [name, type] of add) {
+        if (!cols.has(name)) {
+          this.db.exec(`ALTER TABLE handles ADD COLUMN ${name} ${type}`);
+        }
+      }
+      if (legacy) {
+        this.db.exec("UPDATE handles SET verified = 1");
+      }
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
   }
 
   insert(row: HandleRow): void {

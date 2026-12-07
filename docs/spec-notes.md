@@ -143,7 +143,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     key, matching RFC 8292 §4.2.
 26. **Handle issuance API.** The NIP leaves the app ↔ bridge API private; the example's
     `POST /v1/handles`, the device-possession challenge (`verify`) and the proof re-issue
-    for additional accounts on one device are its own design.
+    for additional accounts on one device are its own design. Handles from before the challenge
+    existed are grandfathered as verified on upgrade: answering `404` for them would make
+    their gateways mark every subscription `gone`.
 27. **Recovery after a bridge `410`.** A token change keeps the bridge endpoint, but the
     gateway already marked the subscription `gone`. The NIP's revive paths (`PUT /endpoint`
     or a re-create) both need a fresh `bridge_proof`; nothing in the NIP lets a bridge tell

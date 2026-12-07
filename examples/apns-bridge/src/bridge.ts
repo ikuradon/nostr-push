@@ -375,13 +375,24 @@ export class Bridge {
     return row;
   }
 
-  /** The rest of a delivery, for a row `authorizeDelivery` returned. */
+  /**
+   * The rest of a delivery, for a row `authorizeDelivery` returned. The handle is read again
+   * here, after the body arrived: a revocation or a verified token change that completed
+   * meanwhile is honoured (the device token used is the current one).
+   */
   async forward(
-    row: HandleRow,
+    authorized: HandleRow,
     headers: Record<string, string | string[] | undefined>,
     body: Uint8Array,
   ): Promise<BridgeResult> {
-    const handle = row.handle;
+    const handle = authorized.handle;
+    const row = this.#store.get(handle);
+    if (!row || row.environment !== authorized.environment || !row.verified) {
+      return error(404, "unknown_handle");
+    }
+    if (row.vapid_key !== authorized.vapid_key) {
+      return error(403, "vapid_key");
+    }
     const h = this.#log.handle(handle);
     if (row.revoked || row.token_invalid) {
       return error(410, "gone");

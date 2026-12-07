@@ -52,7 +52,9 @@ node --env-file=.env examples/apns-bridge/dist/main.js
 
 In this order, so nothing about a handle is disclosed and nothing is forwarded to an
 unauthenticated sender. Steps 1–3 run on the headers before the body is read, so an
-unauthenticated oversized request also gets `401`/`403`, never `413`:
+unauthenticated oversized request also gets `401`/`403`, never `413`. Steps 4–7 use the
+handle as read again after the body arrived, so a revocation or a verified token change that
+completed meanwhile applies to the delivery:
 
 1. VAPID `Authorization` missing, malformed, badly signed, wrong `aud` or expired → `401`.
 2. Unknown or not yet verified handle, or the path's environment differs from the handle's →
@@ -106,6 +108,13 @@ times out (about 30 seconds).
 - **Token changes.** When `didRegisterForRemoteNotificationsWithDeviceToken` reports a new
   token, call `PUT /v1/handles/<handle>/token` and answer the challenge with `verify`; the
   endpoint stays the same, so gateway subscriptions that are still `active` need no change.
+
+## Upgrading
+
+The handle store records its schema version (`PRAGMA user_version`) and upgrades older files
+on open. Handles issued before the device-possession check are kept verified, so their
+gateways keep delivering (an unverified handle answers `404`, which a gateway reads as
+`gone`); their next token change is challenged like any other.
 
 ## Recovery after `410`
 

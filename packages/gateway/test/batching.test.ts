@@ -233,45 +233,49 @@ describe("C1 relay limits", () => {
     },
   );
 
-  it("converges after several wires are refused in one burst", async () => {
-    h.relay.nip11 = {};
-    h.relay.maxSubs = 4;
-    await h.start({
-      timing: { probeIntervalSeconds: 3600, reqTimeoutSeconds: 2 },
-      reqPlanning: {
-        batchWindowMs: 600,
-        maxPubkeysPerFilter: 4,
-        limits: { "*": { max_filters: 1 } },
-      },
-    });
-    await waitFor(() => watcher().priv.state === "authenticated", 8000, "authenticated");
-    const people = users(12);
-    const subs: Sub[] = [];
-    // Three wires of one subscription each, then nine newcomers in one window: three wires,
-    // two of them over the relay's limit.
-    for (const [i, u] of people.slice(0, 3).entries()) {
-      subs.push(
-        await h.subscribe(u.sk, await h.push.device(`d${i}`), {
-          preferences: { categories: ["dm"] },
-        }),
-      );
-      await waitFor(() => wiresSince("priv").length === i + 1, 8000, "own wire");
-      await waitFor(() => h.gateway.health().ok, 8000, "covered");
-    }
-    subs.push(
-      ...(await Promise.all(
-        people.slice(3).map(async (u, i) =>
-          h.subscribe(u.sk, await h.push.device(`d${i + 3}`), {
+  it.each(["closed", "notice"] as const)(
+    "converges after several wires are refused in one burst (%s refusals)",
+    async (mode) => {
+      h.relay.nip11 = {};
+      h.relay.maxSubs = 4;
+      h.relay.subLimitMode = mode;
+      await h.start({
+        timing: { probeIntervalSeconds: 3600, reqTimeoutSeconds: 2 },
+        reqPlanning: {
+          batchWindowMs: 600,
+          maxPubkeysPerFilter: 4,
+          limits: { "*": { max_filters: 1 } },
+        },
+      });
+      await waitFor(() => watcher().priv.state === "authenticated", 8000, "authenticated");
+      const people = users(12);
+      const subs: Sub[] = [];
+      // Three wires of one subscription each, then nine newcomers in one window: three wires,
+      // two of them over the relay's limit.
+      for (const [i, u] of people.slice(0, 3).entries()) {
+        subs.push(
+          await h.subscribe(u.sk, await h.push.device(`d${i}`), {
             preferences: { categories: ["dm"] },
           }),
-        ),
-      )),
-    );
-    await waitFor(() => h.gateway.health().ok, 25000, "all covered");
-    expect(h.relay.refusedReqs).toBeGreaterThanOrEqual(2);
-    expect(watcher().planning().maxSubscriptions.priv).toBeLessThan(20);
-    expect(h.relay.reqs.length).toBeLessThan(40);
-  });
+        );
+        await waitFor(() => wiresSince("priv").length === i + 1, 8000, "own wire");
+        await waitFor(() => h.gateway.health().ok, 8000, "covered");
+      }
+      subs.push(
+        ...(await Promise.all(
+          people.slice(3).map(async (u, i) =>
+            h.subscribe(u.sk, await h.push.device(`d${i + 3}`), {
+              preferences: { categories: ["dm"] },
+            }),
+          ),
+        )),
+      );
+      await waitFor(() => h.gateway.health().ok, 25000, "all covered");
+      expect(h.relay.refusedReqs).toBeGreaterThanOrEqual(2);
+      expect(watcher().planning().maxSubscriptions.priv).toBeLessThan(20);
+      expect(h.relay.reqs.length).toBeLessThan(40);
+    },
+  );
 
   it("a generic rate-limited CLOSED backs off and does not lower the limit", async () => {
     await h.start({ timing: { probeIntervalSeconds: 3600, reqTimeoutSeconds: 1 } });

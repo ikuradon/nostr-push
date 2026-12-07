@@ -4,6 +4,7 @@ import type { RecordStore } from "@nostr-push/sw/store";
 import type { NostrPushClient } from "../client.ts";
 import type { FailOutcome, Outcome } from "../outcome.ts";
 import type { subscribeWithKey } from "../push.ts";
+import type { Verifier } from "../verifier.ts";
 import type { DmConsent } from "./consent.ts";
 
 /** A category other than `dm` (DM is changed only with a consent token). */
@@ -168,6 +169,12 @@ export interface UpkeepOptions {
 }
 
 export interface NostrPushOptions {
+  /**
+   * Signature check for every event the manager relies on (NIP-98 events of the bound signer,
+   * fetched events). `@nostr-push/sdk/manager` defaults to the built-in verifier;
+   * `@nostr-push/sdk/manager/core` requires one (and ships no curve code).
+   */
+  verifier?: Verifier;
   /** Gateway URL or origin; may also be set later with `setGateway`. Loaded by `start()`. */
   gateway?: string;
   /** NIP-07-shaped signer, or one per account; called only in interactive operations. Default `window.nostr`. */
@@ -187,6 +194,9 @@ export interface NostrPushOptions {
   log?: (op: string, summary: string) => void;
   platform?: Partial<PlatformSeams>;
 }
+
+/** Options of `@nostr-push/sdk/manager/core`'s `createNostrPush`: the verifier is required. */
+export type NostrPushCoreOptions = NostrPushOptions & { verifier: Verifier };
 
 export interface NostrPush {
   /** The current snapshot (same as `getSnapshot()`). */

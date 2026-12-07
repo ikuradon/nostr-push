@@ -13,7 +13,7 @@ import {
   MESSAGE_SYNC,
 } from "@nostr-push/sw/messages";
 import { IndexedDbRecordStore, type RecordStore, type RoutingRecord } from "@nostr-push/sw/store";
-import { bindSigner, neverSigner } from "../binding.ts";
+import { bindSignerWith, neverSigner } from "../binding.ts";
 import { NostrPushClient } from "../client.ts";
 import { SignerMismatchError } from "../errors.ts";
 import {
@@ -25,6 +25,7 @@ import {
   safeSummary,
 } from "../outcome.ts";
 import { windowNostrSigner } from "../signer.ts";
+import type { Verifier } from "../verifier.ts";
 import { type DmConsent, makeConsent } from "./consent.ts";
 import type { Ctx } from "./context.ts";
 import * as life from "./lifecycle.ts";
@@ -57,6 +58,7 @@ import type {
   LowLevelContext,
   ManagedSettings,
   NostrPush,
+  NostrPushCoreOptions,
   NostrPushOptions,
   PlatformSeams,
   PublicCategory,
@@ -129,6 +131,8 @@ const frozen = (s: PushState): PushState => {
 
 export class Manager implements NostrPush, Ctx {
   readonly platform: PlatformSeams;
+  /** Checks every signature the manager relies on (NIP-98 events, fetched events). */
+  readonly verifier: Verifier;
   readonly defaultCategories: PublicCategory[] | undefined;
   readonly upkeepOptions: UpkeepOptions;
   readonly #opts: NostrPushOptions;
@@ -160,7 +164,13 @@ export class Manager implements NostrPush, Ctx {
   #upkeepAgain = false;
   #lastUpkeepAt: number | undefined;
 
-  constructor(opts: NostrPushOptions) {
+  constructor(opts: NostrPushCoreOptions) {
+    if (typeof opts.verifier !== "function") {
+      throw new TypeError(
+        "the manager needs a verifier (e.g. verifyEvent from @nostr-push/sdk/verify)",
+      );
+    }
+    this.verifier = opts.verifier;
     if (opts.store && typeof opts.store.updateValue !== "function") {
       throw new TypeError("the manager needs a RecordStore with updateValue");
     }
@@ -380,7 +390,9 @@ export class Manager implements NostrPush, Ctx {
 
   boundSigner(account: string): Nip07Signer | undefined {
     const raw = this.#rawSigner(account);
-    return raw ? bindSigner(this.#timed(raw), account, () => this.#account) : undefined;
+    return raw
+      ? bindSignerWith(this.#timed(raw), account, () => this.#account, this.verifier)
+      : undefined;
   }
 
   opSigner(account: string): Nip07Signer | undefined {

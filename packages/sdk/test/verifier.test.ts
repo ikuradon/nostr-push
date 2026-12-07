@@ -14,6 +14,9 @@ import {
   type Verifier,
   verifyFetched,
 } from "../src/index.ts";
+import { createNostrPush as createCorePush } from "../src/manager/core-index.ts";
+import { createNostrPush } from "../src/manager/index.ts";
+import { createTestPush } from "../src/testing/index.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";
@@ -211,5 +214,50 @@ describe("@nostr-push/sdk/verify", () => {
     expect(verifyEvent(note)).toBe(true);
     expect(verifyEvent({ ...note, sig: sign("x").sig })).toBe(false);
     expect(verifyEvent(null as unknown as NostrEvent)).toBe(false);
+  });
+});
+
+describe("manager entries", () => {
+  const gateway = "https://push.example.com";
+
+  it("@nostr-push/sdk/manager/core throws TypeError without a verifier", () => {
+    const bad = [{ gateway }, { gateway, verifier: undefined }, { gateway, verifier: "yes" }];
+    for (const opts of bad) {
+      expect(() => createCorePush(opts as never)).toThrow(TypeError);
+    }
+    createCorePush({ gateway, verifier: always }).dispose();
+  });
+
+  it("@nostr-push/sdk/manager: verifier optional (built-in), but a non-function throws", () => {
+    createNostrPush({ gateway }).dispose();
+    createNostrPush({ gateway, verifier: always }).dispose();
+    expect(() => createNostrPush({ gateway, verifier: 1 as never })).toThrow(TypeError);
+  });
+
+  it("the manager checks NIP-98 events of the bound signer with the injected verifier", async () => {
+    const seen: number[] = [];
+    const t = createTestPush({
+      options: {
+        verifier: (e) => {
+          seen.push(e.kind);
+          return verifyEvent(e);
+        },
+      },
+    });
+    await t.push.start();
+    await t.push.setAccount(t.signer.pubkey);
+    expect(await t.push.enable()).toMatchObject({ ok: true });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(new Set(seen)).toEqual(new Set([27235]));
+    t.push.dispose();
+  });
+
+  it("a refusing verifier: nothing is sent to the gateway", async () => {
+    const t = createTestPush({ options: { verifier: async () => false } });
+    await t.push.start();
+    await t.push.setAccount(t.signer.pubkey);
+    expect(await t.push.enable()).toMatchObject({ ok: false, reason: "accountMismatch" });
+    expect(t.gateway.bodies("POST", /^\/v1\/subscriptions$/)).toHaveLength(0);
+    t.push.dispose();
   });
 });

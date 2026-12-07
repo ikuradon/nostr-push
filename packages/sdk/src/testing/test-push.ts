@@ -2,6 +2,7 @@
 import { MemoryRecordStore } from "@nostr-push/sw/store";
 import { facade, Manager } from "../manager/core.ts";
 import type { NostrPush, NostrPushOptions } from "../manager/types.ts";
+import { verifyEvent } from "../verify.ts";
 import {
   FakeBroadcastHub,
   FakeClock,
@@ -68,6 +69,7 @@ export const createTestPush = (over: TestPushOverrides = {}): TestPush => {
     ...(configured !== null ? { gateway: configured } : {}),
     signer,
     store,
+    verifier: verifyEvent,
     ...options,
     platform: {
       support: () => "supported",

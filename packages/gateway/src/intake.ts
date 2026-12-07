@@ -1,0 +1,313 @@
+/**
+ * Evaluates one event for one subscription and commits the result durably
+ * (GUIDE §1.3, §1.4, §1.6, §1.8): classification, read authorisation, preferences, mutes,
+ * freshness, then seen id + queued push (+ live checkpoint) in one transaction.
+ */
+import {
+  type Category,
+  classifyEvent,
+  type EventPayload,
+  type FilterGroup,
+  fromFor,
+  groupOfCategory,
+  isProtected,
+  KIND,
+  type NostrEvent,
+  PUBLIC_KINDS,
+  previewText,
+  tagValues,
+} from "@nostr-push/protocol";
+import type { GatewayConfig } from "./config.ts";
+import type { Store, SubscriptionRow } from "./db.ts";
+import type { Logger } from "./log.ts";
+import type { Metrics } from "./metrics.ts";
+import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
+
+const TWO_DAYS = 2 * 86400;
+
+export type Phase = "baseline" | "catchup" | "live";
+
+export interface IntakeContext {
+  sub: SubscriptionRow;
+  relay: string;
+  group: FilterGroup;
+  conn: "anon" | "priv";
+  /** Whether this REQ owns the (sub, relay, group) checkpoint. */
+  primary: boolean;
+  phase: Phase;
+  /** Frozen checkpoint T during catch-up. */
+  checkpoint: number | undefined;
+  receivedAt: number;
+}
+
+export type Outcome =
+  | "duplicate"
+  | "baseline"
+  | "not-candidate"
+  | "denied"
+  | "filtered"
+  | "muted"
+  | "suppressed"
+  | "stale"
+  | "queued"
+  | "coalesced";
+
+/** Push headers per category (GUIDE §1.7). */
+export const deliveryClass = (
+  category: string,
+): { ttl: number; urgency: "high" | "normal" | "low" } => {
+  switch (category) {
+    case "dm":
+    case "reply":
+    case "mention":
+      return { ttl: 86400, urgency: "high" };
+    case "zap":
+      return { ttl: 86400, urgency: "normal" };
+    default:
+      return { ttl: 3600, urgency: "low" };
+  }
+};
+
+export interface IntakeDeps {
+  store: Store;
+  config: GatewayConfig;
+  policy: ReadPolicy;
+  /** Anonymous read of one event id from the relay (the "anonymous read" of GUIDE §1.6). */
+  anonymousLookup: (relay: string, id: string) => Promise<boolean>;
+  metrics: Metrics;
+  logger: Logger;
+  /** Called after a push was queued. */
+  onQueued: () => void;
+  now: () => number;
+}
+
+export class Intake {
+  readonly #d: IntakeDeps;
+
+  constructor(deps: IntakeDeps) {
+    this.#d = deps;
+  }
+
+  async process(ctx: IntakeContext, event: NostrEvent): Promise<Outcome> {
+    const outcome = await this.#process(ctx, event);
+    this.#d.metrics.inc("nostr_push_events_evaluated_total", { outcome });
+    return outcome;
+  }
+
+  #commitSeen(ctx: IntakeContext, eventId: string): void {
+    const { store } = this.#d;
+    store.tx(() => {
+      store.markSeen(ctx.sub.id, eventId, ctx.receivedAt);
+      if (ctx.phase === "live" && ctx.primary) {
+        store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, ctx.receivedAt);
+      }
+    });
+  }
+
+  async #process(ctx: IntakeContext, event: NostrEvent): Promise<Outcome> {
+    const { store, config, policy } = this.#d;
+    const { sub } = ctx;
+    if (store.isSeen(sub.id, event.id)) {
+      return "duplicate";
+    }
+    const category = classifyEvent(event, sub.pubkey);
+    if (!category || groupOfCategory(category) !== ctx.group) {
+      this.#commitSeen(ctx, event.id);
+      return "not-candidate";
+    }
+    if (ctx.phase === "baseline") {
+      // Everything before EOSE of the first REQ is marked seen without notifying.
+      this.#commitSeen(ctx, event.id);
+      return "baseline";
+    }
+
+    // Read authorisation (GUIDE §1.6, §2.1). Unknown means omit / deny.
+    const protectedEvent = isProtected(event);
+    let recipientMay = false;
+    let anonymousReadable = false;
+    if (ctx.conn === "anon") {
+      recipientMay = true;
+      anonymousReadable = !protectedEvent;
+    } else {
+      if (PUBLIC_KINDS.includes(event.kind) && !protectedEvent) {
+        if (await this.#d.anonymousLookup(ctx.relay, event.id)) {
+          recipientMay = true;
+          anonymousReadable = true;
+        }
+      }
+      if (!recipientMay) {
+        recipientMay = (await policy.mayRead(sub.pubkey, event)) === "allow";
+        anonymousReadable =
+          recipientMay && !protectedEvent && (await policy.mayRead(ANONYMOUS, event)) === "allow";
+      }
+      if (store.isSeen(sub.id, event.id)) {
+        return "duplicate";
+      }
+    }
+    if (!recipientMay) {
+      this.#commitSeen(ctx, event.id);
+      return "denied";
+    }
+
+    const filtered = this.#filter(sub, category, event);
+    if (filtered) {
+      this.#commitSeen(ctx, event.id);
+      return filtered;
+    }
+
+    // Freshness (GUIDE §1.4 rule 5).
+    const M = config.timing.marginSeconds;
+    const T =
+      ctx.phase === "catchup" && ctx.checkpoint !== undefined ? ctx.checkpoint : ctx.receivedAt;
+    const isWrap = event.kind === KIND.sealedGiftWrap;
+    const stale = isWrap
+      ? event.created_at < T - TWO_DAYS - M
+      : event.created_at < T - M || event.created_at < sub.created_at;
+    if (stale || event.created_at > ctx.receivedAt + M) {
+      store.tx(() => {
+        store.markSeen(sub.id, event.id, ctx.receivedAt);
+        if (ctx.phase === "catchup") {
+          // Drops after a disconnection are reported as a gap.
+          store.setGap(sub.id, Math.min(event.created_at, T - M), ctx.receivedAt);
+        }
+        if (ctx.phase === "live" && ctx.primary) {
+          store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, ctx.receivedAt);
+        }
+      });
+      return "stale";
+    }
+
+    const payload: EventPayload = {
+      v: 1,
+      to: sub.pubkey,
+      sub: sub.id,
+      id: event.id,
+      relay: ctx.relay,
+      kind: event.kind,
+      category,
+    };
+    if (category !== "dm") {
+      payload.created_at = event.created_at;
+      if (anonymousReadable && !protectedEvent) {
+        payload.from = event.pubkey;
+        const preview = previewText(event);
+        if (preview !== undefined) {
+          payload.preview = preview;
+        }
+      }
+    }
+    const outcome = this.#commitPush(ctx, event.id, category, payload);
+    if (outcome === "queued") {
+      this.#d.onQueued();
+    }
+    return outcome;
+  }
+
+  #filter(
+    sub: SubscriptionRow,
+    category: Category,
+    event: NostrEvent,
+  ): "filtered" | "muted" | "suppressed" | undefined {
+    const { store } = this.#d;
+    const prefs = sub.preferences;
+    if (!prefs.categories.includes(category)) {
+      return "filtered";
+    }
+    if (store.isSuppressed(sub.id, event.id)) {
+      return "suppressed";
+    }
+    if (category === "dm") {
+      // `dm` takes no sender filter; gift wraps hide the sender.
+      return undefined;
+    }
+    const from = fromFor(prefs, category);
+    if (from === "none") {
+      return "filtered";
+    }
+    if (from === "follows") {
+      const contacts = store.getList(sub.id, KIND.contacts);
+      if (!contacts || !tagValues(contacts, "p").includes(event.pubkey)) {
+        return "filtered";
+      }
+    } else if (from !== "all") {
+      return "filtered";
+    }
+    if (this.#muted(sub, event)) {
+      return "muted";
+    }
+    return undefined;
+  }
+
+  #muted(sub: SubscriptionRow, event: NostrEvent): boolean {
+    // Only the advertised mute type (`pubkeys`) applies.
+    if (sub.preferences.mutes.pubkeys?.includes(event.pubkey)) {
+      return true;
+    }
+    if (sub.preferences.public_mute_list) {
+      const list = this.#d.store.getList(sub.id, KIND.muteList);
+      if (list && tagValues(list, "p").includes(event.pubkey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Seen id, storm accounting, queued push and live checkpoint in one transaction. */
+  #commitPush(
+    ctx: IntakeContext,
+    eventId: string,
+    category: Category,
+    payload: EventPayload,
+  ): "queued" | "coalesced" {
+    const { store, config } = this.#d;
+    const { sub } = ctx;
+    const now = ctx.receivedAt;
+    const { burstLimit, burstWindowSeconds } = config.timing;
+    const cls = deliveryClass(category);
+    return store.tx(() => {
+      store.markSeen(sub.id, eventId, now);
+      if (ctx.phase === "live" && ctx.primary) {
+        store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, now);
+      }
+      const storm = store.getStorm(sub.id);
+      const inWindow = storm !== undefined && now < storm.window_start + burstWindowSeconds;
+      if (inWindow && storm.sent >= burstLimit) {
+        store.putStorm(sub.id, { ...storm, suppressed: storm.suppressed + 1 });
+        if (!store.hasCoalesced(sub.id)) {
+          store.enqueue({
+            sub_id: sub.id,
+            endpoint_rev: sub.endpoint_rev,
+            payload: null,
+            kind: "coalesced",
+            category: null,
+            ttl: 86400,
+            urgency: "normal",
+            deadline: Math.min(storm.window_start + burstWindowSeconds + 86400, sub.expires_at),
+            next_at: storm.window_start + burstWindowSeconds,
+            created_at: now,
+          });
+        }
+        return "coalesced";
+      }
+      store.putStorm(
+        sub.id,
+        inWindow
+          ? { ...storm, sent: storm.sent + 1 }
+          : { window_start: now, sent: 1, suppressed: storm?.suppressed ?? 0 },
+      );
+      store.enqueue({
+        sub_id: sub.id,
+        endpoint_rev: sub.endpoint_rev,
+        payload: JSON.stringify(payload),
+        kind: "event",
+        category,
+        ttl: cls.ttl,
+        urgency: cls.urgency,
+        deadline: Math.min(now + cls.ttl, sub.expires_at),
+        next_at: now,
+        created_at: now,
+      });
+      return "queued";
+    });
+  }
+}

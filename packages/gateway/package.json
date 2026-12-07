@@ -1,0 +1,32 @@
+{
+  "name": "@nostr-push/gateway",
+  "version": "0.1.0",
+  "description": "Reference NIP-WP push gateway (relay-attached mode)",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "nostr-push-gateway": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "@nostr-push/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "dev": "node --conditions=@nostr-push/source src/main.ts",
+    "vapid": "node --conditions=@nostr-push/source src/vapid-keys.ts"
+  },
+  "dependencies": {
+    "@nostr-push/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2",
+    "ws": "^8.23.1"
+  }
+}

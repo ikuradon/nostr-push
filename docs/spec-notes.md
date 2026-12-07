@@ -45,3 +45,34 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     it looks for the record again, so whichever runs second posts the code.
 11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is out of scope until
     stage 2 (NIP-9A ingest); `switchGateway` performs the other steps.
+
+## Gateway (`packages/gateway`)
+
+12. **`private_mutes` when not advertised.** The gateway advertises `private_mutes: false` and
+    answers `400 preference` to a create or PATCH that sets a ciphertext. The NIP does not name
+    the error for an unadvertised optional field; `preference` was chosen because the field is
+    a preference.
+13. **Re-create body.** A create that matches a live subscription (same pubkey and endpoint)
+    returns the stored settings with a new token and only takes the new `keys` and VAPID key;
+    `lists`, `preferences`, `relays` and `label` in the body are ignored, as the NIP's "stored
+    settings stay" reads. A revived `gone` subscription becomes `active` again.
+14. **Endpoints without `push_origins`.** When the operator configures no `push_origins`, every
+    endpoint that passes the endpoint rules is accepted as `pending_activation` and an
+    activation push is sent. The NIP describes activation but not this default.
+15. **Re-create at the limit.** A re-create is checked before the subscription limit (it
+    replaces itself); an expired subscription on the same endpoint is deleted first, then
+    the limit applies.
+16. **Checkpoints with two connections.** The freshness checkpoint is kept per (subscription,
+    relay, filter group, connection), because the privileged and anonymous REQs on one relay
+    reach EOSE independently. The NIP speaks of one checkpoint per relay.
+17. **`gap`.** Reported when a catch-up window was clamped to the retention bound, or when an
+    event was dropped as stale after a disconnection. The NIP defines `gap` as "the latest
+    window the gateway could not cover" and makes `readiness` `ok` require `gap: null`, but
+    does not say when a gap stops counting. The gateway keeps the latest gap, so readiness
+    stays `degraded` after one; an expiry rule (for example clearing it after R) should be
+    specified.
+18. **`missing_lists` in relay-attached mode.** Reported only for lists the stored
+    preferences need (`kind:3` for `follows`, `kind:10000` for `public_mute_list`), whatever
+    the relay set; the gateway does not fetch lists itself in stage 1. Per the NIP's
+    parenthetical ("a subscription with no external sources needs no lists") these do not
+    affect `readiness`, although `follows` filtering without `kind:3` drops every sender.

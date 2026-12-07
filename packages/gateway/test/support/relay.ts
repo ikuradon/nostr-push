@@ -1,0 +1,198 @@
+/**
+ * In-process test relay: NIP-01, NIP-42 AUTH, and a privileged-reader allowlist (the
+ * "read grant" of GUIDE §2.1, as in the reference strfry patch). Restricted events (DM kinds,
+ * or any event carrying a test-only `["acl", <pubkey>]` tag) are served only to an
+ * authenticated pubkey allowed by the policy, or to a privileged reader.
+ */
+import { randomBytes } from "node:crypto";
+import type { AddressInfo } from "node:net";
+import { type NostrEvent, verifyEvent } from "@nostr-push/protocol";
+import { type WebSocket, WebSocketServer } from "ws";
+
+interface Filter {
+  ids?: string[];
+  kinds?: number[];
+  authors?: string[];
+  since?: number;
+  until?: number;
+  limit?: number;
+  [tag: string]: unknown;
+}
+
+const RESTRICTED_KINDS = [4, 1059];
+
+export const isRestricted = (e: NostrEvent): boolean =>
+  RESTRICTED_KINDS.includes(e.kind) || e.tags.some((t) => t[0] === "acl");
+
+/** The relay's per-event policy, reproduced by the gateway's `may_read` hook in tests. */
+export const relayPolicy = (who: string | "anonymous", e: NostrEvent): "allow" | "deny" => {
+  if (!isRestricted(e)) {
+    return "allow";
+  }
+  if (who === "anonymous") {
+    return "deny";
+  }
+  if (e.pubkey === who) {
+    return "allow";
+  }
+  const acl = e.tags.filter((t) => t[0] === "acl").map((t) => t[1]);
+  if (acl.length > 0) {
+    return acl.includes(who) ? "allow" : "deny";
+  }
+  return e.tags.some((t) => t[0] === "p" && t[1] === who) ? "allow" : "deny";
+};
+
+const matches = (f: Filter, e: NostrEvent): boolean => {
+  if (f.ids && !f.ids.includes(e.id)) {
+    return false;
+  }
+  if (f.kinds && !f.kinds.includes(e.kind)) {
+    return false;
+  }
+  if (f.authors && !f.authors.includes(e.pubkey)) {
+    return false;
+  }
+  if (f.since !== undefined && e.created_at < f.since) {
+    return false;
+  }
+  if (f.until !== undefined && e.created_at > f.until) {
+    return false;
+  }
+  for (const [k, v] of Object.entries(f)) {
+    if (k.startsWith("#") && Array.isArray(v)) {
+      const name = k.slice(1);
+      if (!e.tags.some((t) => t[0] === name && (v as string[]).includes(t[1] as string))) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+interface Client {
+  ws: WebSocket;
+  challenge: string;
+  authed: string | undefined;
+  subs: Map<string, Filter[]>;
+}
+
+export class TestRelay {
+  readonly events: NostrEvent[] = [];
+  readonly privilegedReaders = new Set<string>();
+  /** Received REQ log (for assertions). */
+  readonly reqs: { authed: string | undefined; subId: string; filters: Filter[] }[] = [];
+  #wss: WebSocketServer | undefined;
+  #clients = new Set<Client>();
+  port = 0;
+
+  get url(): string {
+    return `ws://127.0.0.1:${this.port}/`;
+  }
+
+  async start(port = 0): Promise<void> {
+    this.#wss = new WebSocketServer({ host: "127.0.0.1", port });
+    await new Promise<void>((resolve) => this.#wss?.once("listening", () => resolve()));
+    this.port = (this.#wss.address() as AddressInfo).port;
+    this.#wss.on("connection", (ws) => this.#onConnection(ws));
+  }
+
+  async stop(): Promise<void> {
+    for (const c of this.#clients) {
+      c.ws.terminate();
+    }
+    this.#clients.clear();
+    await new Promise<void>((resolve) =>
+      this.#wss ? this.#wss.close(() => resolve()) : resolve(),
+    );
+    this.#wss = undefined;
+  }
+
+  /** Drops every connection (clients reconnect). */
+  dropConnections(): void {
+    for (const c of this.#clients) {
+      c.ws.terminate();
+    }
+  }
+
+  #mayRead(c: Client, e: NostrEvent): boolean {
+    if (!isRestricted(e)) {
+      return true;
+    }
+    if (c.authed && this.privilegedReaders.has(c.authed)) {
+      return true;
+    }
+    return c.authed !== undefined && relayPolicy(c.authed, e) === "allow";
+  }
+
+  #onConnection(ws: WebSocket): void {
+    const c: Client = {
+      ws,
+      challenge: randomBytes(16).toString("hex"),
+      authed: undefined,
+      subs: new Map(),
+    };
+    this.#clients.add(c);
+    ws.on("close", () => this.#clients.delete(c));
+    ws.send(JSON.stringify(["AUTH", c.challenge]));
+    ws.on("message", (data) => {
+      let msg: unknown[];
+      try {
+        msg = JSON.parse(String(data)) as unknown[];
+      } catch {
+        return;
+      }
+      const [type, ...rest] = msg;
+      if (type === "EVENT") {
+        this.publish(rest[0] as NostrEvent, c);
+      } else if (type === "REQ") {
+        const subId = rest[0] as string;
+        const filters = rest.slice(1) as Filter[];
+        this.reqs.push({ authed: c.authed, subId, filters });
+        c.subs.set(subId, filters);
+        const out = this.events
+          .filter((e) => filters.some((f) => matches(f, e)) && this.#mayRead(c, e))
+          .sort((a, b) => b.created_at - a.created_at);
+        const limit = Math.min(...filters.map((f) => f.limit ?? Number.POSITIVE_INFINITY));
+        for (const e of out.slice(0, limit)) {
+          ws.send(JSON.stringify(["EVENT", subId, e]));
+        }
+        ws.send(JSON.stringify(["EOSE", subId]));
+      } else if (type === "CLOSE") {
+        c.subs.delete(rest[0] as string);
+      } else if (type === "AUTH") {
+        const e = rest[0] as NostrEvent;
+        const ok =
+          verifyEvent(e) &&
+          e.kind === 22242 &&
+          e.tags.some((t) => t[0] === "challenge" && t[1] === c.challenge);
+        if (ok) {
+          c.authed = e.pubkey;
+        }
+        ws.send(JSON.stringify(["OK", e.id, ok, ok ? "" : "auth-required: bad auth"]));
+      }
+    });
+  }
+
+  /** Stores an event and delivers it to matching live subscriptions. */
+  publish(e: NostrEvent, from?: Client): void {
+    const id = e.id;
+    if (!verifyEvent(e)) {
+      from?.ws.send(JSON.stringify(["OK", id, false, "invalid: bad signature"]));
+      return;
+    }
+    this.events.push(e);
+    from?.ws.send(JSON.stringify(["OK", e.id, true, ""]));
+    for (const c of this.#clients) {
+      for (const [subId, filters] of c.subs) {
+        if (filters.some((f) => matches(f, e)) && this.#mayRead(c, e)) {
+          c.ws.send(JSON.stringify(["EVENT", subId, e]));
+        }
+      }
+    }
+  }
+
+  /** Stores an event without delivering it live (as if written while nobody listened). */
+  store(e: NostrEvent): void {
+    this.events.push(e);
+  }
+}

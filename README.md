@@ -10,8 +10,9 @@ Packages (pnpm workspace, TypeScript, Node LTS):
 - `packages/protocol` — wire types, JSON Schemas and validators, relay URL normalisation, NIP-98, `bridge_proof`, Web Push crypto, shared fixtures.
 - `packages/sdk` — library-agnostic client SDK (NIP-07-shaped signer; NDK, nostr-tools and rx-nostr adapters).
 - `packages/sw` — dependency-free Service Worker module (`importScripts` and ESM).
+- `packages/gateway` — relay-attached reference gateway (HTTP API, SQLite, NIP-42 privileged reader, Web Push delivery) with integration tests against an in-process relay.
 
-Planned in pilot stage 1: a reference gateway and a sample APNs bridge.
+Planned in pilot stage 1: a sample APNs bridge.
 
 Spec ambiguities found while implementing are tracked in `docs/spec-notes.md`.
 

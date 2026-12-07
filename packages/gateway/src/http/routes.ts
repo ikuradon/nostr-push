@@ -1,0 +1,587 @@
+/** The NIP-WP operation table, well-known metadata, NIP-9A placeholders, health and metrics. */
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  activateSchema,
+  activationPayload,
+  type BridgeProof,
+  base64urlDecode,
+  base64urlEncode,
+  bytesEqual,
+  type ChangeBody,
+  type CreateBody,
+  changeSchema,
+  checkPreferences,
+  createSchema,
+  type Diagnostics,
+  type Entry,
+  endpointOrigin,
+  fillPreferences,
+  fillRelays,
+  formatErrors,
+  type GatewayMetadata,
+  type JsonSchema,
+  LIST_KINDS,
+  type ListsBody,
+  listsSchema,
+  matchPushOrigin,
+  type NostrEvent,
+  offeredRelays,
+  type RelaysInput,
+  type RenewBody,
+  type ReplaceEndpointBody,
+  randomId,
+  renewSchema,
+  replaceEndpointSchema,
+  type Settings,
+  type SourceName,
+  type SuppressBody,
+  sameEndpointOrigin,
+  suppressSchema,
+  testPayload,
+  unsupportedSources,
+  validate,
+  verifyEvent,
+  verifyNip98,
+  WELL_KNOWN_PATH,
+} from "@nostr-push/protocol";
+import type { BridgeVerifier } from "../bridge.ts";
+import type { GatewayConfig } from "../config.ts";
+import type { Store, SubscriptionRow } from "../db.ts";
+import type { Logger } from "../log.ts";
+import { checkUrl, EndpointRefused } from "../net.ts";
+import { ApiError, badRequest, notFound } from "./errors.ts";
+import { type Request, type Response, Router } from "./server.ts";
+
+export interface ApiContext {
+  config: GatewayConfig;
+  store: Store;
+  logger: Logger;
+  bridge: BridgeVerifier;
+  now(): number;
+  metadata(): GatewayMetadata;
+  /** Subscription created, changed, revived or activated: refresh relay REQs. */
+  onChanged(sub: SubscriptionRow): void;
+  /** Subscription deleted: drop REQs. */
+  onRemoved(id: string): void;
+  /** Queue a control push (activation or test). */
+  enqueueControl(sub: SubscriptionRow, payload: object): void;
+  diagnostics(sub: SubscriptionRow): Diagnostics;
+  health(): { ok: boolean; detail: Record<string, unknown> };
+  metricsText(): string;
+}
+
+const NIP98_REMEMBER_SECONDS = 600;
+const TEST_INTERVAL_SECONDS = 60;
+
+const hashToken = (token: string): string => createHash("sha256").update(token).digest("hex");
+
+const newToken = (): string => base64urlEncode(randomBytes(32));
+
+const parse = <T>(schema: JsonSchema, body: string | undefined): T => {
+  let v: unknown;
+  try {
+    v = body === undefined || body === "" ? {} : JSON.parse(body);
+  } catch {
+    throw badRequest("malformed JSON");
+  }
+  const r = validate<T>(schema, v);
+  if (!r.ok) {
+    throw badRequest(formatErrors(r.errors));
+  }
+  return r.value;
+};
+
+export const buildRouter = (ctx: ApiContext): Router => {
+  const { config, store } = ctx;
+  const api = config.apiPath;
+  const r = new Router();
+
+  const nip98 = async (req: Request): Promise<string> => {
+    const now = ctx.now();
+    const res = await verifyNip98(req.headers.authorization, {
+      url: req.url,
+      method: req.method,
+      body: req.body,
+      now,
+      checkAndRemember: (id) => store.checkAndRememberNip98(id, now + NIP98_REMEMBER_SECONDS),
+    });
+    if (!res.ok) {
+      throw new ApiError(401, "auth", `NIP-98 ${res.reason}`, { time: now });
+    }
+    return res.pubkey;
+  };
+
+  /** A live (not expired) subscription or 404. */
+  const live = (id: string | undefined): SubscriptionRow => {
+    const sub = id ? store.getSubscription(id) : undefined;
+    if (!sub || sub.expires_at <= ctx.now()) {
+      throw notFound();
+    }
+    return sub;
+  };
+
+  const bearerToken = (req: Request): string | undefined => {
+    const h = req.headers.authorization;
+    return h?.startsWith("Bearer ") ? h.slice(7).trim() : undefined;
+  };
+
+  const checkBearer = (sub: SubscriptionRow, token: string): void => {
+    const a = Buffer.from(hashToken(token), "hex");
+    const b = Buffer.from(sub.token_hash, "hex");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new ApiError(401, "invalid_token", "bearer token invalid");
+    }
+  };
+
+  const bearer = (req: Request): SubscriptionRow => {
+    const sub = live(req.params.id);
+    const token = bearerToken(req);
+    if (!token) {
+      throw new ApiError(401, "invalid_token", "bearer token required");
+    }
+    checkBearer(sub, token);
+    return sub;
+  };
+
+  const owned = async (req: Request): Promise<SubscriptionRow> => {
+    const pubkey = await nip98(req);
+    const sub = live(req.params.id);
+    if (sub.pubkey !== pubkey) {
+      throw notFound();
+    }
+    return sub;
+  };
+
+  const bearerOrNip98 = async (req: Request): Promise<SubscriptionRow> =>
+    bearerToken(req) !== undefined ? bearer(req) : owned(req);
+
+  const checkAccess = (pubkey: string): void => {
+    if (config.access === "closed" && !config.approvedPubkeys.has(pubkey)) {
+      throw new ApiError(403, "closed", "not approved on this gateway");
+    }
+  };
+
+  const checkVapid = (key: string): string => {
+    let bytes: Uint8Array;
+    try {
+      bytes = base64urlDecode(key);
+    } catch {
+      throw new ApiError(400, "vapid_key", "vapid_public_key unknown");
+    }
+    if (!bytesEqual(bytes, base64urlDecode(config.vapid.publicKey))) {
+      throw new ApiError(400, "vapid_key", "vapid_public_key unknown");
+    }
+    return config.vapid.publicKey;
+  };
+
+  const checkKeys = (keys: { p256dh: string; auth: string }) => {
+    try {
+      const p = base64urlDecode(keys.p256dh);
+      const a = base64urlDecode(keys.auth);
+      if (p.length !== 65 || p[0] !== 4 || a.length !== 16) {
+        throw new Error("bad key");
+      }
+      return { p256dh: base64urlEncode(p), auth: base64urlEncode(a) };
+    } catch {
+      throw badRequest("invalid keys");
+    }
+  };
+
+  /** Endpoint rules, push_origins and bridge proof. Returns whether activation is needed. */
+  const checkEndpoint = async (
+    endpoint: string,
+    recipient: string,
+    vapidKey: string,
+    p256dh: string,
+    proof: BridgeProof | undefined,
+  ): Promise<{ activation: boolean }> => {
+    try {
+      checkUrl(endpoint, { allowInsecure: config.allowInsecureEndpoints });
+    } catch (e) {
+      throw new ApiError(422, "endpoint", e instanceof EndpointRefused ? e.message : "refused");
+    }
+    if (!config.pushOrigins) {
+      return { activation: true };
+    }
+    const entry = matchPushOrigin(endpoint, config.pushOrigins);
+    if (!entry) {
+      throw new ApiError(422, "endpoint", "endpoint origin refused");
+    }
+    if (entry.proof) {
+      const res = await ctx.bridge.check(proof, {
+        endpoint,
+        vapidPublicKey: vapidKey,
+        recipient,
+        p256dh,
+      });
+      if (!res.ok) {
+        throw res.status === 503
+          ? new ApiError(
+              503,
+              "bridge_unavailable",
+              "bridge key document unreachable",
+              {},
+              res.retryAfter,
+            )
+          : new ApiError(422, "bridge_proof", "bridge proof missing or invalid");
+      }
+    }
+    return { activation: false };
+  };
+
+  const checkLists = (owner: string, lists: NostrEvent[] | undefined): NostrEvent[] => {
+    for (const e of lists ?? []) {
+      if (!LIST_KINDS.includes(e.kind) || e.pubkey !== owner || !verifyEvent(e)) {
+        throw badRequest("unverifiable list event");
+      }
+    }
+    return lists ?? [];
+  };
+
+  const checkPrefs = (body: { preferences?: CreateBody["preferences"]; relays?: RelaysInput }) => {
+    const meta = ctx.metadata();
+    const problem = checkPreferences(body.preferences, body.relays, meta.preferences, meta.limits);
+    if (problem) {
+      throw problem.error === "relay"
+        ? new ApiError(422, "relay", problem.message)
+        : new ApiError(400, problem.error, problem.message);
+    }
+  };
+
+  const grantExpiry = (requested: number | undefined): number => {
+    const now = ctx.now();
+    const max = now + config.limits.max_expiry_seconds;
+    if (requested !== undefined && requested <= now) {
+      throw badRequest("expires_at must be in the future");
+    }
+    return Math.min(requested ?? max, max);
+  };
+
+  const settingsOf = (sub: SubscriptionRow, unsupported: SourceName[] = []): Settings => ({
+    id: sub.id,
+    label: sub.label,
+    status: sub.status,
+    generation: sub.generation,
+    create_id: sub.create_id,
+    expires_at: sub.expires_at,
+    vapid_public_key: sub.vapid_key,
+    endpoint_origin: endpointOrigin(sub.endpoint),
+    preferences: sub.preferences,
+    relays: sub.relays,
+    callbacks: {},
+    unsupported,
+    has_private_mutes: sub.private_mutes !== null,
+    lists: store.listRefs(sub.id),
+  });
+
+  const ok = (body?: unknown, status = 200): Response =>
+    body === undefined ? { status } : { status, body };
+
+  // --- discovery --------------------------------------------------------------------
+
+  r.add("GET", WELL_KNOWN_PATH, () => ok(ctx.metadata()));
+  r.add("GET", "/healthz", () => {
+    const h = ctx.health();
+    return { status: h.ok ? 200 : 503, body: h };
+  });
+  r.add("GET", "/metrics", () => ({
+    status: 200,
+    text: ctx.metricsText(),
+    contentType: "text/plain; version=0.0.4",
+  }));
+
+  // --- subscriptions ----------------------------------------------------------------
+
+  r.add("POST", `${api}/subscriptions`, async (req) => {
+    const pubkey = await nip98(req);
+    const body = parse<CreateBody>(createSchema, req.body);
+    checkAccess(pubkey);
+    const vapidKey = checkVapid(body.vapid_public_key);
+    const keys = checkKeys(body.keys);
+    if (body.private_mutes !== undefined && !ctx.metadata().preferences.private_mutes) {
+      throw new ApiError(400, "preference", "private_mutes not advertised");
+    }
+    checkPrefs(body);
+    const { activation } = await checkEndpoint(
+      body.endpoint,
+      pubkey,
+      vapidKey,
+      keys.p256dh,
+      body.bridge_proof,
+    );
+    const lists = checkLists(pubkey, body.lists);
+    const now = ctx.now();
+    const token = newToken();
+
+    const existing = store.findByEndpoint(pubkey, body.endpoint);
+    if (existing && existing.expires_at > now) {
+      // Re-create: same id, new token, stored settings; only keys and VAPID key change.
+      const keysChanged = existing.p256dh !== keys.p256dh || existing.auth !== keys.auth;
+      const revived = existing.status === "gone";
+      store.updateSubscription(existing.id, {
+        p256dh: keys.p256dh,
+        auth: keys.auth,
+        vapid_key: vapidKey,
+        token_hash: hashToken(token),
+        endpoint_rev: existing.endpoint_rev + (keysChanged || revived ? 1 : 0),
+        auth_failures: 0,
+        ...(revived ? { status: "active" as const } : {}),
+      });
+      const sub = store.getSubscription(existing.id) as SubscriptionRow;
+      if (revived) {
+        ctx.onChanged(sub);
+      }
+      return ok({ ...settingsOf(sub), token }, 200);
+    }
+    if (existing) {
+      store.deleteSubscription(existing.id);
+    }
+    if (store.countCounted(pubkey) >= config.limits.max_subscriptions_per_pubkey) {
+      throw new ApiError(429, "limit", "max_subscriptions_per_pubkey reached");
+    }
+    const meta = ctx.metadata();
+    const unsupported = unsupportedSources(body.relays, meta);
+    const sub: SubscriptionRow = {
+      id: randomId(128),
+      pubkey,
+      endpoint: body.endpoint,
+      endpoint_rev: 1,
+      p256dh: keys.p256dh,
+      auth: keys.auth,
+      vapid_key: vapidKey,
+      label: body.label ?? null,
+      status: activation ? "pending_activation" : "active",
+      generation: 1,
+      create_id: body.create_id ?? null,
+      created_at: now,
+      expires_at: grantExpiry(body.expires_at),
+      preferences: fillPreferences(body.preferences, meta.preferences),
+      relays: offeredRelays(fillRelays(body.relays), unsupported),
+      private_mutes: null,
+      token_hash: hashToken(token),
+      last_delivery_at: null,
+      expiring_sent: 0,
+      activation_code: activation ? randomId(96) : null,
+      auth_failures: 0,
+      last_test_at: null,
+    };
+    store.tx(() => {
+      store.insertSubscription(sub);
+      for (const l of lists) {
+        store.putList(sub.id, l);
+      }
+    });
+    ctx.logger.info("subscription created", { sub: sub.id, user: ctx.logger.user(pubkey) });
+    if (activation && sub.activation_code) {
+      ctx.enqueueControl(sub, activationPayload(sub.pubkey, sub.id, sub.activation_code));
+    } else {
+      ctx.onChanged(sub);
+    }
+    return ok({ ...settingsOf(sub, unsupported), token }, 201);
+  });
+
+  r.add("GET", `${api}/subscriptions`, async (req) => {
+    const pubkey = await nip98(req);
+    checkAccess(pubkey);
+    const now = ctx.now();
+    const subscriptions: Entry[] = store
+      .listByPubkey(pubkey)
+      .filter((s) => s.expires_at > now)
+      .map((s) => ({
+        id: s.id,
+        label: s.label,
+        endpoint_origin: endpointOrigin(s.endpoint),
+        status: s.status,
+        generation: s.generation,
+        expires_at: s.expires_at,
+        created_at: s.created_at,
+        last_delivery_at: s.last_delivery_at,
+      }));
+    return ok({ subscriptions });
+  });
+
+  r.add("GET", `${api}/subscriptions/:id`, async (req) => ok(settingsOf(await owned(req))));
+
+  r.add("PATCH", `${api}/subscriptions/:id`, async (req) => {
+    const sub = await owned(req);
+    const body = parse<ChangeBody>(changeSchema, req.body);
+    if (body.generation !== sub.generation + 1) {
+      throw new ApiError(409, "generation", "stale generation", { generation: sub.generation });
+    }
+    if (typeof body.private_mutes === "string" && !ctx.metadata().preferences.private_mutes) {
+      throw new ApiError(400, "preference", "private_mutes not advertised");
+    }
+    checkPrefs(body);
+    const lists = checkLists(sub.pubkey, body.lists);
+    const meta = ctx.metadata();
+    const unsupported = body.relays ? unsupportedSources(body.relays, meta) : [];
+    const fields: Partial<SubscriptionRow> = { generation: sub.generation + 1 };
+    if (body.preferences) {
+      fields.preferences = fillPreferences(body.preferences, meta.preferences);
+    }
+    if (body.relays) {
+      fields.relays = offeredRelays(fillRelays(body.relays), unsupported);
+    }
+    if (body.label !== undefined) {
+      fields.label = body.label;
+    }
+    if (body.private_mutes === null) {
+      fields.private_mutes = null;
+    }
+    store.tx(() => {
+      store.updateSubscription(sub.id, fields);
+      for (const l of lists) {
+        store.putList(sub.id, l);
+      }
+    });
+    const updated = store.getSubscription(sub.id) as SubscriptionRow;
+    if (body.preferences || body.relays) {
+      ctx.onChanged(updated);
+    }
+    return ok(settingsOf(updated, unsupported));
+  });
+
+  r.add("POST", `${api}/subscriptions/:id/lists`, (req) => {
+    const sub = bearer(req);
+    const body = parse<ListsBody>(listsSchema, req.body);
+    const lists = checkLists(sub.pubkey, body.lists);
+    store.tx(() => {
+      for (const l of lists) {
+        store.putList(sub.id, l);
+      }
+    });
+    return ok(undefined, 204);
+  });
+
+  r.add("POST", `${api}/subscriptions/:id/renew`, (req) => {
+    const sub = bearer(req);
+    const body = parse<RenewBody>(renewSchema, req.body);
+    if (sub.status === "gone") {
+      throw new ApiError(409, "gone", "subscription is gone");
+    }
+    const expiresAt = grantExpiry(body.expires_at);
+    store.updateSubscription(sub.id, {
+      expires_at: expiresAt,
+      ...(expiresAt - ctx.now() > config.timing.expiringLeadSeconds ? { expiring_sent: 0 } : {}),
+    });
+    return ok({ expires_at: expiresAt });
+  });
+
+  r.add("PUT", `${api}/subscriptions/:id/endpoint`, async (req) => {
+    const token = bearerToken(req);
+    const sub = token !== undefined ? bearer(req) : await owned(req);
+    const body = parse<ReplaceEndpointBody>(replaceEndpointSchema, req.body);
+    if (
+      token !== undefined &&
+      !sameEndpointOrigin(sub.endpoint, body.endpoint, config.pushOrigins ?? [])
+    ) {
+      throw new ApiError(401, "origin_change_requires_nip98", "origin change requires NIP-98");
+    }
+    const vapidKey = checkVapid(body.vapid_public_key);
+    const keys = checkKeys(body.keys);
+    const { activation } = await checkEndpoint(
+      body.endpoint,
+      sub.pubkey,
+      vapidKey,
+      keys.p256dh,
+      body.bridge_proof,
+    );
+    const other = store.findByEndpoint(sub.pubkey, body.endpoint);
+    if (other && other.id !== sub.id) {
+      throw new ApiError(409, "endpoint_exists", "endpoint already registered", { id: other.id });
+    }
+    const wasGone = sub.status === "gone";
+    const status = activation ? "pending_activation" : "active";
+    store.updateSubscription(sub.id, {
+      endpoint: body.endpoint,
+      p256dh: keys.p256dh,
+      auth: keys.auth,
+      vapid_key: vapidKey,
+      endpoint_rev: sub.endpoint_rev + 1,
+      status,
+      auth_failures: 0,
+      activation_code: activation ? randomId(96) : null,
+    });
+    const updated = store.getSubscription(sub.id) as SubscriptionRow;
+    if (activation && updated.activation_code) {
+      ctx.onRemoved(updated.id);
+      ctx.enqueueControl(
+        updated,
+        activationPayload(updated.pubkey, updated.id, updated.activation_code),
+      );
+    } else if (wasGone || sub.status !== "active") {
+      // Reviving resumes with catch-up from the kept checkpoints.
+      ctx.onChanged(updated);
+    }
+    return ok({ status: updated.status, expires_at: updated.expires_at });
+  });
+
+  r.add("POST", `${api}/subscriptions/:id/activate`, (req) => {
+    const sub = bearer(req);
+    const body = parse<{ code: string }>(activateSchema, req.body);
+    if (sub.status === "pending_activation") {
+      if (body.code !== sub.activation_code) {
+        throw badRequest("wrong activation code");
+      }
+      store.updateSubscription(sub.id, { status: "active", activation_code: null });
+      ctx.onChanged(store.getSubscription(sub.id) as SubscriptionRow);
+    }
+    return ok(undefined, 204);
+  });
+
+  r.add("POST", `${api}/subscriptions/:id/test`, (req) => {
+    const sub = bearer(req);
+    const now = ctx.now();
+    if (sub.last_test_at !== null && now - sub.last_test_at < TEST_INTERVAL_SECONDS) {
+      throw new ApiError(
+        429,
+        "rate",
+        "test rate limited",
+        {},
+        TEST_INTERVAL_SECONDS - (now - sub.last_test_at),
+      );
+    }
+    if (sub.status === "gone") {
+      throw new ApiError(409, "gone", "subscription is gone");
+    }
+    store.updateSubscription(sub.id, { last_test_at: now });
+    ctx.enqueueControl(
+      sub,
+      sub.status === "pending_activation" && sub.activation_code
+        ? activationPayload(sub.pubkey, sub.id, sub.activation_code)
+        : testPayload(sub.pubkey, sub.id),
+    );
+    return ok(undefined, 202);
+  });
+
+  r.add("POST", `${api}/subscriptions/:id/suppress`, (req) => {
+    const sub = bearer(req);
+    const body = parse<SuppressBody>(suppressSchema, req.body);
+    if (body.ids.length > config.limits.max_suppress_ids) {
+      throw new ApiError(400, "too_many", "too many ids");
+    }
+    store.addSuppressed(sub.id, body.ids, ctx.now(), config.limits.max_suppress_ids);
+    return ok(undefined, 204);
+  });
+
+  r.add("POST", `${api}/subscriptions/:id/token`, (req) => {
+    const sub = bearer(req);
+    const token = newToken();
+    store.updateSubscription(sub.id, { token_hash: hashToken(token) });
+    return ok({ token });
+  });
+
+  r.add("DELETE", `${api}/subscriptions/:id`, async (req) => {
+    const sub = await bearerOrNip98(req);
+    store.deleteSubscription(sub.id);
+    ctx.onRemoved(sub.id);
+    ctx.logger.info("subscription deleted", { sub: sub.id });
+    return ok(undefined, 204);
+  });
+
+  r.add("GET", `${api}/subscriptions/:id/relays`, async (req) =>
+    ok(ctx.diagnostics(await bearerOrNip98(req))),
+  );
+
+  return r;
+};

@@ -1,8 +1,9 @@
 /** Foreground operations: enable, disable, edits, refresh, bearer calls, withClient (design §5.1). */
-import type { NostrEvent, Settings } from "@nostr-push/protocol";
+import type { Nip07Signer, NostrEvent, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
+import { EndpointExistsError } from "../errors.ts";
 import { classifyError, type FailOutcome, fail, type Outcome, ok } from "../outcome.ts";
 import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../push.ts";
 import { retryRetiredDeletes } from "../switch.ts";
@@ -15,10 +16,19 @@ import {
   consentFor,
   gatewayInUse,
   type LoadedGateway,
+  mergeFields,
   pushSettingsOf,
   wireOf,
 } from "./settings.ts";
-import { type AccountState, epochOf, liveRecordOf, type ManagerState, managedOf } from "./state.ts";
+import {
+  type AccountState,
+  epochOf,
+  liveRecordOf,
+  type ManagerState,
+  managedOf,
+  needsMove,
+  type StoredDesired,
+} from "./state.ts";
 import type {
   EnableInput,
   LowLevelContext,
@@ -119,14 +129,14 @@ const stillSubscribed = async (
 /**
  * The gateway answered a create: what to keep (design §5.4). A follow-up L1 could not do is
  * pending (b); a re-create of a subscription that is not this exact request's (or that was
- * edited since) is adopted, unless the call carries an explicit user choice: then that choice
- * is PATCHed as an edit (pending (a) if that fails).
+ * edited since) is adopted, unless the call carries an explicit user choice: then only the
+ * fields the user chose (`explicit`) are PATCHed as an edit (pending (a) if that fails).
  */
 export const adoptCreate = async (
   client: NostrPushClient,
   result: CreateResult,
   wanted: ManagedSettings,
-  explicit: boolean,
+  explicit: readonly (keyof ManagedSettings)[],
   gw: LoadedGateway,
   consent: boolean,
 ): Promise<{ settings: Settings; desired: ManagedSettings; pending?: AccountState["pending"] }> => {
@@ -139,16 +149,29 @@ export const adoptCreate = async (
     };
   }
   const adopted = !result.created && !result.patched;
-  if (adopted && explicit) {
+  if (adopted && explicit.length > 0) {
     try {
       settings = await client.modify(settings.id, (cur) =>
         categoryChange(
           cur,
-          wireOf(wanted, gw, consent, cur.preferences.categories.includes("dm")).categories,
+          wireOf(
+            mergeFields(cur, wanted, explicit),
+            gw,
+            consent,
+            cur.preferences.categories.includes("dm"),
+          ).categories,
         ),
       );
     } catch {
-      return { settings, desired: wanted, pending: { kind: "edit", fields: ["categories", "dm"] } };
+      const now = managedOf(settings.preferences.categories);
+      return {
+        settings,
+        desired: {
+          categories: explicit.includes("categories") ? wanted.categories : now.categories,
+          dm: explicit.includes("dm") ? wanted.dm : now.dm,
+        },
+        pending: { kind: "edit", fields: [...explicit] },
+      };
     }
   }
   return { settings, desired: managedOf(settings.preferences.categories) };
@@ -179,6 +202,12 @@ const enableEdit = (
   ...(input.categories !== undefined ? { categories: input.categories } : {}),
   ...(input.dm !== undefined ? { dm: input.dm } : {}),
 });
+
+/** The fields an edit touches. */
+const fieldsOf = (change: { categories?: unknown; dm?: unknown }): (keyof ManagedSettings)[] => [
+  ...(change.categories !== undefined ? (["categories"] as const) : []),
+  ...(change.dm !== undefined ? (["dm"] as const) : []),
+];
 
 /** `enable` (GUIDE §4 order): nothing but the permission prompt and subscribe before the lock. */
 export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<PushSettings>> => {
@@ -302,12 +331,10 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       return fail("needsUserGesture", { detail: "subscriptionGone" });
     }
     const a = s.accounts[account];
-    if (a?.enabled && liveRecordOf(records, loaded.api, account, a.sub)) {
-      // Already on (another tab, or a second tap): the input is a user edit.
-      const edited = await applyEdit(ctx, account, startEpoch, s, enableEdit(input));
-      return edited.ok && edited.value === null
-        ? fail("refused", { detail: "notEnabled" })
-        : (edited as Outcome<PushSettings>);
+    const record = a?.enabled ? liveRecordOf(records, loaded.api, account, a.sub) : undefined;
+    if (a && record) {
+      // Already on (another tab, or a second tap).
+      return alreadyOn(ctx, account, startEpoch, s, a, record, loaded, signer, subscription, input);
     }
     let fromToken = false;
     if (input.dm) {
@@ -347,7 +374,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       }
       return out;
     }
-    const explicit = input.categories !== undefined || input.dm !== undefined;
+    const explicit = fieldsOf(enableEdit(input));
     const adopted = await adoptCreate(client, result, wire.desired, explicit, loaded, consent);
     const committed = await ctx.commit(
       account,
@@ -409,16 +436,17 @@ export const applyEdit = async (
     }
     consentGateway = b.gateway;
   }
-  const base: ManagedSettings = a?.desired ?? { categories: [], dm: false };
-  const wanted: ManagedSettings = {
-    categories:
-      change.categories !== undefined ? [...new Set(change.categories)] : [...base.categories],
-    dm: change.dm === undefined ? base.dm : change.dm !== false,
+  // Only what the user touched changes; categories are never invented (design §5.4).
+  const fields = fieldsOf(change);
+  const known = a?.desired?.categories;
+  const wanted: StoredDesired = {
+    ...(change.categories !== undefined
+      ? { categories: [...new Set(change.categories)] }
+      : known
+        ? { categories: [...known] }
+        : {}),
+    dm: change.dm === undefined ? (a?.desired?.dm ?? a?.applied?.dm ?? false) : change.dm !== false,
   };
-  const fields = [
-    ...(change.categories !== undefined ? (["categories"] as const) : []),
-    ...(change.dm !== undefined ? (["dm"] as const) : []),
-  ];
   const withConsent = (cur: AccountState): AccountState => {
     if (consentGateway !== undefined) {
       return { ...cur, dmConsent: { gateway: consentGateway } };
@@ -461,12 +489,11 @@ export const applyEdit = async (
     return fail("signerUnavailable");
   }
   const consent = consentGateway !== undefined || consentFor(a, loaded.origin);
-  let effective = wanted;
   let settings: Settings;
   try {
     settings = await ctx.client(signer, loaded).modify(live.sub, (cur) => {
-      const wire = wireOf(wanted, loaded, consent, cur.preferences.categories.includes("dm"));
-      effective = wire.desired;
+      const merged = mergeFields(cur, wanted, pendingFields);
+      const wire = wireOf(merged, loaded, consent, cur.preferences.categories.includes("dm"));
       return categoryChange(cur, wire.categories);
     });
   } catch (e) {
@@ -477,11 +504,67 @@ export const applyEdit = async (
     return {
       ...rest,
       sub: settings.id,
-      desired: effective.dm === wanted.dm ? managedOf(settings.preferences.categories) : effective,
+      desired: managedOf(settings.preferences.categories),
       applied: appliedOf(settings),
     };
   });
   return done ? ok(pushSettingsOf(settings)) : fail("cancelled");
+};
+
+/**
+ * `enable` for an account that is already on (another tab, or a second tap): the record
+ * moves to a new browser subscription if there is one, and explicit input is a user edit.
+ * Without input nothing is sent (no PATCH without an explicit edit).
+ */
+const alreadyOn = async (
+  ctx: Ctx,
+  account: string,
+  epoch: number,
+  s: ManagerState,
+  a: AccountState,
+  record: RoutingRecord,
+  gw: LoadedGateway,
+  signer: Nip07Signer,
+  subscription: PushSubscriptionJson,
+  input: EnableInput,
+): Promise<Outcome<PushSettings>> => {
+  const client = ctx.client(signer, gw);
+  if (record.endpointNeedsUpdate || needsMove(record, subscription.endpoint, gw.key)) {
+    try {
+      await client.replaceEndpoint(record.sub, subscription, { vapidPublicKey: gw.key });
+    } catch (e) {
+      if (!(e instanceof EndpointExistsError && e.removed)) {
+        return flagRepair(ctx, account, epoch, e);
+      }
+    }
+    await ctx.update((st) => ({
+      ...st,
+      device: { ...st.device, endpoint: subscription.endpoint },
+    }));
+  }
+  const change = enableEdit(input);
+  if (fieldsOf(change).length > 0) {
+    const edited = await applyEdit(ctx, account, epoch, s, change);
+    return edited.ok && edited.value === null ? notEnabled() : (edited as Outcome<PushSettings>);
+  }
+  if (a.applied && a.applied.id === record.sub) {
+    const { relays: _r, ...applied } = a.applied;
+    return ok(applied);
+  }
+  // Nothing known about it yet (a bootstrapped record): read it.
+  let settings: Settings;
+  try {
+    settings = await client.read(record.sub);
+  } catch (e) {
+    return flagRepair(ctx, account, epoch, e);
+  }
+  await ctx.commit(account, epoch, "enabled", (cur) => ({
+    ...cur,
+    sub: settings.id,
+    applied: appliedOf(settings),
+    ...(cur.desired ? {} : { desired: managedOf(settings.preferences.categories) }),
+  }));
+  return ok(pushSettingsOf(settings));
 };
 
 /** `setCategories` / `setDm`: under the lock, as an explicit edit. */
@@ -627,7 +710,9 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
       const keep = new Set(cur.pending?.fields ?? []);
       const desired: ManagedSettings = {
         categories:
-          keep.has("categories") && cur.desired ? cur.desired.categories : gateway.categories,
+          keep.has("categories") && cur.desired?.categories
+            ? cur.desired.categories
+            : gateway.categories,
         dm: keep.has("dm") && cur.desired ? cur.desired.dm : gateway.dm,
       };
       return {

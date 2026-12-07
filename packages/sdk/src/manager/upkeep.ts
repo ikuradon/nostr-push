@@ -2,7 +2,7 @@
  * Prompt-free upkeep (`start`, triggers) and its foreground counterpart `repair` (design §5.1,
  * §5.4). Upkeep never signs, never prompts and never re-creates.
  */
-import { canonicalBase64url, type Preferences, type Settings } from "@nostr-push/protocol";
+import type { Preferences, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -19,9 +19,19 @@ import {
   consentFor,
   enabledAccounts,
   type LoadedGateway,
+  mergeFields,
   wireOf,
 } from "./settings.ts";
-import { type AccountState, epochOf, liveRecordOf, type ManagerState, managedOf } from "./state.ts";
+import {
+  type AccountState,
+  epochOf,
+  isPublicCategory,
+  liveRecordOf,
+  type ManagerState,
+  managedOf,
+  needsMove,
+  otherKey,
+} from "./state.ts";
 import type { ManagedSettings, PushManagerLike } from "./types.ts";
 
 /** Bound on the browser's subscribe under the lock (ms). */
@@ -38,14 +48,6 @@ const needsForeground = (e: unknown): boolean =>
     (e.status === 404 ||
       (e.status === 401 && e.code === "invalid_token") ||
       (e.status === 409 && (e.code === "gone" || e.code === "endpoint_exists"))));
-
-const keyOf = (r: RoutingRecord): string | undefined =>
-  r.vapidPublicKey === undefined ? undefined : canonicalBase64url(r.vapidPublicKey);
-
-/** The record must move to `endpoint` (or to the current key). */
-const needsMove = (r: RoutingRecord, endpoint: string, key: string): boolean =>
-  !r.endpointNeedsUpdate &&
-  (r.endpoint !== endpoint || (keyOf(r) !== undefined && keyOf(r) !== key));
 
 /** Per account: `"repair"` (needs the foreground), `"ok"` (all checks passed), or unknown (left as is). */
 type Verdict = "repair" | "ok";
@@ -158,7 +160,7 @@ const checkAccounts = async (
     return;
   }
   for (const [account, r] of live) {
-    if (keyOf(r) !== undefined && keyOf(r) !== gw.key) {
+    if (otherKey(r, gw.key)) {
       verdicts.set(account, "repair");
       continue;
     }
@@ -228,7 +230,14 @@ const recreate = async (
   carry: Preferences | undefined,
 ): Promise<{ settings: Settings; desired: ManagedSettings; pending?: AccountState["pending"] }> => {
   const consent = consentFor(a, gw.origin);
-  const wanted = a.desired ?? { categories: gw.info.categories, dm: false };
+  const wanted: ManagedSettings = {
+    categories:
+      a.desired?.categories ??
+      carry?.categories.filter(isPublicCategory) ??
+      a.applied?.categories ??
+      gw.info.categories,
+    dm: a.desired?.dm ?? false,
+  };
   // Applied `dm` counts only for the gateway it was applied at (the device gateway).
   const heldDm = a.applied?.dm === true && s.device.gateway === gw.origin;
   const wire = wireOf(wanted, gw, consent, heldDm);
@@ -249,7 +258,7 @@ const recreate = async (
     }
     result = await create({ categories: wire.categories });
   }
-  return adoptCreate(client, result, wire.desired, false, gw, consent);
+  return adoptCreate(client, result, wire.desired, [], gw, consent);
 };
 
 export interface RepairOptions {
@@ -427,7 +436,10 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
           re.preferences === "none" || re.preferences === "failed"
             ? {
                 settings: re.settings,
-                desired: a.desired ?? managedOf(re.settings.preferences.categories),
+                desired: {
+                  ...managedOf(re.settings.preferences.categories),
+                  ...a.desired,
+                },
                 pending: { kind: "followUp", fields: ["categories", "dm"] },
               }
             : { settings: re.settings, desired: managedOf(re.settings.preferences.categories) };
@@ -487,12 +499,18 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     let stillPending = pending;
     if (pending && desired && opts.applyPending !== false) {
       const wanted = desired;
+      const fields = pending.fields;
       const consent = consentFor(a, gw.origin);
       try {
         applied = await client.modify(record.sub, (cur) =>
           categoryChange(
             cur,
-            wireOf(wanted, gw, consent, cur.preferences.categories.includes("dm")).categories,
+            wireOf(
+              mergeFields(cur, wanted, fields),
+              gw,
+              consent,
+              cur.preferences.categories.includes("dm"),
+            ).categories,
           ),
         );
         desired = managedOf(applied.preferences.categories);

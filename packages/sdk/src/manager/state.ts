@@ -2,7 +2,7 @@
  * The manager's persisted state: one value in the `RecordStore` shared with the Service
  * Worker, so every read-modify-write is one `updateValue` transaction (design §5.2).
  */
-import { CATEGORIES, type Relays } from "@nostr-push/protocol";
+import { CATEGORIES, canonicalBase64url, type Relays } from "@nostr-push/protocol";
 import {
   type RecordStore,
   type RoutingRecord,
@@ -24,12 +24,21 @@ export interface DeviceState {
 
 export type PendingKind = "edit" | "followUp";
 
+/**
+ * The user's choice as stored: `categories` is absent until the user (or an enable) chose
+ * them, so an edit of `dm` alone never invents a category list.
+ */
+export interface StoredDesired {
+  categories?: PublicCategory[];
+  dm: boolean;
+}
+
 export interface AccountState {
   enabled: boolean;
   /** Bumped by every disable of this account. */
   epoch: number;
   sub?: string;
-  desired?: ManagedSettings;
+  desired?: StoredDesired;
   applied?: PushSettings & { relays?: Relays };
   pending?: { kind: PendingKind; fields: (keyof ManagedSettings)[] };
   /** The device gateway the user consented to DM notifications for. */
@@ -71,9 +80,12 @@ const account = (v: unknown): AccountState | undefined => {
   if (sub) {
     a.sub = sub;
   }
-  const desired = settings(v.desired);
-  if (desired) {
-    a.desired = desired;
+  if (isObject(v.desired)) {
+    const d = v.desired;
+    a.desired = {
+      ...(Array.isArray(d.categories) ? { categories: d.categories.filter(isPublicCategory) } : {}),
+      dm: d.dm === true,
+    };
   }
   const applied = settings(v.applied);
   if (applied && isObject(v.applied) && str(v.applied.id)) {
@@ -177,6 +189,18 @@ export const liveRecordOf = (
     .sort((a, b) => b.createdAt - a.createdAt);
   return mine.find((r) => r.sub === sub) ?? mine[0];
 };
+
+const keyOf = (r: RoutingRecord): string | undefined =>
+  r.vapidPublicKey === undefined ? undefined : canonicalBase64url(r.vapidPublicKey);
+
+/** The record must move to `endpoint` (or to the current `key`). */
+export const needsMove = (r: RoutingRecord, endpoint: string, key: string): boolean =>
+  !r.endpointNeedsUpdate &&
+  (r.endpoint !== endpoint || (keyOf(r) !== undefined && keyOf(r) !== key));
+
+/** Whether the record was made with a VAPID key other than `key`. */
+export const otherKey = (r: RoutingRecord, key: string): boolean =>
+  keyOf(r) !== undefined && keyOf(r) !== key;
 
 /** Splits gateway categories into the managed form. */
 export const managedOf = (categories: readonly string[]): ManagedSettings => ({

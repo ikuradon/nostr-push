@@ -30,7 +30,13 @@ import type { Ctx } from "./context.ts";
 import * as life from "./lifecycle.ts";
 import { withLock } from "./lock.ts";
 import { resolvePlatform, withTimeout } from "./platform.ts";
-import { gatewayInUse, type LoadedGateway, loadedGateway, otherAccountsOf } from "./settings.ts";
+import {
+  advertisedOnly,
+  gatewayInUse,
+  type LoadedGateway,
+  loadedGateway,
+  otherAccountsOf,
+} from "./settings.ts";
 import {
   type AccountState,
   type CommitMode,
@@ -49,6 +55,7 @@ import type {
   EnableInput,
   GatewayInfo,
   LowLevelContext,
+  ManagedSettings,
   NostrPush,
   NostrPushOptions,
   PlatformSeams,
@@ -448,12 +455,27 @@ export class Manager implements NostrPush, Ctx {
       signer: typeof account === "string" ? this.presence(account) : "unknown",
       gateway: this.#gw?.info ?? null,
       status,
-      desired: a?.desired ?? null,
+      desired: a?.desired ? this.#desiredView(a) : null,
       applied,
       attention,
       busy: this.#busy.at(-1) ?? null,
       lastOutcome: this.#lastOutcome,
       otherAccounts: otherAccountsOf(this.#records, s?.device.api ?? this.#gw?.api, account),
+    };
+  }
+
+  /** Desired categories not chosen yet show what `enable` (or the gateway) will use. */
+  #desiredView(a: AccountState): ManagedSettings {
+    const d = a.desired as NonNullable<AccountState["desired"]>;
+    const gw = this.#gw;
+    const fallback = this.defaultCategories ?? gw?.info.categories ?? [];
+    return {
+      categories: [
+        ...(d.categories ??
+          a.applied?.categories ??
+          (gw ? advertisedOnly(fallback, gw) : fallback)),
+      ],
+      dm: d.dm,
     };
   }
 

@@ -114,7 +114,10 @@ times out (about 30 seconds).
 The handle store records its schema version (`PRAGMA user_version`) and upgrades older files
 on open. Handles issued before the device-possession check are kept verified, so their
 gateways keep delivering (an unverified handle answers `404`, which a gateway reads as
-`gone`); their next token change is challenged like any other.
+`gone`); their next token change is challenged like any other. A production bridge should make
+grandfathering an explicit operator choice rather than this silent default, and offer a way
+to force re-verification of legacy handles (for example a challenge on the app's next
+contact before further proofs are issued).
 
 ## Recovery after `410`
 

@@ -31,7 +31,13 @@ What the client implements:
 - `change` (PATCH with `generation`), `modify` (read, merge, retry on `409 generation`),
   `list`, `read`, `remove`, `renew` (never for a retired record), `replaceEndpoint`
   (bearer, NIP-98 on `origin_change_requires_nip98`), `updateLists`, `activate`, `test`,
-  `suppress`, `rotateToken`, `diagnostics`, `resumePendingActivations`.
+  `suppress`, `rotateToken`, `diagnostics`, `resumePendingActivations`, and `reconcile()`
+  (start-up upkeep: early activation codes, due renewals, endpoint repair).
+- Cold taps: `tapIdFromHash(location.hash)`, `takeNotificationTap(store, id)`, then fetch the
+  event by `id` from approved relays and `checkTappedEvent(tap, event, {fetchedFrom,
+  approvedRelays})` before any in-app use.
+- `create` stores the selected gateway before sending, so an activation push that beats the
+  create response is kept and posted once the response arrives.
 - Routing records `(gateway api, sub, to) → token, retired` in a `RecordStore`
   (`IndexedDbRecordStore` is shared with the Service Worker; `MemoryRecordStore` for tests).
 - `switchGateway`: uncoordinated switch per GUIDE §5 (metadata/version, access probe and

@@ -2,13 +2,17 @@ import { samplePayloads, TEST_PUBKEYS } from "@nostr-push/protocol/fixtures";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   activationKey,
+  DEFAULT_TEXTS,
   installNostrPush,
   MESSAGE_CLICK,
   MESSAGE_SYNC,
   MemoryRecordStore,
   type NotificationRouting,
+  type RecordStore,
   type RoutingRecord,
   SELECTED_KEY,
+  TAP_PARAM,
+  tapKey,
 } from "../src/index.ts";
 import { FakeClient, FakeScope, fakeSubscription, json, pushData } from "./harness.ts";
 
@@ -134,7 +138,8 @@ describe("push", () => {
       url: `${API}/subscriptions/${sub}/renew`,
     });
     expect((await store.getRecord(API, sub, to))?.expiresAt).toBe(NOW + 2592000);
-    expect(scope.shown[0]?.options.body).toContain("renewed");
+    expect(scope.shown).toHaveLength(1);
+    expect(scope.shown[0]?.options.body).toBe(DEFAULT_TEXTS.expiringBody);
   });
 
   it("still shows a notification when offline (cold worker)", async () => {
@@ -144,7 +149,7 @@ describe("push", () => {
     };
     await scope.dispatch("push", pushData(samplePayloads.expiring));
     expect(scope.shown).toHaveLength(1);
-    expect(scope.shown[0]?.options.body).toContain("expire soon");
+    expect(scope.shown[0]?.options.body).toBe(DEFAULT_TEXTS.expiringBody);
   });
 
   it("asks open windows to sync on a wake-only push", async () => {
@@ -204,22 +209,49 @@ describe("notificationclick", () => {
       notification: { data: scope.shown[0]?.options.data, close: () => (closed = true) },
     });
     expect(closed).toBe(true);
-    expect(win.focused).toBe(1);
+    expect(win.focusCount).toBe(1);
     expect(win.messages[0]).toMatchObject({
       type: MESSAGE_CLICK,
       notification: { to, id: "d".repeat(64) },
     });
   });
 
-  it("opens a window when none is open", async () => {
+  it("opens a window with an opaque tap id and keeps the full routing for the cold start", async () => {
     await store.putRecord(record());
     await scope.dispatch("push", pushData(samplePayloads.event));
     await scope.dispatch("notificationclick", {
       notification: { data: scope.shown[0]?.options.data, close: () => {} },
     });
-    expect(scope.opened[0]).toBe(
-      `https://app.example.com/?nostr-push-to=${to}&nostr-push-event=${"d".repeat(64)}`,
-    );
+    const url = new URL(scope.opened[0] ?? "");
+    expect(url.search).toBe("");
+    expect(url.href).not.toContain(to);
+    const tap = new URLSearchParams(url.hash.slice(1)).get(TAP_PARAM) ?? "";
+    expect(tap).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(await store.getValue(tapKey(tap))).toMatchObject({
+      gateway: ORIGIN,
+      api: API,
+      sub,
+      to,
+      type: "event",
+      id: "d".repeat(64),
+      kind: 1,
+      category: "reply",
+      shownAt: NOW,
+    });
+  });
+
+  it("prefers the focused window", async () => {
+    await store.putRecord(record());
+    await scope.dispatch("push", pushData(samplePayloads.event));
+    const a = new FakeClient("https://app.example.com/a");
+    const b = new FakeClient("https://app.example.com/b");
+    b.focused = true;
+    scope.windows.push(a, b);
+    await scope.dispatch("notificationclick", {
+      notification: { data: scope.shown[0]?.options.data, close: () => {} },
+    });
+    expect(b.focusCount).toBe(1);
+    expect(a.focusCount).toBe(0);
   });
 });
 
@@ -254,5 +286,124 @@ describe("pushsubscriptionchange", () => {
     });
     expect(scope.calls).toHaveLength(1);
     expect((await store.getRecord(API, sub, to))?.endpointNeedsUpdate).toBe(true);
+  });
+});
+
+describe("bounded work: the notification never waits on the network", () => {
+  const never = () => new Promise<Response>(() => {});
+  let slow: FakeScope;
+
+  const install = (st: RecordStore = store) => {
+    slow = new FakeScope();
+    installNostrPush(slow, { store: st, now: () => NOW, networkTimeoutMs: 50, storeTimeoutMs: 50 });
+    slow.responder = never;
+  };
+
+  const shownWhilePending = async (payload: unknown) => {
+    const done = slow.start("push", pushData(payload));
+    // The fetch never settles; the notification must already be visible.
+    for (let i = 0; i < 20 && slow.shown.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(slow.shown).toHaveLength(1);
+    expect(slow.calls.length).toBeGreaterThan(0);
+    await done; // ...and the handler still finishes (bounded).
+  };
+
+  it("activation", async () => {
+    await store.putRecord(record());
+    install();
+    await shownWhilePending(samplePayloads.activation);
+    expect(slow.shown[0]?.title).toBe("Notifications enabled");
+    // The code is kept for the page to retry.
+    expect(await store.getValue(activationKey(API, sub, to))).toMatchObject({
+      code: "Zm9vYmFyYmF6",
+    });
+  });
+
+  it("expiring", async () => {
+    await store.putRecord(record());
+    install();
+    await shownWhilePending(samplePayloads.expiring);
+    expect((await store.getRecord(API, sub, to))?.expiresAt).toBeUndefined();
+  });
+
+  it("an event push with a renew due", async () => {
+    await store.putRecord(record({ lastRenewAt: NOW - 90000 }));
+    install();
+    await shownWhilePending(samplePayloads.event);
+    expect(slow.shown[0]?.options.body).toBe("Thanks, that fixed it!");
+  });
+
+  it("a retired record's delete", async () => {
+    await store.putRecord(record({ retired: true }));
+    install();
+    await shownWhilePending(samplePayloads.event);
+    expect(slow.shown[0]?.title).toBe("New notification");
+  });
+
+  it("a stalled IndexedDB lookup shows generic text", async () => {
+    const stuck: RecordStore = new Proxy(store, {
+      get: (t, k) => (k === "getValue" ? () => new Promise(() => {}) : Reflect.get(t, k)),
+    });
+    install(stuck);
+    await slow.dispatch("push", pushData(samplePayloads.event));
+    expect(slow.shown).toHaveLength(1);
+    expect(slow.shown[0]?.title).toBe("New notification");
+    expect(slow.calls).toHaveLength(0);
+  });
+});
+
+describe("conditional record writes", () => {
+  it("a renew does not overwrite a token rotated meanwhile", async () => {
+    await store.putRecord(record());
+    scope.responder = async () => {
+      await store.putRecord(record({ token: "rotated-token" }));
+      return json(200, { expires_at: NOW + 1000 });
+    };
+    await scope.dispatch("push", pushData(samplePayloads.expiring));
+    const r = await store.getRecord(API, sub, to);
+    expect(r?.token).toBe("rotated-token");
+    expect(r?.expiresAt).toBeUndefined();
+  });
+
+  it("a renew does not undo a retirement made meanwhile", async () => {
+    await store.putRecord(record());
+    scope.responder = async () => {
+      await store.putRecord(record({ retired: true }));
+      return json(200, { expires_at: NOW + 1000 });
+    };
+    await scope.dispatch("push", pushData(samplePayloads.expiring));
+    expect((await store.getRecord(API, sub, to))?.retired).toBe(true);
+  });
+
+  it("an endpoint replacement does not overwrite a rotated token", async () => {
+    await store.putRecord(record());
+    scope.responder = async () => {
+      await store.putRecord(record({ token: "rotated-token" }));
+      return json(500);
+    };
+    await scope.dispatch("pushsubscriptionchange", {
+      newSubscription: fakeSubscription("https://web.push.apple.com/new"),
+    });
+    const r = await store.getRecord(API, sub, to);
+    expect(r?.token).toBe("rotated-token");
+    expect(r?.endpointNeedsUpdate).toBeUndefined();
+  });
+});
+
+describe("after a gateway switch", () => {
+  it("deletes a retired subscription of the previous gateway on a late push", async () => {
+    const OLD = "https://old.example.com/v1";
+    await store.putRecord(record({ gateway: OLD, retired: true, token: "old-token" }));
+    scope.responder = () => new Response(null, { status: 204 });
+    await scope.dispatch("push", pushData(samplePayloads.event));
+    expect(scope.calls[0]).toMatchObject({
+      method: "DELETE",
+      url: `${OLD}/subscriptions/${sub}`,
+      headers: expect.objectContaining({ authorization: "Bearer old-token" }),
+    });
+    expect(await store.getRecord(OLD, sub, to)).toBeUndefined();
+    expect(scope.shown[0]?.title).toBe("New notification");
   });
 });

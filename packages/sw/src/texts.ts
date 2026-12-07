@@ -9,8 +9,8 @@ export interface NotificationTexts {
   activationTitle: string;
   activationBody: string;
   expiringTitle: string;
-  expiringRenewedBody: string;
-  expiringFailedBody: string;
+  /** Shown before the background renew (its result is not known yet). */
+  expiringBody: string;
   testTitle: string;
   testBody: string;
 }
@@ -33,8 +33,8 @@ export const DEFAULT_TEXTS: NotificationTexts = {
   activationTitle: "Notifications enabled",
   activationBody: "This device will now receive notifications.",
   expiringTitle: "Notifications",
-  expiringRenewedBody: "Notifications on this device were renewed.",
-  expiringFailedBody: "Notifications on this device expire soon. Open the app to keep them.",
+  expiringBody:
+    "Notifications on this device are being renewed. If this keeps appearing, open the app.",
   testTitle: "Test notification",
   testBody: "Notifications are working.",
 };

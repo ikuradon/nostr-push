@@ -23,7 +23,9 @@ export const json = (status: number, body?: unknown): Response =>
 
 export class FakeClient implements WindowClientLike {
   messages: unknown[] = [];
-  focused = 0;
+  focusCount = 0;
+  focused?: boolean;
+  visibilityState?: string;
   url: string;
   constructor(url: string) {
     this.url = url;
@@ -32,7 +34,7 @@ export class FakeClient implements WindowClientLike {
     this.messages.push(m);
   }
   async focus(): Promise<unknown> {
-    this.focused++;
+    this.focusCount++;
     return this;
   }
 }
@@ -89,6 +91,16 @@ export class FakeScope implements ServiceWorkerScopeLike {
     const l = this.listeners.get(type) ?? [];
     l.push(listener);
     this.listeners.set(type, l);
+  }
+
+  /** Dispatches an event and returns the `waitUntil` promises without waiting for them. */
+  start(type: string, event: Record<string, unknown>): Promise<unknown[]> {
+    const pending: Promise<unknown>[] = [];
+    const e = { ...event, waitUntil: (p: Promise<unknown>) => pending.push(p) };
+    for (const l of this.listeners.get(type) ?? []) {
+      l(e as never);
+    }
+    return Promise.all(pending);
   }
 
   /** Dispatches an event and waits for everything passed to `waitUntil`. */

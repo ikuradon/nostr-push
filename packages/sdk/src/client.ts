@@ -172,6 +172,13 @@ export class NostrPushClient {
         startedAt: this.#now(),
       });
     }
+    // Select the gateway before sending: the activation push can beat the create response,
+    // and the Service Worker files an early code under the selected gateway.
+    await this.store.setValue<SelectedGateway>(SELECTED_KEY, {
+      api,
+      origin: this.origin,
+      vapidPublicKey: input.vapidPublicKey ?? meta.vapid_public_key,
+    });
 
     const body: CreateBody = {
       endpoint: input.subscription.endpoint,
@@ -382,7 +389,12 @@ export class NostrPushClient {
       { type: "bearer", token: r.token },
       expiresAt === undefined ? {} : { expires_at: expiresAt },
     );
-    await this.store.putRecord({ ...r, expiresAt: body.expires_at, lastRenewAt: this.#now() });
+    const at = this.#now();
+    await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
+      cur && !cur.retired && cur.token === r.token
+        ? { ...cur, expiresAt: body.expires_at, lastRenewAt: at }
+        : undefined,
+    );
     return body.expires_at;
   }
 
@@ -418,11 +430,9 @@ export class NostrPushClient {
     }
     const r = await this.record(id);
     if (r) {
-      await this.store.putRecord({
-        ...r,
-        expiresAt: res.body.expires_at,
-        endpointNeedsUpdate: false,
-      });
+      await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
+        cur ? { ...cur, expiresAt: res.body.expires_at, endpointNeedsUpdate: false } : undefined,
+      );
     }
     return res.body;
   }
@@ -486,7 +496,10 @@ export class NostrPushClient {
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/token`),
       { type: "bearer", token: r.token },
     );
-    await this.store.putRecord({ ...r, token: body.token });
+    // The old token is dead now; keep every other field as currently stored.
+    await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
+      cur ? { ...cur, token: body.token } : undefined,
+    );
   }
 
   async diagnostics(id: string, opts: { auth?: "bearer" | "nip98" } = {}): Promise<Diagnostics> {
@@ -529,5 +542,39 @@ export class NostrPushClient {
         // Kept until it expires; retried on the next start.
       }
     }
+  }
+
+  /**
+   * Start-up upkeep in one call: post early activation codes, renew this account's current
+   * subscriptions older than `renewAfterSeconds`, and repair endpoints the Service Worker could
+   * not replace (`endpointNeedsUpdate`, NIP-98 allowed here) when `subscription` is given.
+   * Retired subscriptions are never renewed (see `retryRetiredDeletes` for those).
+   */
+  async reconcile(
+    opts: { subscription?: PushSubscriptionJson; renewAfterSeconds?: number } = {},
+  ): Promise<{ renewed: string[]; repaired: string[]; failed: string[] }> {
+    const out = { renewed: [] as string[], repaired: [] as string[], failed: [] as string[] };
+    await this.resumePendingActivations();
+    const api = await this.api();
+    const to = await this.pubkey();
+    const after = opts.renewAfterSeconds ?? 86400;
+    const records = (await this.store.listRecords()).filter(
+      (r) => r.gateway === api && r.to === to && !r.retired,
+    );
+    for (const r of records) {
+      try {
+        if (r.endpointNeedsUpdate && opts.subscription) {
+          await this.replaceEndpoint(r.sub, opts.subscription);
+          out.repaired.push(r.sub);
+        }
+        if (this.#now() - (r.lastRenewAt ?? r.createdAt) >= after) {
+          await this.renew(r.sub);
+          out.renewed.push(r.sub);
+        }
+      } catch {
+        out.failed.push(r.sub);
+      }
+    }
+    return out;
   }
 }

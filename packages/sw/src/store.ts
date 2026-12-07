@@ -3,6 +3,7 @@
  * records"): one record per subscription, keyed by (gateway api, sub, to) so the worker can
  * look up the receiving endpoint's gateway, `sub` and `to`.
  */
+import type { PayloadType } from "@nostr-push/protocol/light";
 
 export interface RoutingRecord {
   /** Gateway `api` base URL. */
@@ -50,9 +51,22 @@ export interface PendingCreate {
   startedAt: number;
 }
 
+/**
+ * A read-modify-write of one record. Return the new record, or `undefined` to leave it as it
+ * is (for example when the token or the retired flag changed meanwhile).
+ */
+export type RecordUpdate = (current: RoutingRecord | undefined) => RoutingRecord | undefined;
+
 export interface RecordStore {
   getRecord(gateway: string, sub: string, to: string): Promise<RoutingRecord | undefined>;
   putRecord(record: RoutingRecord): Promise<void>;
+  /** Atomic conditional update (one IndexedDB transaction). Returns the stored result. */
+  updateRecord(
+    gateway: string,
+    sub: string,
+    to: string,
+    fn: RecordUpdate,
+  ): Promise<RoutingRecord | undefined>;
   deleteRecord(gateway: string, sub: string, to: string): Promise<void>;
   listRecords(): Promise<RoutingRecord[]>;
   getValue<T>(key: string): Promise<T | undefined>;
@@ -67,6 +81,28 @@ export const activationKey = (gateway: string, sub: string, to: string): string 
 export const pendingCreateKey = (gateway: string, to: string, endpoint: string): string =>
   `create\n${gateway}\n${to}\n${endpoint}`;
 
+/** Data attached to every notification for tap routing. Never contains previews or tokens. */
+export interface NotificationRouting {
+  /** Gateway origin (identity), for the notification tag. */
+  gateway: string | null;
+  /** Gateway `api` of the matched routing record. */
+  api?: string;
+  /** Opaque id of the stored copy of this routing (cold taps). */
+  tap?: string;
+  sub: string | null;
+  to: string | null;
+  type: PayloadType;
+  id?: string;
+  kind?: number;
+  category?: string;
+  relay?: string;
+}
+
+/** Full routing of a shown notification, kept for cold taps (opaque id in the URL fragment). */
+export const tapKey = (id: string): string => `tap\n${id}`;
+/** Tap records older than this are pruned. */
+export const TAP_TTL_SECONDS = 7 * 86400;
+
 const recordKey = (gateway: string, sub: string, to: string): string => `${gateway}\n${sub}\n${to}`;
 
 const clone = <T>(v: T): T => (v === undefined ? v : (JSON.parse(JSON.stringify(v)) as T));
@@ -80,6 +116,24 @@ export class MemoryRecordStore implements RecordStore {
   }
   async putRecord(r: RoutingRecord): Promise<void> {
     this.#records.set(recordKey(r.gateway, r.sub, r.to), clone(r));
+  }
+  async updateRecord(
+    gateway: string,
+    sub: string,
+    to: string,
+    fn: RecordUpdate,
+  ): Promise<RoutingRecord | undefined> {
+    const key = recordKey(gateway, sub, to);
+    const cur = clone(this.#records.get(key));
+    const next = fn(cur);
+    if (next === undefined) {
+      return cur;
+    }
+    if (recordKey(next.gateway, next.sub, next.to) !== key) {
+      throw new Error("updateRecord cannot change the record key");
+    }
+    this.#records.set(key, clone(next));
+    return clone(next);
   }
   async deleteRecord(gateway: string, sub: string, to: string): Promise<void> {
     this.#records.delete(recordKey(gateway, sub, to));
@@ -172,6 +226,45 @@ export class IndexedDbRecordStore implements RecordStore {
     await this.#run(RECORDS, "readwrite", (s) =>
       s.put(clone(r), recordKey(r.gateway, r.sub, r.to)),
     );
+  }
+  async updateRecord(
+    gateway: string,
+    sub: string,
+    to: string,
+    fn: RecordUpdate,
+  ): Promise<RoutingRecord | undefined> {
+    const key = recordKey(gateway, sub, to);
+    const db = await this.#open();
+    const tx = db.transaction(RECORDS, "readwrite");
+    const store = tx.objectStore(RECORDS);
+    let result: RoutingRecord | undefined;
+    let failure: unknown;
+    // get and put in one readwrite transaction: no other writer can interleave.
+    const get = store.get(key);
+    get.onsuccess = () => {
+      const cur = get.result as RoutingRecord | undefined;
+      try {
+        const next = fn(cur === undefined ? undefined : clone(cur));
+        if (next === undefined) {
+          result = cur;
+          return;
+        }
+        if (recordKey(next.gateway, next.sub, next.to) !== key) {
+          throw new Error("updateRecord cannot change the record key");
+        }
+        store.put(clone(next), key);
+        result = next;
+      } catch (e) {
+        failure = e;
+        tx.abort();
+      }
+    };
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(failure ?? tx.error);
+    });
+    return result;
   }
   async deleteRecord(gateway: string, sub: string, to: string): Promise<void> {
     await this.#run(RECORDS, "readwrite", (s) => s.delete(recordKey(gateway, sub, to)));

@@ -19,3 +19,4 @@ export * from "./errors.ts";
 export * from "./push.ts";
 export * from "./signer.ts";
 export * from "./switch.ts";
+export * from "./tap.ts";

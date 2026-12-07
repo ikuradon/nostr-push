@@ -4,6 +4,8 @@
  * - `push`: always shows a notification (iOS revokes subscriptions otherwise), routes by the
  *   local record (selected gateway, `sub`, `to`), handles control pushes and falls back to
  *   generic text.
+ * - The notification is shown first, after at most a bounded IndexedDB lookup; network work
+ *   (activation, renew, retired deletes) follows, each call bounded.
  * - `notificationclick`: focuses or opens the app for the account in `to`.
  * - `pushsubscriptionchange`: bearer `PUT /endpoint` for every current record.
  * - `expiring`: bearer renew of the account's current subscription.
@@ -21,10 +23,12 @@ import { type BearerApi, bearerApi } from "./api.ts";
 import {
   activationKey,
   IndexedDbRecordStore,
+  type NotificationRouting,
   type RecordStore,
   type RoutingRecord,
   SELECTED_KEY,
   type SelectedGateway,
+  tapKey,
 } from "./store.ts";
 import { DEFAULT_TEXTS, type NotificationTexts } from "./texts.ts";
 
@@ -61,6 +65,8 @@ export interface PushSubscriptionChangeEventLike extends ExtendableEventLike {
 }
 export interface WindowClientLike {
   url: string;
+  focused?: boolean;
+  visibilityState?: string;
   focus?(): Promise<unknown>;
   navigate?(url: string): Promise<unknown>;
   postMessage(message: unknown): void;
@@ -96,20 +102,10 @@ export interface ServiceWorkerScopeLike {
   fetch?: typeof fetch;
 }
 
-/** Data attached to every notification for tap routing. Never contains previews or tokens. */
-export interface NotificationRouting {
-  gateway: string | null;
-  sub: string | null;
-  to: string | null;
-  type: PayloadType;
-  id?: string;
-  kind?: number;
-  category?: string;
-  relay?: string;
-}
-
 export const MESSAGE_SYNC = "nostr-push:sync";
 export const MESSAGE_CLICK = "nostr-push:click";
+/** Fragment parameter carrying the tap id on a cold start (`#nostr-push-tap=<id>`). */
+export const TAP_PARAM = "nostr-push-tap";
 
 export interface NostrPushWorkerOptions {
   store?: RecordStore;
@@ -123,6 +119,10 @@ export interface NostrPushWorkerOptions {
   renewIntervalSeconds?: number;
   /** Clock in seconds (tests). */
   now?: () => number;
+  /** Bound on the IndexedDB lookup done before showing (ms, default 1500). */
+  storeTimeoutMs?: number;
+  /** Bound on each network call made after showing (ms, default 8000). */
+  networkTimeoutMs?: number;
   /** Called on unexpected errors; must not log payloads, tokens or endpoints. */
   onError?: (stage: string, error: unknown) => void;
 }
@@ -137,6 +137,12 @@ const hashTag = async (parts: string[]): Promise<string> => {
     return `np-${bytesToHex(digest).slice(0, 32)}`;
   }
   return `np-${parts.join("|")}`;
+};
+
+const randomTapId = (): string => {
+  const b = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(b);
+  return base64urlEncode(b);
 };
 
 const keyB64 = (k: ArrayBuffer | null | undefined): string | undefined =>
@@ -164,6 +170,33 @@ export const createNostrPushWorker = (
   };
   const report = (stage: string, e: unknown) => options.onError?.(stage, e);
   const renewInterval = options.renewIntervalSeconds ?? DAY;
+  const storeTimeout = options.storeTimeoutMs ?? 1500;
+  const networkTimeout = options.networkTimeoutMs ?? 8000;
+
+  /** Resolves with `fallback` if `p` rejects or does not settle within `ms`. */
+  const bounded = <T>(stage: string, p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+    new Promise<T>((resolve) => {
+      const timer = setTimeout(() => {
+        report(stage, new Error("timeout"));
+        resolve(fallback);
+      }, ms);
+      p.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e: unknown) => {
+          clearTimeout(timer);
+          report(stage, e);
+          resolve(fallback);
+        },
+      );
+    });
+  /** Network calls are bounded (and aborted where `AbortSignal.timeout` exists). */
+  const net = <T>(stage: string, p: Promise<T>, fallback: T) =>
+    bounded(stage, p, networkTimeout, fallback);
+  const idb = <T>(stage: string, p: () => Promise<T>, fallback: T) =>
+    bounded(stage, Promise.resolve().then(p), storeTimeout, fallback);
 
   const show = async (title: string, body: string, routing: NotificationRouting) => {
     const tag = await hashTag([
@@ -183,27 +216,153 @@ export const createNostrPushWorker = (
   };
 
   const postToClients = async (message: unknown) => {
-    try {
-      const clients = await scope.clients.matchAll({ type: "window", includeUncontrolled: true });
-      for (const c of clients) {
+    const clients = await bounded<WindowClientLike[]>(
+      "clients",
+      scope.clients.matchAll({ type: "window", includeUncontrolled: true }),
+      storeTimeout,
+      [],
+    );
+    for (const c of clients) {
+      try {
         c.postMessage(message);
+      } catch (e) {
+        report("clients", e);
       }
-    } catch (e) {
-      report("clients", e);
     }
   };
 
+  /** Renews and records the result only if the record is still current with that token. */
   const renew = async (rec: RoutingRecord): Promise<boolean> => {
-    try {
-      const expiresAt = await api.renew(rec.gateway, rec.sub, rec.token);
-      if (expiresAt === undefined) {
-        return false;
-      }
-      await store().putRecord({ ...rec, expiresAt, lastRenewAt: now() });
-      return true;
-    } catch (e) {
-      report("renew", e);
+    const expiresAt = await net("renew", api.renew(rec.gateway, rec.sub, rec.token), undefined);
+    if (expiresAt === undefined) {
       return false;
+    }
+    const at = now();
+    await idb(
+      "renew-store",
+      () =>
+        store().updateRecord(rec.gateway, rec.sub, rec.to, (cur) =>
+          cur && !cur.retired && cur.token === rec.token
+            ? { ...cur, expiresAt, lastRenewAt: at }
+            : undefined,
+        ),
+      undefined,
+    );
+    return true;
+  };
+
+  interface Lookup {
+    selected: SelectedGateway | undefined;
+    rec: RoutingRecord | undefined;
+  }
+
+  const lookup = async (sub: string | undefined, to: string | undefined): Promise<Lookup> => {
+    const selected = await store().getValue<SelectedGateway>(SELECTED_KEY);
+    if (!sub || !to) {
+      return { selected, rec: undefined };
+    }
+    let rec = selected ? await store().getRecord(selected.api, sub, to) : undefined;
+    if (!rec) {
+      // After a gateway switch a late push may still reach a retired record of the old
+      // gateway: match it exactly (sub and to) so it can be deleted with its own token.
+      rec = (await store().listRecords()).find((r) => r.retired && r.sub === sub && r.to === to);
+    }
+    return { selected, rec };
+  };
+
+  /** Work done after the notification is visible; every step is bounded. */
+  const afterShow = async (
+    type: PayloadType,
+    p: Record<string, unknown> | undefined,
+    found: Lookup,
+    sub: string | undefined,
+    to: string | undefined,
+    routing: NotificationRouting,
+  ) => {
+    const { selected, rec } = found;
+    if (routing.tap) {
+      const tap = routing.tap;
+      await idb(
+        "tap",
+        () => store().setValue(tapKey(tap), { ...routing, shownAt: now() }),
+        undefined,
+      );
+    }
+    if (!rec) {
+      const gateway = selected?.api;
+      if (type === "activation" && gateway && sub && to) {
+        // The code may beat the create response: keep it with its sub and to.
+        await idb(
+          "activation-store",
+          () =>
+            store().setValue(activationKey(gateway, sub, to), {
+              gateway,
+              sub,
+              to,
+              code: p?.activation as string,
+              receivedAt: now(),
+            }),
+          undefined,
+        );
+      }
+      if (to) {
+        await postToClients({ type: MESSAGE_SYNC, to });
+      }
+      return;
+    }
+    if (rec.retired) {
+      if (await net("retired-delete", api.remove(rec.gateway, rec.sub, rec.token), false)) {
+        await idb(
+          "retired-delete",
+          () => store().deleteRecord(rec.gateway, rec.sub, rec.to),
+          undefined,
+        );
+      }
+      return;
+    }
+    switch (type) {
+      case "activation": {
+        const code = p?.activation as string;
+        const ok = await net(
+          "activate",
+          api.activate(rec.gateway, rec.sub, rec.token, code),
+          false,
+        );
+        if (!ok) {
+          // Keep the code so the page retries it (resumePendingActivations).
+          await idb(
+            "activation-store",
+            () =>
+              store().setValue(activationKey(rec.gateway, rec.sub, rec.to), {
+                gateway: rec.gateway,
+                sub: rec.sub,
+                to: rec.to,
+                code,
+                receivedAt: now(),
+              }),
+            undefined,
+          );
+        }
+        return;
+      }
+      case "expiring": {
+        await renew(rec);
+        return;
+      }
+      case "event":
+        if (routing.category && !texts.categoryTitles[routing.category]) {
+          await postToClients({ type: MESSAGE_SYNC, to: rec.to });
+        }
+        break;
+      case "wake":
+      case "generic":
+        await postToClients({ type: MESSAGE_SYNC, to: rec.to });
+        break;
+      default:
+        break;
+    }
+    if (now() - (rec.lastRenewAt ?? rec.createdAt) >= renewInterval) {
+      await renew(rec);
     }
   };
 
@@ -211,111 +370,94 @@ export const createNostrPushWorker = (
     let title = texts.genericTitle;
     let body = texts.genericBody;
     let routing: NotificationRouting = { gateway: null, sub: null, to: null, type: "generic" };
+    let payload: unknown;
     try {
-      let payload: unknown;
-      try {
-        payload = event.data?.json();
-      } catch {
-        payload = undefined;
-      }
-      const type = payloadType(payload);
-      const p = payload as Record<string, unknown>;
-      const selected = await store().getValue<SelectedGateway>(SELECTED_KEY);
-      const gateway = selected?.api;
-      const sub = type === "generic" && typeof p?.sub !== "string" ? undefined : (p?.sub as string);
-      const to = typeof p?.to === "string" ? (p.to as string) : undefined;
-      const rec =
-        gateway && sub && to && type !== "generic"
-          ? await store().getRecord(gateway, sub, to)
-          : undefined;
-
-      if (!rec) {
-        // No local record: generic text, no token. An activation code may beat the create
-        // response; keep it with its sub and to.
-        if (type === "activation" && gateway && sub && to) {
-          await store().setValue(activationKey(gateway, sub, to), {
-            gateway,
-            sub,
-            to,
-            code: p.activation as string,
-            receivedAt: now(),
-          });
-        }
-        if (to) {
-          await postToClients({ type: MESSAGE_SYNC, to });
-        }
-        return;
-      }
-
-      routing = { gateway: selected?.origin ?? gateway ?? null, sub: rec.sub, to: rec.to, type };
-      if (rec.retired) {
-        // A push for a subscription this client retired: delete it with that record's token.
-        if (await api.remove(rec.gateway, rec.sub, rec.token)) {
-          await store().deleteRecord(rec.gateway, rec.sub, rec.to);
-        }
-        return;
-      }
-
-      switch (type) {
-        case "event": {
-          const ev = payload as EventPayload;
-          routing = {
-            ...routing,
-            id: ev.id,
-            kind: ev.kind,
-            category: String(ev.category),
-            ...(typeof ev.relay === "string" ? { relay: ev.relay } : {}),
-          };
-          const known = texts.categoryTitles[String(ev.category)];
-          title = known ?? texts.genericTitle;
-          body =
-            known && typeof ev.preview === "string" && ev.preview.length > 0
-              ? ev.preview
-              : texts.genericBody;
-          if (!known) {
-            await postToClients({ type: MESSAGE_SYNC, to: rec.to });
+      payload = event.data?.json();
+    } catch {
+      payload = undefined;
+    }
+    const type = payloadType(payload);
+    const p =
+      typeof payload === "object" && payload !== null
+        ? (payload as Record<string, unknown>)
+        : undefined;
+    const sub = typeof p?.sub === "string" ? p.sub : undefined;
+    const to = typeof p?.to === "string" ? p.to : undefined;
+    // The only work before showing: a bounded local lookup. On timeout, generic text.
+    const found = await idb("lookup", () => lookup(type === "generic" ? undefined : sub, to), {
+      selected: undefined,
+      rec: undefined,
+    } as Lookup);
+    const rec = found.rec;
+    try {
+      if (rec && !rec.retired && p) {
+        routing = {
+          gateway: found.selected?.origin ?? null,
+          api: rec.gateway,
+          sub: rec.sub,
+          to: rec.to,
+          type,
+        };
+        switch (type) {
+          case "event": {
+            const ev = payload as EventPayload;
+            routing = {
+              ...routing,
+              id: ev.id,
+              kind: ev.kind,
+              category: String(ev.category),
+              ...(typeof ev.relay === "string" ? { relay: ev.relay } : {}),
+              tap: randomTapId(),
+            };
+            const known = texts.categoryTitles[String(ev.category)];
+            title = known ?? texts.genericTitle;
+            body =
+              known && typeof ev.preview === "string" && ev.preview.length > 0
+                ? ev.preview
+                : texts.genericBody;
+            break;
           }
-          break;
+          case "wake":
+            title = texts.wakeTitle;
+            body = texts.wakeBody(typeof p.count === "number" ? p.count : undefined);
+            break;
+          case "activation":
+            title = texts.activationTitle;
+            body = texts.activationBody;
+            break;
+          case "expiring":
+            title = texts.expiringTitle;
+            body = texts.expiringBody;
+            break;
+          case "test":
+            title = texts.testTitle;
+            body = texts.testBody;
+            break;
+          default:
+            break;
         }
-        case "wake": {
-          title = texts.wakeTitle;
-          body = texts.wakeBody(typeof p.count === "number" ? p.count : undefined);
-          await postToClients({ type: MESSAGE_SYNC, to: rec.to });
-          break;
-        }
-        case "activation": {
-          title = texts.activationTitle;
-          body = texts.activationBody;
-          await api.activate(rec.gateway, rec.sub, rec.token, p.activation as string);
-          break;
-        }
-        case "expiring": {
-          title = texts.expiringTitle;
-          body = (await renew(rec)) ? texts.expiringRenewedBody : texts.expiringFailedBody;
-          break;
-        }
-        case "test": {
-          title = texts.testTitle;
-          body = texts.testBody;
-          break;
-        }
-        default: {
-          await postToClients({ type: MESSAGE_SYNC, to: rec.to });
-        }
-      }
-
-      if (type !== "expiring" && now() - (rec.lastRenewAt ?? rec.createdAt) >= renewInterval) {
-        const fresh = await store().getRecord(rec.gateway, rec.sub, rec.to);
-        if (fresh && !fresh.retired) {
-          await renew(fresh);
-        }
+      } else if (rec?.retired) {
+        routing = { gateway: null, sub: rec.sub, to: rec.to, type: "generic" };
       }
     } catch (e) {
       report("push", e);
-    } finally {
+    }
+    try {
       await show(title, body, routing);
+    } catch (e) {
+      report("show", e);
+    }
+    try {
+      await afterShow(type, p, found, sub, to, routing);
+    } catch (e) {
+      report("push", e);
     }
   };
+
+  const pickClient = (clients: WindowClientLike[]): WindowClientLike | undefined =>
+    clients.find((c) => c.focused) ??
+    clients.find((c) => c.visibilityState === "visible") ??
+    clients[0];
 
   const handleNotificationClick = async (event: NotificationEventLike): Promise<void> => {
     event.notification.close();
@@ -324,23 +466,27 @@ export const createNostrPushWorker = (
     if (!routing) {
       return;
     }
-    const clients = await scope.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const clients = await bounded<WindowClientLike[]>(
+      "clients",
+      scope.clients.matchAll({ type: "window", includeUncontrolled: true }),
+      storeTimeout,
+      [],
+    );
     const msg = { type: MESSAGE_CLICK, notification: routing };
-    const client = clients[0];
+    const client = pickClient(clients);
     if (client) {
       client.postMessage(msg);
       await client.focus?.();
       return;
     }
+    // Cold tap: the full routing is in IndexedDB under the opaque tap id; the URL carries only
+    // that id, in the fragment (never sent to the app server).
     const url = options.clickUrl
       ? options.clickUrl(routing)
       : (() => {
           const u = new URL("/", scope.location.origin);
-          if (routing.to) {
-            u.searchParams.set("nostr-push-to", routing.to);
-          }
-          if (routing.id) {
-            u.searchParams.set("nostr-push-event", routing.id);
+          if (routing.tap) {
+            u.hash = `${TAP_PARAM}=${routing.tap}`;
           }
           return u.toString();
         })();
@@ -348,23 +494,28 @@ export const createNostrPushWorker = (
   };
 
   const handleSubscriptionChange = async (event: PushSubscriptionChangeEventLike) => {
-    const selected = await store().getValue<SelectedGateway>(SELECTED_KEY);
+    const selected = await idb(
+      "selected",
+      () => store().getValue<SelectedGateway>(SELECTED_KEY),
+      undefined,
+    );
     if (!selected) {
       return;
     }
     let next = event.newSubscription ?? null;
     if (!next && scope.registration.pushManager) {
       const appKey = event.oldSubscription?.options?.applicationServerKey ?? null;
-      try {
-        next = await scope.registration.pushManager.subscribe({
+      next = await bounded(
+        "resubscribe",
+        scope.registration.pushManager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: appKey,
-        });
-      } catch (e) {
-        report("resubscribe", e);
-      }
+        }),
+        networkTimeout,
+        null,
+      );
     }
-    const records = (await store().listRecords()).filter(
+    const records = (await idb("list", () => store().listRecords(), [] as RoutingRecord[])).filter(
       (r) => r.gateway === selected.api && !r.retired,
     );
     const p256dh = keyB64(next?.getKey("p256dh"));
@@ -373,20 +524,29 @@ export const createNostrPushWorker = (
     for (const r of records) {
       let ok = false;
       if (next && p256dh && auth && vapid) {
-        try {
-          const res = await api.replaceEndpoint(r.gateway, r.sub, r.token, {
+        const res = await net(
+          "replace-endpoint",
+          api.replaceEndpoint(r.gateway, r.sub, r.token, {
             endpoint: next.endpoint,
             keys: { p256dh, auth },
             vapid_public_key: vapid,
-          });
-          ok = res.status === 200;
-        } catch (e) {
-          report("replace-endpoint", e);
-        }
+          }),
+          { status: 0 },
+        );
+        ok = res.status === 200;
       }
       // Origin changes need NIP-98 and a missing subscription is re-created only in the
-      // foreground: leave both to the page.
-      await store().putRecord({ ...r, endpointNeedsUpdate: !ok });
+      // foreground: leave both to the page. Written only if the record kept that token.
+      await idb(
+        "replace-endpoint-store",
+        () =>
+          store().updateRecord(r.gateway, r.sub, r.to, (cur) =>
+            cur && !cur.retired && cur.token === r.token
+              ? { ...cur, endpointNeedsUpdate: !ok }
+              : undefined,
+          ),
+        undefined,
+      );
     }
     await postToClients({ type: "nostr-push:endpoint-changed" });
   };

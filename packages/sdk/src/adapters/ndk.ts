@@ -54,10 +54,10 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * told. NDK connects relays only once its pool is active (`ndk.connect()`). These are the
  * app's connections, so its NIP-42 AUTH policy applies.
  *
- * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). Up to 2.15 a subscription
- * ignores `relayUrls` and `onEvent`: the REQ goes to the app's other relays, never to the
- * approved one, and nothing comes back; 2.16 lets a forged first copy hide the genuine one.
- * Both fail closed (nothing is accepted unverified), but every tap ends as not found.
+ * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). Up to 2.13 the REQ goes to
+ * the app's other relays instead of the approved one; 2.14 and 2.15 ask the approved relay but
+ * return nothing; 2.16 lets a forged first copy hide the genuine one. All fail closed (nothing
+ * is accepted unverified), but taps end as not found.
  *
  * NDK rewrites relay URLs (it adds a trailing `/`, e.g. `wss://r.example/nostr` becomes
  * `wss://r.example/nostr/`). An event is reported with the URL the SDK asked for when it came

@@ -40,11 +40,12 @@ is never matched, so its events are not accepted (fail-closed). With `rxNostrFet
 such relays in the form rx-nostr uses, or use the built-in fetcher.
 
 Library versions: the peer ranges are wider than some adapters need. The fetchers need newer
-versions, and on an older one they find nothing (fail-closed; no event is accepted unverified):
+versions. On an older one they find nothing, or a forged copy can hide the event (fail-closed;
+no event is accepted unverified):
 
 | Adapter | Needs | Older versions |
 | --- | --- | --- |
-| `ndkFetcher` | NDK ≥ 2.17.1 | up to 2.15 a subscription ignores `relayUrls` and `onEvent`: the REQ goes to the app's other relays, never to the approved one, and nothing is returned; 2.16 drops the genuine copy after a forged one |
+| `ndkFetcher` | NDK ≥ 2.17.1 | up to 2.13 the REQ goes to the app's other relays instead of the approved one; 2.14 and 2.15 ask the approved relay but return nothing; 2.16 drops the genuine copy after a forged one |
 | `ndkSigner` (`nip44`) | NDK ≥ 2.10.1 | 2.10.0's `encrypt` has no scheme argument and encrypts with NIP-04 |
 | `rxNostrFetcher` | rx-nostr ≥ 3.4.0 | before 3.4 `use()` has no `on: { relays }` (its default relays are queried) |
 | `nostrToolsFetcher` | nostr-tools ≥ 2.12.0 | `subscribeEose` is missing before 2.12 (the query throws and ends) |

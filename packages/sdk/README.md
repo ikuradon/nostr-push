@@ -84,10 +84,68 @@ Helpers for code built on the client:
   `getPublicKey` and throws `NeedsSignerError` instead of signing, so nothing prompts.
 - `classifyError(error)` turns an error into `{ ok: false, reason, action, ... }` (type
   `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
-  such as `refused gateway 429 limit`; do not log `cause`. A plain `TypeError` counts as a
+  such as `refused gateway 429 limit` (a `detail` is printed only when it is one of the SDK's
+  own codes, `OUTCOME_DETAILS`); do not log `cause`. A plain `TypeError` counts as a
   network failure because `fetch` throws one.
 - `RecordStore.updateValue?(key, fn)` is an atomic read-modify-write of a stored value, with a
   synchronous `fn` (`undefined` writes nothing). The shipped stores implement it.
+
+## Managed API (`@nostr-push/sdk/manager`)
+
+`createNostrPush()` does what every app otherwise writes on top of `NostrPushClient`: it keeps
+the device's registrations in step with the user's choice, across tabs and accounts, and
+reports typed outcomes instead of throwing. No extra dependency, no framework code.
+
+```ts
+import { createNostrPush, DM_CONSENT_STATEMENTS } from "@nostr-push/sdk/manager";
+
+const push = createNostrPush({ gateway: "https://push.example.com" });
+push.subscribe((state) => render(state)); // Svelte store contract; React: useSyncExternalStore(push.subscribe, push.getSnapshot)
+await push.start(); // prompt-free upkeep and listeners; nothing runs before this
+await push.setAccount(pubkeyHex); // null when signed out (registrations are kept)
+
+// In the click handler (permission prompt and subscribe follow the tap):
+const result = await push.enable({ categories: ["reply", "mention"] });
+if (!result.ok) showError(result.reason, result.action);
+```
+
+- **State** (`push.state`, immutable, a new object only on change): `status`
+  (`loading` / `noAccount` / `off` / `on`), `desired` and `applied` (categories and `dm`),
+  `attention` (`repair`: call `repair()` from the UI; `pending`: a change the gateway has not
+  accepted yet; `permission`), `busy`, `lastOutcome`, `gateway`, `permission`, `signer`,
+  `otherAccounts`.
+- **Operations** resolve to an `Outcome` (`{ ok: true, value }` or `{ ok: false, reason,
+  action, detail?, gateway?, retryAfter? }`); only programmer errors throw (bad arguments,
+  `"dm"` in `categories`, a store without `updateValue`, use after `dispose()`). `enable`,
+  `disable`, `setCategories`, `setDm`, `refresh`, `repair`, `sendTest`, `updateLists`,
+  `setGateway` (the "Load" button; `refused`/`gatewayInUse` while another gateway has live
+  registrations) and `withClient(fn)` (the bound `NostrPushClient` under the lock).
+- **Turning off** is always `disable()`. Do not delete the current subscription through
+  `withClient`: the account stays `on` in the manager's state, so `repair()` (and
+  `upkeep.autoRepair`) re-creates it. `disable()` also finishes later if the page closes
+  before its cleanup ran (the next `start()` takes the registrations down).
+- **Edits** send only what the user changed: `setCategories` and `setDm` PATCH those fields
+  and keep the rest as the gateway holds it; `enable()` without input while `on` sends
+  nothing. A change the gateway did not accept stays `pending` until the next edit or
+  `repair()`; `refresh()` and `autoRepair` never apply it.
+- **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
+  bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
+  `signTimeoutMs` (`signerUnavailable`). Background work (`start`, visibility and online
+  triggers, Service Worker messages) never calls the signer: a step that needs it sets
+  `attention: "repair"`. `presence` tells whether the signer can sign without UI; with
+  `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it is `silent`.
+- **DM** is never a category: show `DM_CONSENT_STATEMENTS`, then pass
+  `push.createDmConsent()` to `enable({ dm })` or `setDm`. A token from before an account
+  switch or a disable is refused (`cancelled`, `staleConsent`).
+- **Storage and tabs**: one value in the `RecordStore` shared with the Service Worker
+  (default `IndexedDbRecordStore`; a custom store must implement `updateValue`), changes under
+  the `nostr-push` Web Lock, other tabs updated through `BroadcastChannel("nostr-push")`. An
+  app upgrading from its own L1 code shows `on`: the state is derived from existing routing
+  records on first run.
+- Apps that load the manager lazily set `listen: { serviceWorkerMessages: false }` and forward
+  messages that pass `isNostrPushMessage` (from `@nostr-push/sw/messages`) to
+  `push.handleMessage(data)`. Notification taps (routing a click to the event) come in a
+  later release; click messages are kept until then.
 
 Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 

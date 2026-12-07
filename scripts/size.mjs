@@ -23,6 +23,8 @@ const ENTRIES = {
     "takeNotificationTap",
     "checkTappedEvent",
   ]),
+  // The managed API (budget: l1-minimal + 12 KB, design §13).
+  manager: app("./packages/sdk/src/manager/index.ts", ["createNostrPush"]),
   // As shipped for importScripts (packages/sw/build.mjs).
   "sw-iife": { entryPoints: ["packages/sw/src/iife.ts"], format: "iife" },
 };

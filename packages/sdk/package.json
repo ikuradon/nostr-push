@@ -11,6 +11,11 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./manager": {
+      "@nostr-push/source": "./src/manager/index.ts",
+      "types": "./dist/manager/index.d.ts",
+      "default": "./dist/manager/index.js"
+    },
     "./ndk": {
       "@nostr-push/source": "./src/adapters/ndk.ts",
       "types": "./dist/adapters/ndk.d.ts",

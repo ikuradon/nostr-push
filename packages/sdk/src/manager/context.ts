@@ -1,0 +1,68 @@
+/** What the lifecycle operations need from the manager (internal). */
+import type { Nip07Signer } from "@nostr-push/protocol";
+import type { RecordStore, RoutingRecord } from "@nostr-push/sw/store";
+import type { NostrPushClient } from "../client.ts";
+import type { FailOutcome } from "../outcome.ts";
+import type { LoadedGateway } from "./settings.ts";
+import type { AccountState, CommitMode, DeviceState, ManagerState } from "./state.ts";
+import type {
+  PlatformSeams,
+  PublicCategory,
+  PushManagerLike,
+  SignerPresenceState,
+  UpkeepOptions,
+} from "./types.ts";
+
+export interface Ctx {
+  readonly platform: PlatformSeams;
+  readonly defaultCategories: PublicCategory[] | undefined;
+  readonly upkeepOptions: UpkeepOptions;
+  store(): RecordStore;
+  /** The active account now. */
+  account(): string | null | undefined;
+  /** Clock in milliseconds. */
+  now(): number;
+  lock<T>(fn: () => Promise<T>): Promise<T>;
+  /** Reads (and bootstraps) the persisted state and the routing records; updates the view. */
+  read(): Promise<ManagerState>;
+  /** The last state read, without waiting (undefined before the first read). */
+  cached(): ManagerState | undefined;
+  records(): Promise<RoutingRecord[]>;
+  /** The epoch CAS of design §5.2; `true` if written. */
+  commit(
+    pubkey: string,
+    epoch: number,
+    mode: CommitMode,
+    patch: (a: AccountState) => AccountState,
+    device?: (d: DeviceState) => DeviceState,
+  ): Promise<boolean>;
+  /** An unconditional atomic update (disable's intent, device fields). */
+  update(fn: (s: ManagerState) => ManagerState | undefined): Promise<ManagerState>;
+  /** The loaded gateway, if any. */
+  gateway(): LoadedGateway | undefined;
+  /**
+   * Loads `origin` (metadata, version); it becomes the loaded gateway unless another one is
+   * loaded. A failure is an outcome.
+   */
+  loadGateway(origin: string): Promise<LoadedGateway | FailOutcome>;
+  /** The gateway `enable` uses when none is loaded: persisted or configured. */
+  gatewayTarget(): string | undefined;
+  /** The Service Worker's push manager (bounded wait for `ready`). */
+  pushManager(): Promise<PushManagerLike>;
+  /** A client of `gw` (the gateway the operation started with) signing with `signer`. */
+  client(signer: Nip07Signer, gw: LoadedGateway): NostrPushClient;
+  /** The app's signer bound to `account` and bounded by `signTimeoutMs`; undefined if none. */
+  boundSigner(account: string): Nip07Signer | undefined;
+  /**
+   * `boundSigner` whose `getPublicKey` answers `account` without calling the signer (the
+   * account was verified outside the lock); events are still checked.
+   */
+  opSigner(account: string): Nip07Signer | undefined;
+  presence(account: string): SignerPresenceState;
+  presenceSettled(): boolean;
+  /** Whether `getPublicKey` was verified for `account` at the loaded gateway and this presence. */
+  verified(account: string): boolean;
+  markVerified(account: string): void;
+  /** Re-reads live facts (permission) into the snapshot. */
+  touch(): void;
+}

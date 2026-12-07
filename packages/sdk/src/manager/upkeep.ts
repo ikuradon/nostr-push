@@ -233,6 +233,8 @@ const checkAccounts = async (
         subscription,
         pubkey: account,
         vapidPublicKey: gw.key,
+        // A repair flag a foreground call set is cleared only after the record answered.
+        ...(s.accounts[account]?.attention === "repair" ? { renewAfterSeconds: 0 } : {}),
       });
       records = await ctx.records();
       const now = liveRecordOf(records, gw.api, account, s.accounts[account]?.sub);

@@ -19,6 +19,11 @@
       "types": "./dist/types/store.d.ts",
       "default": "./dist/store.js"
     },
+    "./messages": {
+      "@nostr-push/source": "./src/messages.ts",
+      "types": "./dist/types/messages.d.ts",
+      "default": "./dist/messages.js"
+    },
     "./nostr-push-sw.js": "./dist/nostr-push-sw.js"
   },
   "files": [

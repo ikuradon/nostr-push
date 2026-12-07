@@ -13,6 +13,12 @@ await build({ ...common, entryPoints: ["src/index.ts"], format: "esm", outfile: 
 await build({ ...common, entryPoints: ["src/store.ts"], format: "esm", outfile: "dist/store.js" });
 await build({
   ...common,
+  entryPoints: ["src/messages.ts"],
+  format: "esm",
+  outfile: "dist/messages.js",
+});
+await build({
+  ...common,
   entryPoints: ["src/iife.ts"],
   format: "iife",
   outfile: "dist/nostr-push-sw.js",

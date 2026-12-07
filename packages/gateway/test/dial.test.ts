@@ -128,6 +128,8 @@ describe("dial URL: gateway against a relay that checks its service URL", () => 
     await waitFor(() => h.relay.auths > 0);
     await sleep(200);
     expect(h.gateway.watchers[0]?.priv.state).toBe("auth-failed");
+    // Without a dial URL the relay's own refusal text is kept unchanged.
+    expect(h.gateway.watchers[0]?.priv.authMessage).toBe("auth-required: bad auth");
   });
 });
 

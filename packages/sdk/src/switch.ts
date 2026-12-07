@@ -151,9 +151,9 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
     return { status: "cancelled", losses, ...empty };
   }
 
-  // Aborted while the user was deciding: do not release the endpoint.
-  throwIfAborted([opts.signal]);
   const before = (await opts.store.listRecords()).filter((r) => r.gateway !== newApi && !r.retired);
+  // Aborted while the user was deciding (or since): do not release the endpoint.
+  throwIfAborted([opts.signal]);
   const { subscription, bridgeProof } = await opts.obtainEndpoint(
     canonicalBase64url(meta.vapid_public_key),
   );

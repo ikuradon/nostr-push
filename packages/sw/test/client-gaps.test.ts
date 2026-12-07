@@ -206,3 +206,49 @@ describe("notification texts from JSON", () => {
     expect(scope.shown[0]?.options.body).toBe("n=2");
   });
 });
+
+describe("pushsubscriptionchange: endpoint_exists needs a live peer", () => {
+  it("keeps the older record when the newer (peer) one is gone at the gateway", async () => {
+    await store.putRecord(record({ sub: "older", token: "older-token", createdAt: NOW - 7200 }));
+    await store.putRecord(record({ sub: "newer", token: "newer-token", createdAt: NOW - 60 }));
+    scope.responder = (c) =>
+      c.url.includes("/newer/")
+        ? json(404, { error: "not_found" })
+        : json(409, { error: "endpoint_exists", id: "newer" });
+    await scope.dispatch("pushsubscriptionchange", {
+      newSubscription: fakeSubscription(NEW_ENDPOINT),
+    });
+    expect(scope.calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(await store.getRecord(API, "older", to)).toMatchObject({
+      retired: false,
+      endpointNeedsUpdate: true,
+    });
+    expect((await store.getRecord(API, "newer", to))?.endpointNeedsUpdate).toBe(true);
+  });
+
+  it("drops the record once the peer takes the endpoint with its own token", async () => {
+    await store.putRecord(record({ sub: "older", token: "older-token", createdAt: NOW - 60 }));
+    await store.putRecord(record({ sub: "peer", token: "peer-token", createdAt: NOW - 7200 }));
+    scope.responder = (c) => {
+      if (c.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      return c.url.includes("/peer/")
+        ? json(200, { status: "active", expires_at: NOW + 1000 })
+        : json(409, { error: "endpoint_exists", id: "peer" });
+    };
+    await scope.dispatch("pushsubscriptionchange", {
+      newSubscription: fakeSubscription(NEW_ENDPOINT),
+    });
+    expect(scope.calls.map((c) => [c.method, c.headers.authorization])).toEqual([
+      ["PUT", "Bearer older-token"],
+      ["PUT", "Bearer peer-token"],
+      ["DELETE", "Bearer older-token"],
+    ]);
+    expect(await store.getRecord(API, "older", to)).toBeUndefined();
+    expect(await store.getRecord(API, "peer", to)).toMatchObject({
+      endpoint: NEW_ENDPOINT,
+      endpointNeedsUpdate: false,
+    });
+  });
+});

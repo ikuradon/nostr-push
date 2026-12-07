@@ -30,8 +30,9 @@ export class UnsupportedGatewayError extends Error {
  * `409 endpoint_exists` from `replaceEndpoint`: the account already has the new endpoint under
  * another subscription (`existingId`), so the one being replaced is stale. `removed` tells
  * whether the SDK dropped it: it does so only when this device holds a current record of
- * `existingId` (deleted with its own token, or retired for `retryRetiredDeletes` if that
- * failed). Otherwise it is kept with `endpointNeedsUpdate`, and the app calls `create()` with
+ * `existingId` and that subscription accepted the same endpoint with its own token (so it is
+ * live); the stale one is then deleted with its own token, or retired for
+ * `retryRetiredDeletes` if that failed. Otherwise it is kept with `endpointNeedsUpdate`, and the app calls `create()` with
  * the new endpoint, which answers with `existingId` and a token and retires the stale one.
  */
 export class EndpointExistsError extends NostrPushError {
@@ -43,5 +44,18 @@ export class EndpointExistsError extends NostrPushError {
     this.name = "EndpointExistsError";
     this.existingId = cause.body?.id;
     this.removed = removed;
+  }
+}
+
+/** A NIP-98 event was signed by another account than the one the operation is bound to. */
+export class SignerMismatchError extends Error {
+  readonly expected: string;
+  readonly actual: string;
+
+  constructor(expected: string, actual: string) {
+    super("the signer signed as another account than expected; request not sent");
+    this.name = "SignerMismatchError";
+    this.expected = expected;
+    this.actual = actual;
   }
 }

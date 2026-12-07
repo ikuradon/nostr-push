@@ -561,42 +561,73 @@ export const createNostrPushWorker = (
         null,
       );
     }
-    const all = await idb("list", () => store().listRecords(), [] as RoutingRecord[]);
     // Newest first: with two records of one account, the newer one takes the endpoint and the
     // older one meets `409 endpoint_exists` below.
-    const records = all
+    const records = (await idb("list", () => store().listRecords(), [] as RoutingRecord[]))
       .filter((r) => r.gateway === selected.api && !r.retired)
       .sort((a, b) => b.createdAt - a.createdAt);
     const p256dh = keyB64(next?.getKey("p256dh"));
     const auth = keyB64(next?.getKey("auth"));
     const vapid = keyB64(next?.options?.applicationServerKey) ?? selected.vapidPublicKey;
-    const removed = new Set<string>();
+    const body =
+      next && p256dh && auth && vapid
+        ? { endpoint: next.endpoint, keys: { p256dh, auth }, vapid_public_key: vapid }
+        : undefined;
+    const replace = (rec: RoutingRecord) =>
+      body
+        ? net("replace-endpoint", api.replaceEndpoint(rec.gateway, rec.sub, rec.token, body), {
+            status: 0,
+          } as { status: number; error?: string; id?: string })
+        : Promise.resolve({ status: 0 } as { status: number; error?: string; id?: string });
+    /** Records the outcome, only if the record kept the token used. */
+    const settle = (rec: RoutingRecord, ok: boolean) =>
+      idb(
+        "replace-endpoint-store",
+        () =>
+          store().updateRecord(rec.gateway, rec.sub, rec.to, (cur) =>
+            cur && !cur.retired && cur.token === rec.token
+              ? ok && body
+                ? {
+                    ...cur,
+                    endpointNeedsUpdate: false,
+                    endpoint: body.endpoint,
+                    vapidPublicKey: body.vapid_public_key,
+                  }
+                : { ...cur, endpointNeedsUpdate: true }
+              : undefined,
+          ),
+        undefined,
+      );
+    /** Subscriptions that took the new endpoint during this event (PUT answered 200). */
+    const took = new Set<string>();
+    const key = (sub: string, to: string) => `${sub}\n${to}`;
     for (const r of records) {
-      let res: { status: number; error?: string; id?: string } = { status: 0 };
-      if (next && p256dh && auth && vapid) {
-        res = await net(
-          "replace-endpoint",
-          api.replaceEndpoint(r.gateway, r.sub, r.token, {
-            endpoint: next.endpoint,
-            keys: { p256dh, auth },
-            vapid_public_key: vapid,
-          }),
-          { status: 0 },
-        );
+      if (took.has(key(r.sub, r.to))) {
+        continue;
       }
-      if (res.status === 409 && res.error === "endpoint_exists") {
+      const res = await replace(r);
+      if (res.status === 409 && res.error === "endpoint_exists" && res.id !== undefined) {
         // The account already has the new endpoint under another subscription. Drop this one
-        // only when this device holds a current record of the other; otherwise keep it
-        // flagged so the page re-creates (create() then retires this one).
+        // only if this device holds a current record of the other AND that one takes the
+        // endpoint with its own token now (proving it is live); otherwise keep this one
+        // flagged so the page re-creates (create() then retires it).
         const other = res.id;
-        const known =
-          other !== undefined &&
-          !removed.has(other) &&
-          all.some(
-            (o) => o.gateway === r.gateway && o.sub === other && o.to === r.to && !o.retired,
+        let peerOk = took.has(key(other, r.to));
+        if (!peerOk) {
+          const peer = await idb(
+            "endpoint-exists-peer",
+            () => store().getRecord(r.gateway, other, r.to),
+            undefined,
           );
-        if (known) {
-          removed.add(r.sub);
+          if (peer && !peer.retired) {
+            peerOk = (await replace(peer)).status === 200;
+            if (peerOk) {
+              took.add(key(peer.sub, peer.to));
+              await settle(peer, true);
+            }
+          }
+        }
+        if (peerOk) {
           if (await net("endpoint-exists-delete", api.remove(r.gateway, r.sub, r.token), false)) {
             await idb(
               "endpoint-exists-store",
@@ -617,26 +648,13 @@ export const createNostrPushWorker = (
           continue;
         }
       }
-      const ok = res.status === 200;
       // Origin changes need NIP-98 and a missing subscription is re-created only in the
-      // foreground: leave both to the page. Written only if the record kept that token.
-      await idb(
-        "replace-endpoint-store",
-        () =>
-          store().updateRecord(r.gateway, r.sub, r.to, (cur) =>
-            cur && !cur.retired && cur.token === r.token
-              ? ok && next && vapid
-                ? {
-                    ...cur,
-                    endpointNeedsUpdate: false,
-                    endpoint: next.endpoint,
-                    vapidPublicKey: vapid,
-                  }
-                : { ...cur, endpointNeedsUpdate: true }
-              : undefined,
-          ),
-        undefined,
-      );
+      // foreground: leave both to the page.
+      const ok = res.status === 200;
+      if (ok) {
+        took.add(key(r.sub, r.to));
+      }
+      await settle(r, ok);
     }
     await postToClients({ type: "nostr-push:endpoint-changed" });
   };

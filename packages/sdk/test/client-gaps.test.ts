@@ -265,6 +265,13 @@ describe("G3: replaceEndpoint and 409 endpoint_exists", () => {
         new Response(JSON.stringify({ error: "origin_change_requires_nip98" }), { status: 401 }),
     });
     gw.overrides.push({ method: "PUT", path: /\/endpoint$/, respond: exists(y.sub) });
+    // The peer takes the endpoint with its own token (proving it is live).
+    gw.overrides.push({
+      method: "PUT",
+      path: new RegExp(`/${y.sub}/endpoint$`),
+      respond: () =>
+        new Response(JSON.stringify({ status: "active", expires_at: 1 }), { status: 200 }),
+    });
     await expect(
       clientFor(alice).replaceEndpoint(
         x.sub,

@@ -1,8 +1,18 @@
-import { type ErrorBody, type Nip07Signer, signNip98 } from "@nostr-push/protocol";
-import { NostrPushError } from "./errors.ts";
+import {
+  buildNip98Template,
+  type ErrorBody,
+  type Nip07Signer,
+  nip98Header,
+} from "@nostr-push/protocol";
+import { NostrPushError, SignerMismatchError } from "./errors.ts";
 
 export type Auth =
-  | { type: "nip98"; signer: Nip07Signer }
+  | {
+      type: "nip98";
+      signer: Nip07Signer;
+      /** Refuse to send unless the signed event is this account's (checked on every attempt). */
+      expectedPubkey?: string;
+    }
   | { type: "bearer"; token: string }
   | { type: "none" };
 
@@ -28,6 +38,11 @@ export interface RequestOptions {
   signals?: readonly (AbortSignal | undefined)[];
   /** Bound on each network attempt (fetch and body read; NIP-98 signing excluded). */
   timeoutMs?: number;
+  /**
+   * Runs after signing (and the pubkey check) and before each fetch: local writes that must
+   * precede the request but not a refused or cancelled one.
+   */
+  beforeFetch?: () => Promise<void>;
 }
 
 /** Rejects with an aborted signal's reason before work that could prompt (signing). */
@@ -103,10 +118,17 @@ export const request = async <T>(
       headers["Content-Type"] = "application/json";
     }
     if (auth.type === "nip98") {
-      headers.Authorization = await signNip98(auth.signer, { url, method, body: text });
+      const event = await auth.signer.signEvent(buildNip98Template({ url, method, body: text }));
+      if (auth.expectedPubkey !== undefined && event.pubkey !== auth.expectedPubkey) {
+        // The signer switched accounts: the gateway would act for another account.
+        throw new SignerMismatchError(auth.expectedPubkey, event.pubkey);
+      }
+      headers.Authorization = nip98Header(event);
     } else if (auth.type === "bearer") {
       headers.Authorization = `Bearer ${auth.token}`;
     }
+    throwIfAborted(opts.signals);
+    await opts.beforeFetch?.();
     return withDeadline(async (signal) => {
       const res = await fetchFn(url, {
         method,

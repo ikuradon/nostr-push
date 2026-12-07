@@ -41,7 +41,7 @@ import {
   type SelectedGateway,
 } from "@nostr-push/sw/store";
 import { EndpointExistsError, NostrPushError, UnsupportedGatewayError } from "./errors.ts";
-import { type Auth, request } from "./http.ts";
+import { type Auth, request, throwIfAborted } from "./http.ts";
 import { windowNostrSigner } from "./signer.ts";
 
 /** The JSON form of a browser `PushSubscription` (or a bridge-issued endpoint). */
@@ -140,6 +140,13 @@ export interface NostrPushClientOptions {
 /** Bound on the best-effort DELETEs of stale records (ms). */
 const STALE_DELETE_TIMEOUT_MS = 5000;
 
+interface ReplaceEndpointBody {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  vapid_public_key: string;
+  bridge_proof?: BridgeProof;
+}
+
 const isEqual = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 export class NostrPushClient {
@@ -172,11 +179,17 @@ export class NostrPushClient {
     body: unknown,
     opts: CallOptions = {},
     timeoutMs = this.#timeoutMs,
+    beforeFetch?: () => Promise<void>,
   ) {
     return request<T>(this.#fetch, method, url, auth, body, {
       signals: [this.#signal, opts.signal],
       timeoutMs,
+      ...(beforeFetch ? { beforeFetch } : {}),
     });
+  }
+
+  #throwIfAborted(opts: CallOptions): void {
+    throwIfAborted([this.#signal, opts.signal]);
   }
 
   /** Reads `/.well-known/nostr-push.json` (re-read on start; cached otherwise). */
@@ -210,8 +223,12 @@ export class NostrPushClient {
     return `${await this.api(opts)}${path}`;
   }
 
-  #nip98(): Auth {
-    return { type: "nip98", signer: this.signer };
+  #nip98(expectedPubkey?: string): Auth {
+    return {
+      type: "nip98",
+      signer: this.signer,
+      ...(expectedPubkey !== undefined ? { expectedPubkey } : {}),
+    };
   }
 
   /**
@@ -275,35 +292,61 @@ export class NostrPushClient {
    * Create (or re-create) a subscription. `create_id` is persisted before sending and reused
    * when a previous create for the same endpoint never returned.
    */
-  async create(input: CreateInput, opts: CallOptions = {}): Promise<CreateResult> {
+  create(input: CreateInput, opts: CallOptions = {}): Promise<CreateResult> {
+    return this.#create(input, opts, undefined);
+  }
+
+  /**
+   * `owner`: the account the create is bound to (reconcile passes the record's account);
+   * otherwise the signer's account, resolved once. Every POST is refused before sending if
+   * its NIP-98 event is signed by another account, so records, retirement and the token
+   * always belong to the account the gateway created for.
+   */
+  async #create(
+    input: CreateInput,
+    opts: CallOptions,
+    owner: string | undefined,
+  ): Promise<CreateResult> {
     const meta = await this.metadata(false, opts);
     const api = await this.api(opts);
-    const to = await this.pubkey();
+    // Cancelled before anything that may prompt or change local state.
+    this.#throwIfAborted(opts);
+    const to = owner ?? (await this.pubkey());
     const vapidPublicKey = this.#vapidKey(input.vapidPublicKey, meta);
     const pendingKey = pendingCreateKey(api, to, input.subscription.endpoint);
     const pending = await this.store.getValue<PendingCreate>(pendingKey);
     const createId = pending?.createId ?? randomId(128);
-    if (!pending) {
-      await this.store.setValue<PendingCreate>(pendingKey, {
-        gateway: api,
-        to,
-        endpoint: input.subscription.endpoint,
-        createId,
-        startedAt: this.#now(),
-      });
-    }
-    // Select the gateway before sending: the activation push can beat the create response,
-    // and the Service Worker files an early code under the selected gateway.
-    await this.store.setValue<SelectedGateway>(SELECTED_KEY, {
-      api,
-      origin: this.origin,
-      vapidPublicKey,
-    });
     // Records this create replaces: snapshotted before sending, so that two creates running
     // at once never retire each other's new record.
     const stale = (await this.store.listRecords()).filter(
       (r) => r.gateway === api && r.to === to && !r.retired,
     );
+    this.#throwIfAborted(opts);
+    // Written after the event is signed by `to` and before the POST: `create_id` must be
+    // persisted before sending, and the gateway selected because the activation push can
+    // beat the create response (the Service Worker files an early code under it). A refused
+    // or cancelled create writes neither.
+    let committed = false;
+    const commit = async () => {
+      if (committed) {
+        return;
+      }
+      if (!pending) {
+        await this.store.setValue<PendingCreate>(pendingKey, {
+          gateway: api,
+          to,
+          endpoint: input.subscription.endpoint,
+          createId,
+          startedAt: this.#now(),
+        });
+      }
+      await this.store.setValue<SelectedGateway>(SELECTED_KEY, {
+        api,
+        origin: this.origin,
+        vapidPublicKey,
+      });
+      committed = true;
+    };
 
     const body: CreateBody = {
       endpoint: input.subscription.endpoint,
@@ -339,9 +382,11 @@ export class NostrPushClient {
       res = await this.#request<CreateResponse>(
         "POST",
         `${api}/subscriptions`,
-        this.#nip98(),
+        this.#nip98(to),
         body,
         opts,
+        this.#timeoutMs,
+        commit,
       );
     } catch (e) {
       if (!(e instanceof NostrPushError && e.status === 413 && body.lists)) {
@@ -352,9 +397,11 @@ export class NostrPushClient {
       res = await this.#request<CreateResponse>(
         "POST",
         `${api}/subscriptions`,
-        this.#nip98(),
+        this.#nip98(to),
         rest,
         opts,
+        this.#timeoutMs,
+        commit,
       );
       listsDeferred = true;
     }
@@ -574,7 +621,7 @@ export class NostrPushClient {
     const meta = await this.metadata(false, opts);
     const url = await this.#url(`/subscriptions/${encodeURIComponent(id)}/endpoint`, opts);
     const vapidPublicKey = this.#vapidKey(opts.vapidPublicKey, meta);
-    const body = {
+    const body: ReplaceEndpointBody = {
       endpoint: subscription.endpoint,
       keys: subscription.keys,
       vapid_public_key: vapidPublicKey,
@@ -597,7 +644,10 @@ export class NostrPushClient {
       }
     } catch (e) {
       if (e instanceof NostrPushError && e.status === 409 && e.code === "endpoint_exists") {
-        throw new EndpointExistsError(e, await this.#endpointExists(r, e.body?.id, opts));
+        throw new EndpointExistsError(
+          e,
+          await this.#endpointExists(r, e.body?.id, body, subscription.endpoint, opts),
+        );
       }
       throw e;
     }
@@ -619,22 +669,54 @@ export class NostrPushClient {
 
   /**
    * `endpoint_exists` for record `r`: drop it (DELETE with its own token, else retire it) only
-   * when a current local record of `existingId` exists for the same account; otherwise keep
-   * it flagged for a re-create. Returns whether it was dropped.
+   * when this device holds a current record of `existingId` for the same account AND that
+   * subscription takes the same new endpoint with its own token (bearer `PUT /endpoint`
+   * answered 200), so it is known to be live. Otherwise keep `r` flagged for a re-create.
+   * Returns whether it was dropped.
    */
   async #endpointExists(
     r: RoutingRecord | undefined,
     existingId: string | undefined,
+    body: ReplaceEndpointBody,
+    endpoint: string,
     opts: CallOptions,
   ): Promise<boolean> {
     if (!r || r.retired) {
       return false;
     }
-    const other =
+    const peer =
       existingId === undefined
         ? undefined
         : await this.store.getRecord(r.gateway, existingId, r.to);
-    if (!other || other.retired) {
+    let peerLive = false;
+    if (peer && !peer.retired) {
+      try {
+        const res = await this.#request<ReplaceEndpointResponse>(
+          "PUT",
+          `${peer.gateway}/subscriptions/${encodeURIComponent(peer.sub)}/endpoint`,
+          { type: "bearer", token: peer.token },
+          body,
+          opts,
+        );
+        peerLive = res.status === 200;
+        if (peerLive) {
+          await this.store.updateRecord(peer.gateway, peer.sub, peer.to, (cur) =>
+            cur && !cur.retired && cur.token === peer.token
+              ? {
+                  ...cur,
+                  expiresAt: res.body.expires_at,
+                  endpointNeedsUpdate: false,
+                  endpoint,
+                  vapidPublicKey: body.vapid_public_key,
+                }
+              : undefined,
+          );
+        }
+      } catch {
+        // Expired, deleted or unreachable: not proven able to take over.
+      }
+    }
+    if (!peerLive) {
       await this.store.updateRecord(r.gateway, r.sub, r.to, (cur) =>
         cur && !cur.retired ? { ...cur, endpointNeedsUpdate: true } : undefined,
       );
@@ -853,7 +935,8 @@ export class NostrPushClient {
               code: "endpoint_exists",
               error,
             });
-          // create() registers the signer's account: never another account's endpoint.
+          // A create registers the signing account: never another account's endpoint. Checked
+          // here without signing, and again on the signed event (bound to `r.to`).
           let signerPubkey: string;
           try {
             signerPubkey = await this.pubkey();
@@ -868,12 +951,13 @@ export class NostrPushClient {
             continue;
           }
           try {
-            const created = await this.create(
+            const created = await this.#create(
               {
                 subscription: opts.subscription,
                 ...(opts.vapidPublicKey ? { vapidPublicKey: opts.vapidPublicKey } : {}),
               },
               call,
+              r.to,
             );
             out.repaired.push(created.settings.id);
             for (const id of created.retired) {

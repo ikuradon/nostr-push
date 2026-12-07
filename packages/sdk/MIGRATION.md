@@ -107,4 +107,5 @@ The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7
 hide the event (fail-closed): `ndkFetcher` NDK >= 2.17.1 (up to 2.13 the REQ goes to other
 relays, 2.14-2.15 return nothing, 2.16 drops the genuine copy after a forged one), `rxNostrFetcher` rx-nostr >= 3.4.0 (`use(req, { on: { relays } })`),
 `nostrToolsFetcher` nostr-tools >= 2.12.0 (`subscribeEose`). `ndkSigner`'s `nip44` needs
-NDK >= 2.10.1. See the README's "Library versions".
+NDK >= 2.10.1. See the README's "Library versions". A fetcher skips an approved relay whose
+URL its library would rewrite into another endpoint (README "Relay URL forms").

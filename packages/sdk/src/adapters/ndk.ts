@@ -17,6 +17,7 @@ import {
   getEventHash,
   type Nip07Signer,
   type NostrEvent,
+  tryNormalizeRelayUrl,
 } from "@nostr-push/protocol";
 import { feed } from "../feed.ts";
 import type { EventFetcher, FetchCandidate } from "../relays.ts";
@@ -54,15 +55,15 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
  * told. NDK connects relays only once its pool is active (`ndk.connect()`). These are the
  * app's connections, so its NIP-42 AUTH policy applies.
  *
+ * Only the approved endpoint is asked. NDK connects to its own form of a URL (it adds a `/`
+ * after a path: `wss://r.example/nostr` becomes `wss://r.example/nostr/`, another endpoint
+ * under NIP-WP); a relay that NDK's form changes is skipped (nothing is sent to it). Each event
+ * is reported with the URL NDK gives for the relay it came from.
+ *
  * Needs NDK >= 2.17.1 (the peer range is wider for `ndkSigner`). Up to 2.13 the REQ goes to
  * the app's other relays instead of the approved one; 2.14 and 2.15 ask the approved relay but
  * return nothing; 2.16 lets a forged first copy hide the genuine one. All fail closed (nothing
  * is accepted unverified), but taps end as not found.
- *
- * NDK rewrites relay URLs (it adds a trailing `/`, e.g. `wss://r.example/nostr` becomes
- * `wss://r.example/nostr/`). An event is reported with the URL the SDK asked for when it came
- * from the relay of that subscription (exclusive to it) in NDK's form of that URL; any other
- * relay is reported as NDK names it, so it is not approved.
  */
 export const ndkFetcher = (ndk: NDK): EventFetcher => ({
   query: (filter, relays, { signal }) =>
@@ -72,20 +73,6 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         end();
       }
       const subs = relays.map((relay) => {
-        let ndkUrl: string | undefined;
-        try {
-          ndkUrl = normalizeRelayUrl(relay);
-        } catch {
-          // Reported as NDK names it.
-        }
-        const take = (e: NDKEvent | object, from: NDKRelay | undefined, cached?: boolean) => {
-          if (from?.url && !cached) {
-            push({
-              event: "rawEvent" in e ? e.rawEvent() : e,
-              relay: from.url === ndkUrl ? relay : from.url,
-            });
-          }
-        };
         let closed = false;
         const done = () => {
           if (!closed) {
@@ -93,6 +80,22 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
             if (--open === 0) {
               end();
             }
+          }
+        };
+        let ndkUrl: string | undefined;
+        try {
+          ndkUrl = normalizeRelayUrl(relay);
+        } catch {
+          // Not a URL NDK can use.
+        }
+        const asked = tryNormalizeRelayUrl(relay);
+        if (!ndkUrl || !asked || tryNormalizeRelayUrl(ndkUrl) !== asked) {
+          done();
+          return undefined;
+        }
+        const take = (e: NDKEvent | object, from: NDKRelay | undefined, cached?: boolean) => {
+          if (from?.url && !cached) {
+            push({ event: "rawEvent" in e ? e.rawEvent() : e, relay: from.url });
           }
         };
         return ndk.subscribe(
@@ -115,7 +118,7 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
       });
       return () => {
         for (const sub of subs) {
-          sub.stop();
+          sub?.stop();
         }
       };
     }),

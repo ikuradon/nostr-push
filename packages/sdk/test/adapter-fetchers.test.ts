@@ -4,7 +4,7 @@
  * alone drop forged and foreign events.
  */
 import NDK from "@nostr-dev-kit/ndk";
-import { finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
+import { finalizeEvent, type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { AbstractSimplePool } from "nostr-tools/abstract-pool";
 import { useWebSocketImplementation } from "nostr-tools/pool";
@@ -224,22 +224,93 @@ describe("rx-nostr fetcher", () => {
   });
 });
 
-describe("NDK fetcher: relay URLs NDK rewrites", () => {
-  it("an approved relay with a path (NDK adds '/') is reported as asked and accepted", async () => {
-    const PATH = "wss://relay.example/nostr";
-    // A server that answers on both spellings, as most do.
-    const net = new FakeRelays().set(PATH, { events: [note] }).set(`${PATH}/`, { events: [note] });
-    vi.stubGlobal("WebSocket", net.WebSocket);
-    const ndk = new NDK({ enableOutboxModel: false });
-    await ndk.connect(10);
-    expect(await collect(ndkFetcher(ndk), [PATH])).toEqual([{ event: note, relay: PATH }]);
-    expect(net.opened).toEqual([`${PATH}/`]);
-    const out = await queryVerified(ndkFetcher(ndk), { ids: [note.id] }, [PATH], {
-      verify: verifyEvent,
-      timeoutMs: 3000,
-      first: true,
-    });
-    expect(out.map((v) => v.relay)).toEqual([PATH]);
+/** Asked URLs each library would send to another endpoint (its own URL form), and kept ones. */
+const forms: Record<string, { rewrites: string[]; keeps: string[] }> = {
+  // NDK adds a "/" after a path, also after a query.
+  NDK: {
+    rewrites: ["wss://relay.example/a", "wss://relay.example/a?x=1&y=2"],
+    keeps: ["wss://relay.example/a/", "wss://relay.example:443/"],
+  },
+  // nostr-tools drops a trailing "/" of a path, sorts the query, merges "//".
+  "nostr-tools": {
+    rewrites: ["wss://relay.example/a/", "wss://relay.example/a?y=2&x=1", "wss://relay.example//a"],
+    keeps: ["wss://relay.example/a", "wss://relay.example/a?x=1&y=2", "wss://relay.example/"],
+  },
+  // rx-nostr drops a trailing "/" of a path, sorts and decodes the query, drops a host's ".".
+  "rx-nostr": {
+    rewrites: [
+      "wss://relay.example/a/",
+      "wss://relay.example/a?y=2&x=1",
+      "wss://relay.example/a?x=%41",
+      "wss://relay.example./",
+    ],
+    keeps: ["wss://relay.example/a", "wss://relay.example/a?x=1&y=2", "wss://relay.example/"],
+  },
+};
+const formsOf = (name: string) =>
+  forms[Object.keys(forms).find((k) => name.startsWith(k)) as string] as {
+    rewrites: string[];
+    keeps: string[];
+  };
+
+describe.each(libs)("gate G1: $name fetcher and the URL form it connects to", ({ name, make }) => {
+  // One host serving distinct endpoints, each with a correctly signed event.
+  const net = () => {
+    const n = new FakeRelays();
+    for (const url of [
+      "wss://relay.example/",
+      "wss://relay.example/a",
+      "wss://relay.example/a/",
+      "wss://relay.example/a?x=1&y=2",
+      "wss://relay.example/a?y=2&x=1",
+      "wss://relay.example/a?x=1&y=2/",
+      "wss://relay.example/a?x=A",
+      "wss://relay.example/a?x=%41",
+      "wss://relay.example//a",
+      "wss://relay.example./",
+    ]) {
+      n.set(url, { events: [note] });
+    }
+    return n;
+  };
+
+  it.each(formsOf(name).rewrites)(
+    "%s: no socket and no REQ to the rewritten endpoint, nothing accepted",
+    async (url) => {
+      const n = net();
+      const { fetcher, dispose } = await make(n);
+      try {
+        expect(await collect(fetcher, [url])).toEqual([]);
+        const out = await queryVerified(fetcher, { ids: [note.id] }, [url], {
+          verify: verifyEvent,
+          timeoutMs: 500,
+        });
+        expect(out).toEqual([]);
+        await settle(30);
+        expect(n.opened).toEqual([]);
+        expect(n.frames("REQ")).toEqual([]);
+      } finally {
+        dispose?.();
+      }
+    },
+  );
+
+  it.each(formsOf(name).keeps)("%s: asked as is and accepted", async (url) => {
+    const n = net();
+    const { fetcher, dispose } = await make(n);
+    const asked = tryNormalizeRelayUrl(url) as string;
+    try {
+      const out = await queryVerified(fetcher, { ids: [note.id] }, [url], {
+        verify: verifyEvent,
+        timeoutMs: 3000,
+        first: true,
+      });
+      expect(out).toEqual([{ event: note, relay: asked }]);
+      expect(new Set(n.frames("REQ").map((r) => r.relay))).toEqual(new Set([asked]));
+      expect(new Set(n.opened)).toEqual(new Set([asked]));
+    } finally {
+      dispose?.();
+    }
   });
 });
 

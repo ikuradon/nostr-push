@@ -34,14 +34,15 @@ fetcher reports is that relay (after the SDK's normalisation). NIP-WP keeps a re
 and query byte for byte, while a browser parses a URL before connecting (dot segments
 resolved, `\` turned into `/`, some characters percent-encoded), so a relay whose URL the
 browser would change names an endpoint it cannot reach as is: `queryVerified` (and so the
-manager) never queries it, whatever the fetcher. `builtinFetcher` and
-`ndkFetcher` report the URL they were asked for (NDK connects to its own form, e.g. with a `/`
-added after a path, and the adapter maps that one subscription's relay back to the asked URL).
-`nostrToolsFetcher` also reports the asked URL (nostr-tools connects to its own spelling, e.g.
-without a trailing `/` after a path, a sorted query or one `/` for `//`). rx-nostr reports its
-own normal form: an approved relay that it rewrites (a path ending in `/`, an unsorted query)
-is never matched, so its events are not accepted (fail-closed). With `rxNostrFetcher`, approve
-such relays in the form rx-nostr uses, or use the built-in fetcher.
+manager) never queries it, whatever the fetcher. `builtinFetcher` connects to the URL it was
+asked for. The libraries connect to their own form of a URL: NDK adds a `/` after a path or a
+query, nostr-tools drops a `/` at the end of a path, sorts the query and merges `//`, rx-nostr
+drops a `/` at the end of a path, sorts and decodes the query and drops a `.` after the host.
+When that form is another endpoint under the SDK's rules, `ndkFetcher`, `nostrToolsFetcher`
+and `rxNostrFetcher` skip the relay (no connection, no REQ; nothing is found there) and report
+each event with the URL the library actually used. To use such a relay through an adapter,
+approve it in the library's form (e.g. `wss://r.example/nostr/` for NDK, `wss://r.example/nostr`
+for nostr-tools and rx-nostr), or use the built-in fetcher.
 
 Library versions: the peer ranges are wider than some adapters need. The fetchers need newer
 versions. On an older one they find nothing, or a forged copy can hide the event (fail-closed;

@@ -3,11 +3,51 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import { describe, expect, it } from "vitest";
 
 const script = fileURLToPath(new URL("../../../scripts/size.mjs", import.meta.url));
 const run = (...args: string[]) =>
   spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+
+/**
+ * Every module esbuild reaches from a public entry (also what tree-shaking drops again), and
+ * those that put code in the bundle.
+ */
+const modulesOf = async (entry: string) => {
+  const out = await build({
+    entryPoints: [fileURLToPath(new URL(entry, import.meta.url))],
+    bundle: true,
+    format: "esm",
+    conditions: ["@nostr-push/source"],
+    write: false,
+    metafile: true,
+    logLevel: "warning",
+  });
+  return {
+    reached: Object.keys(out.metafile.inputs),
+    bundled: Object.values(out.metafile.outputs).flatMap((o) => Object.keys(o.inputs)),
+  };
+};
+const testingKit = (i: string) => i.includes("src/testing/");
+
+describe("@nostr-push/sdk/testing stays out of the other entries", () => {
+  it.each([
+    [".", "../src/index.ts"],
+    ["./manager", "../src/manager/index.ts"],
+    ["./manager/core", "../src/manager/core-index.ts"],
+  ])("%s reaches no testing module", async (_name, entry) => {
+    const { reached, bundled } = await modulesOf(entry);
+    expect(reached.length).toBeGreaterThan(5);
+    expect([...reached, ...bundled].filter(testingKit)).toEqual([]);
+  });
+
+  it("the check sees the kit where it is, and the kit brings no test runner", async () => {
+    const { reached } = await modulesOf("../src/testing/index.ts");
+    expect(reached.filter(testingKit).length).toBeGreaterThan(5);
+    expect(reached.filter((i) => /vitest|node:test|@vitest|jest|mocha/.test(i))).toEqual([]);
+  });
+});
 
 describe("bundle size", () => {
   it("keeps every entry within its budget (size-budget.json)", () => {

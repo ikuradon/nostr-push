@@ -1,16 +1,38 @@
-import { generateSecretKey, getPublicKey, verifyEvent } from "@nostr-push/protocol";
-import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
-import { describe, expect, it } from "vitest";
-import { MemoryRecordStore, NostrPushClient, subscribeWithKey } from "../src/index.ts";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "@nostr-push/protocol";
+import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import {
+  createFakeGateway,
+  createTestPush,
   FakeBroadcastHub,
+  FakeClock,
   FakeGateway,
   FakeLocks,
   FakePushManager,
   FakeServiceWorker,
+  fakeBroadcastChannel,
+  fakeLocks,
   fakeNotification,
+  fakePushManager,
+  fakeRelays,
+  fakeServiceWorker,
   fakeSigner,
-} from "../src/testing/index.ts";
+  idle,
+  tamperedEvent,
+} from "@nostr-push/sdk/testing";
+import { tapKey } from "@nostr-push/sw/store";
+import { IDBKeyRange } from "fake-indexeddb";
+import { describe, expect, it } from "vitest";
+import {
+  MemoryRecordStore,
+  NostrPushClient,
+  queryVerified,
+  subscribeWithKey,
+  TAP_FRAGMENT_PARAM,
+} from "../src/index.ts";
+import type { NotificationClick } from "../src/manager/index.ts";
+
+// listValues (tap pruning) uses the global IDBKeyRange.
+(globalThis as { IDBKeyRange?: unknown }).IDBKeyRange ??= IDBKeyRange;
 
 const E = { keys: { p256dh: "BAAA", auth: "AAAA" } };
 
@@ -117,5 +139,191 @@ describe("test doubles", () => {
     a.postMessage({ type: "state" });
     await new Promise((r) => setTimeout(r, 1));
     expect(seen).toEqual([{ type: "state" }]);
+  });
+});
+
+const client = (gateway: FakeGateway, signer = fakeSigner()) =>
+  new NostrPushClient({
+    gateway: gateway.origin,
+    store: new MemoryRecordStore(),
+    signer,
+    fetch: gateway.fetch,
+    now: () => gateway.now,
+  });
+const subscription = (n: string) => ({ endpoint: `https://web.push.apple.com/${n}`, ...E });
+
+describe("createFakeGateway", () => {
+  it("answers 429 limit at the account's subscription limit; gone ones do not count", async () => {
+    const gateway = createFakeGateway({ maxSubscriptions: 1 });
+    expect(gateway.meta.limits?.max_subscriptions_per_pubkey).toBe(1);
+    const c = client(gateway);
+    await c.create({ subscription: subscription("a") });
+    const other = client(gateway, fakeSigner());
+    await other.create({ subscription: subscription("b") });
+    await expect(
+      client(gateway).create({ subscription: subscription("c") }),
+    ).resolves.toBeDefined();
+    await expect(c.create({ subscription: subscription("d") })).rejects.toMatchObject({
+      status: 429,
+      code: "limit",
+    });
+    gateway.setGone();
+    await expect(c.create({ subscription: subscription("d") })).resolves.toBeDefined();
+  });
+
+  it("gone: renew is 409 gone; expiry: the subscription is deleted (404)", async () => {
+    const gateway = createFakeGateway({ origin: "https://gw.example.com" });
+    const c = client(gateway);
+    const a = await c.create({ subscription: subscription("a") });
+    gateway.setGone(a.settings.id);
+    await expect(c.renew(a.settings.id)).rejects.toMatchObject({ status: 409, code: "gone" });
+    gateway.expire(a.settings.id);
+    await expect(c.read(a.settings.id)).rejects.toMatchObject({ status: 404 });
+    expect(gateway.subs.size).toBe(0);
+    expect(() => gateway.expire(a.settings.id)).toThrow("no subscription");
+  });
+
+  it("renew stores the expires_at it returns", async () => {
+    const gateway = createFakeGateway();
+    const c = client(gateway);
+    const a = await c.create({ subscription: subscription("a") });
+    const before = gateway.subs.get(a.settings.id)?.settings.expires_at;
+    gateway.now += 100;
+    const returned = await c.renew(a.settings.id);
+    expect(returned).not.toBe(before);
+    expect(gateway.subs.get(a.settings.id)?.settings.expires_at).toBe(returned);
+  });
+
+  it("failNext takes the request in the failure itself (a string path matches exactly)", async () => {
+    const gateway = createFakeGateway();
+    const c = client(gateway);
+    gateway.failNext({ method: "GET", path: "/v1/subscriptions", status: 429, code: "rate" });
+    await c.create({ subscription: subscription("a") });
+    await expect(c.list()).rejects.toMatchObject({ status: 429, code: "rate" });
+    expect(await c.list()).toHaveLength(1);
+    gateway.failNext("loseResponse", { method: "POST", path: "/v1/subscriptions" });
+    await expect(c.create({ subscription: subscription("b") })).rejects.toThrow("network error");
+    expect(gateway.subs.size).toBe(2);
+    expect(gateway.seen.at(-1)).toMatchObject({ method: "POST", auth: "nip98" });
+  });
+});
+
+describe("factories and the manager on fakes", () => {
+  it("each factory gives its fake", () => {
+    expect(fakePushManager()).toBeInstanceOf(FakePushManager);
+    expect(fakeServiceWorker()).toBeInstanceOf(FakeServiceWorker);
+    expect(fakeLocks()).toBeInstanceOf(FakeLocks);
+    expect(fakeBroadcastChannel()).toBeInstanceOf(FakeBroadcastHub);
+    const clock = new FakeClock(5);
+    clock.advance(10);
+    expect(clock.now()).toBe(15);
+  });
+
+  const note = finalizeEvent(
+    { kind: 1, created_at: 1_764_719_990, tags: [["p", TEST_PUBKEYS.recipient]], content: "hi" },
+    TEST_SECRET_KEYS.author,
+  );
+  const RELAY = "wss://read.example.com/";
+  const routing = (gateway: string) => ({
+    gateway,
+    sub: "s",
+    to: TEST_PUBKEYS.recipient,
+    type: "event",
+    id: note.id,
+    kind: 1,
+    category: "reply",
+  });
+
+  const tapping = async (relays: ReturnType<typeof fakeRelays>, fetcher = false) => {
+    const t = createTestPush({
+      relays,
+      signer: fakeSigner({ secretKey: TEST_SECRET_KEYS.recipient }),
+      options: { relays: [RELAY], ...(fetcher ? { fetcher: relays.fetcher } : {}) },
+    });
+    const clicks: NotificationClick[] = [];
+    const syncs: string[] = [];
+    t.push.onNotificationClick((c) => {
+      clicks.push(c);
+    });
+    t.push.on("sync", (e) => syncs.push(e.account));
+    await t.push.start();
+    await t.push.setAccount(TEST_PUBKEYS.recipient);
+    return { t, clicks, syncs };
+  };
+  const delivered = async (clicks: NotificationClick[]) => {
+    for (let i = 0; i < 400 && clicks.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return clicks[0];
+  };
+
+  it("warm tap, sync and endpoint-changed posted by the fake Service Worker", async () => {
+    const relays = fakeRelays({ [RELAY]: [note] });
+    const { t, clicks, syncs } = await tapping(relays);
+    expect((await t.push.enable()).ok).toBe(true);
+    t.serviceWorker.postClick(routing(t.gateway.origin));
+    expect((await delivered(clicks))?.verified).toEqual({ event: note, relay: RELAY });
+    t.serviceWorker.postSync(TEST_PUBKEYS.recipient);
+    expect(syncs).toEqual([TEST_PUBKEYS.recipient]);
+    const before = t.pushManager.rotateEndpoint().endpoint;
+    t.serviceWorker.postEndpointChanged();
+    await new Promise((r) => setTimeout(r, 20));
+    await idle(t.push);
+    expect([...t.gateway.subs.values()].map((s) => s.endpoint)).toEqual([before]);
+    t.push.dispose();
+  });
+
+  it("cold tap: the fragment of `location` is cleared and the stored tap delivered", async () => {
+    const ID = "Tap_id-0123456789abcd";
+    const store = new MemoryRecordStore();
+    await store.setValue(tapKey(ID), {
+      ...routing("https://push.example.com"),
+      shownAt: Math.floor(Date.now() / 1000),
+    });
+    const relays = fakeRelays({ [RELAY]: [note] });
+    const location = { href: `https://app.example.com/#${TAP_FRAGMENT_PARAM}=${ID}` };
+    const t = createTestPush({ store, relays, location, options: { relays: [RELAY] } });
+    const clicks: NotificationClick[] = [];
+    t.push.onNotificationClick((c) => {
+      clicks.push(c);
+    });
+    await t.push.start();
+    await t.push.setAccount(TEST_PUBKEYS.recipient);
+    expect(await delivered(clicks)).toMatchObject({ source: "cold", verified: { relay: RELAY } });
+    expect(t.location.href).toBe("https://app.example.com/");
+    t.push.dispose();
+  });
+
+  it.each([
+    ["a tampered event", () => fakeRelays({ [RELAY]: [tamperedEvent(note)] }), false],
+    [
+      "a source that was not asked",
+      () => fakeRelays({ [RELAY]: { events: [note], reportAs: "wss://foreign.example.com/" } }),
+      true,
+    ],
+  ])("%s is not accepted", async (_name, make, fetcher) => {
+    const { t, clicks, syncs } = await tapping(make(), fetcher);
+    t.serviceWorker.postClick(routing(t.gateway.origin));
+    expect(await delivered(clicks)).toMatchObject({ failure: "notFound" });
+    expect(syncs).toEqual([TEST_PUBKEYS.recipient]);
+    t.push.dispose();
+  });
+
+  it("fakeRelays: its fetcher works with queryVerified, and a socket can be made to throw", async () => {
+    const relays = fakeRelays({ [RELAY]: [note], "wss://blocked.example.com/": { throws: true } });
+    const out = await queryVerified(
+      relays.fetcher,
+      { ids: [note.id] },
+      ["wss://blocked.example.com/", RELAY],
+      { verify: verifyEvent, timeoutMs: 2000 },
+    );
+    expect(out).toEqual([{ event: note, relay: RELAY }]);
+    expect(() => relays.open("wss://blocked.example.com/")).toThrow("blocked");
+  });
+
+  it("createTestPush does not expose the manager's internals", () => {
+    const t = createTestPush();
+    expect(t).not.toHaveProperty("manager");
+    t.push.dispose();
   });
 });

@@ -1,7 +1,8 @@
 /** Cross-tab coordination and Service Worker messages (design §5.5). */
+
+import { createTestPush, idle, type TestPush } from "@nostr-push/sdk/testing";
 import { MESSAGE_CLICK, MESSAGE_ENDPOINT_CHANGED, MESSAGE_SYNC } from "@nostr-push/sw/messages";
 import { describe, expect, it } from "vitest";
-import { createTestPush, idle, type TestPush } from "../src/testing/index.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const tick = () => new Promise((r) => setTimeout(r, 5));

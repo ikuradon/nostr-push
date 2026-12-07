@@ -1,8 +1,9 @@
 /** Snapshot, presence wait, Service Worker messages, triggers, other tabs and the returned object (review r1: m5, m6, nits). */
+
+import { createTestPush, idle, type TestPush } from "@nostr-push/sdk/testing";
 import { MESSAGE_ENDPOINT_CHANGED } from "@nostr-push/sw/messages";
 import { describe, expect, it } from "vitest";
 import { createNostrPush } from "../src/manager/index.ts";
-import { createTestPush, idle, type TestPush } from "../src/testing/index.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const tick = () => new Promise((r) => setTimeout(r, 5));

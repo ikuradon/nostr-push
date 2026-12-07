@@ -70,8 +70,12 @@ export class NeedsSignerError extends Error {
 
 /** The signer itself failed or declined; its error is `cause`. */
 export class SignerUnavailableError extends Error {
-  constructor(cause: unknown) {
+  /** `verifierTimeout`: the check of the signed event did not answer (not the signer). */
+  declare readonly detail: string | undefined;
+
+  constructor(cause: unknown, detail?: string) {
     super("the signer is unavailable", { cause });
     this.name = "SignerUnavailableError";
+    this.detail = detail;
   }
 }

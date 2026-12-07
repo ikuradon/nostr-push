@@ -1,10 +1,13 @@
 /**
  * In-memory relays behind a WebSocket-compatible class (both `on*` properties and
  * `addEventListener`), usable by the built-in fetcher and by rx-nostr, NDK and nostr-tools.
- * Records every frame a client sends. NIP-11 documents are served by `fetch`.
+ * Relays are keyed by their exact endpoint (the SDK's URL normalisation: path and query kept
+ * byte for byte). Records every frame a client sends. NIP-11 documents are served by `fetch`.
  * Test-framework-agnostic.
  */
-import { tryNormalizeRelayUrl } from "@nostr-push/protocol";
+import { type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
+import type { EventFetcher } from "../relays.ts";
+import { builtinFetcher } from "../ws-fetcher.ts";
 
 export interface FakeRelayBehaviour {
   /** Events served for a matching REQ (`ids`, `kinds`, `authors`, `limit`); may be invalid ones. */
@@ -21,6 +24,10 @@ export interface FakeRelayBehaviour {
   delayMs?: number;
   /** The connection fails. */
   refuse?: boolean;
+  /** Opening a socket throws (as `new WebSocket` does for a blocked URL). */
+  throws?: boolean;
+  /** `fetcher` reports this relay's events as coming from here (a misbehaving fetcher). */
+  reportAs?: string;
   /** NIP-11 document (served by `fetch` at the relay's HTTP URL). */
   nip11?: unknown;
 }
@@ -86,7 +93,24 @@ export class FakeRelays {
   /** A socket factory for the built-in fetcher (`webSocket` option / platform seam). */
   readonly open = (url: string): FakeSocketBase => new this.WebSocket(url);
 
-  /** Serves NIP-11 documents; anything else is a network error. */
+  /**
+   * An `EventFetcher` on these relays: the SDK's built-in one over the fake sockets, except that
+   * a relay's `reportAs` replaces the source it reports.
+   */
+  get fetcher(): EventFetcher {
+    const relays = this.relays;
+    const inner = builtinFetcher({ webSocket: this.open });
+    return {
+      query: async function* (filter, asked, opts) {
+        for await (const c of inner.query(filter, asked, opts)) {
+          const as = relays.get(tryNormalizeRelayUrl(c.relay) ?? c.relay)?.reportAs;
+          yield as === undefined ? c : { ...c, relay: as };
+        }
+      },
+    };
+  }
+
+  /** Serves NIP-11 documents; other requests get a 404. */
   readonly fetch: typeof fetch = async (input, init) => {
     const url = String(input);
     const accept = new Headers(init?.headers).get("accept");
@@ -132,6 +156,9 @@ export class FakeSocketBase {
     this.relay = tryNormalizeRelayUrl(url) ?? url;
     net.opened.push(this.relay);
     const behaviour = net.relays.get(this.relay);
+    if (behaviour?.throws) {
+      throw new DOMException("blocked", "SecurityError");
+    }
     setTimeout(() => {
       if (this.readyState !== CONNECTING) {
         return;
@@ -248,3 +275,24 @@ export class FakeSocketBase {
     setTimeout(() => this.#closed(), 0);
   }
 }
+
+/**
+ * Fake relays: `{ url: events }` or `{ url: behaviour }` (events that fail verification and
+ * frames of any kind are served as they are). `.fetcher` queries them, `.open` is the
+ * `webSocket` platform seam, `.fetch` serves the NIP-11 documents (`nip11`).
+ */
+export const fakeRelays = (
+  relays: Record<string, unknown[] | FakeRelayBehaviour> = {},
+): FakeRelays => {
+  const net = new FakeRelays();
+  for (const [url, value] of Object.entries(relays)) {
+    net.set(url, Array.isArray(value) ? { events: value } : value);
+  }
+  return net;
+};
+
+/** `event` with other content under the same id and signature: it must be rejected. */
+export const tamperedEvent = (event: NostrEvent): NostrEvent => ({
+  ...event,
+  content: `${event.content} (tampered)`,
+});

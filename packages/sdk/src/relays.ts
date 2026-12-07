@@ -226,6 +226,9 @@ export const nip11Fetch =
     });
     const body = res.body?.getReader();
     if (!res.ok || res.redirected || !body) {
+      // Not read: cancel it, so the connection does not stay busy until the timeout. Not awaited:
+      // a `cancel` that never settles must not hold the answer.
+      body?.cancel().catch(() => {});
       throw new Error("NIP-11");
     }
     const chunks: BlobPart[] = [];
@@ -237,7 +240,7 @@ export const nip11Fetch =
       }
       bytes += value.length;
       if (bytes > MAX_NIP11_BYTES) {
-        await body.cancel();
+        body.cancel().catch(() => {});
         throw new Error("NIP-11");
       }
       chunks.push(value);

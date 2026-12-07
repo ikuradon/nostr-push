@@ -52,7 +52,7 @@ than the approved ones:
 | Adapter | Needs | Older versions |
 | --- | --- | --- |
 | `ndkFetcher` | NDK ≥ 2.17.1 | up to 2.13.0 `relayUrls` is ignored: the subscription is never started (nothing sent); 2.13.1 to 2.15 ask the approved relay but return nothing; 2.16 drops the genuine copy after a forged one |
-| `ndkSigner` (`nip44`) | NDK ≥ 2.10.1 | 2.10.0's `encrypt` has no scheme argument and encrypts with NIP-04 |
+| `ndkSigner` (`nip44`) | NDK ≥ 2.10.1; `NDKNip46Signer` ≥ 2.11.1 | these `encrypt` methods ignore the scheme and use NIP-04: `nip44.encrypt` rejects (NIP-04 output is never returned) |
 | `rxNostrFetcher` | rx-nostr ≥ 3.4.0 | before 3.4 `use()` has no `on: { relays }`; the older `relays` option is passed too, so the approved relays are asked: 3.0.0 to 3.3.0 end the query before their events arrive (nothing found); 3.3.1 to 3.3.4 may return them |
 | `nostrToolsFetcher` | nostr-tools ≥ 2.12.0 | `subscribeEose` is missing before 2.12: nothing is sent |
 
@@ -128,7 +128,8 @@ Helpers for code built on the client:
 - `bindSigner(signer, account, activeAccount?, { verify? })` keeps an operation on one
   account: the key and every signed event are checked (`SignerMismatchError`; signatures with
   `verify`, default the built-in verifier), and the signer's own errors become
-  `SignerUnavailableError`. `neverSigner(account)` is for background work: it answers
+  `SignerUnavailableError` (also a `verify` that rejects with a `TimeoutError`, with
+  `detail: "verifierTimeout"`). `neverSigner(account)` is for background work: it answers
   `getPublicKey` and throws `NeedsSignerError` instead of signing, so nothing prompts.
 - `classifyError(error)` turns an error into `{ ok: false, reason, action, ... }` (type
   `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
@@ -179,7 +180,9 @@ if (!result.ok) showError(result.reason, result.action);
   `repair()`; `refresh()` and `autoRepair` never apply it.
 - **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
-  `signTimeoutMs` (`signerUnavailable`). In an operation that signs (`enable`, `setCategories`,
+  `signTimeoutMs` (`signerUnavailable`). The same bound applies to the `verifier` checking a
+  signed NIP-98 event: one that does not answer is `signerUnavailable` with detail
+  `verifierTimeout` (nothing sent). In an operation that signs (`enable`, `setCategories`,
   `setDm`, `refresh`, `repair`, `withClient`), every request after an account change is refused
   (`accountMismatch`), bearer ones included (for example the follow-ups of a create, or
   `suppress`, `updateLists` and `test` in `withClient`). `sendTest()` and `updateLists()` use
@@ -266,3 +269,60 @@ Upgrading from 0.1.0: see [MIGRATION.md](MIGRATION.md).
 
 Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script,
 NIP-42 AUTH for fetching.
+
+## Testing (`@nostr-push/sdk/testing`)
+
+Test doubles and contract suites for apps. Nothing in it imports a test runner, and no other
+entry point includes it.
+
+`createTestPush()` is the managed API wired to fakes: a gateway that verifies NIP-98, a signer,
+push manager, notification permission, Service Worker, locks, `BroadcastChannel`, clock and
+relays. No request or socket leaves the process.
+
+```ts
+import { createTestPush, fakeSigner, recordStoreContract } from "@nostr-push/sdk/testing";
+import { describe, expect, it } from "vitest";
+
+it("asks to retry when the gateway cannot be reached", async () => {
+  const t = createTestPush(); // or { signer: fakeSigner({ reject: true }), ... }
+  await t.push.start();
+  await t.push.setAccount(t.signer.pubkey);
+  t.gateway.failNext("network", { method: "POST" });
+  expect(await t.push.enable({ categories: ["reply"] })).toMatchObject({ action: "retry" });
+  expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+  expect(t.gateway.subs.size).toBe(1);
+});
+
+// Your own RecordStore (each call makes a new, empty one):
+describe("MyStore", () => {
+  for (const c of recordStoreContract(() => new MyStore())) it(c.name, c.run);
+});
+```
+
+The contract suites return `{ name, run }` cases, so any runner works. With `node:test`:
+
+```ts
+import { eventFetcherContract } from "@nostr-push/sdk/testing";
+import { test } from "node:test";
+
+// Your own EventFetcher, on the fake relays only (`relays.WebSocket` or `relays.open`):
+for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) test(c.name, c.run);
+```
+
+- **Fakes**: `createFakeGateway({ metadata, maxSubscriptions })` (`failNext`, `hold`, `setGone`,
+  `expire`, the `seen` log), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
+  `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
+  `fakePushManager()`, `fakeNotification(permission)`, `fakeServiceWorker()` (`postClick`,
+  `postEndpointChanged`, `postSync`), `fakeLocks()`, `fakeBroadcastChannel()`, `FakeClock`.
+- **`recordStoreContract(makeStore, { otherConnection })`**: records and values, atomic
+  `updateRecord` / `updateValue`, one winner among concurrent `takeNotificationTap` calls.
+  `otherConnection(store)` returns a second handle on the same data.
+- **`eventFetcherContract(makeFetcher, { timeoutMs, throwingSocket })`**: asks only the given
+  relays, reports for each event the endpoint it came from (also across queries, so not from a
+  cache), passes on every copy, ends on all-EOSE and on abort, and a failing relay does not stop
+  the others. It sees only the sockets made through the fake relays or `globalThis.WebSocket`
+  (replaced while a case runs): one opened another way is not seen and may reach the network.
+  `makeFetcher` may return `{ fetcher, dispose }`.
+  Dispose what keeps reconnecting (NDK: `ndk.pool.removeRelay(url)` for each pool relay).
+  `throwingSocket: false` leaves out the case a library cannot pass because it raises an error
+  of its own there (rx-nostr 3).

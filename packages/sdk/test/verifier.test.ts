@@ -1,6 +1,7 @@
 /** The injectable verifier (design §17): fetch verification, checkTappedEvent, bindSigner. */
 import { finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { createTestPush } from "@nostr-push/sdk/testing";
 import { verifyEvent as nostrToolsVerify } from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -17,7 +18,6 @@ import {
 } from "../src/index.ts";
 import { createNostrPush as createCorePush } from "../src/manager/core-index.ts";
 import { createNostrPush } from "../src/manager/index.ts";
-import { createTestPush } from "../src/testing/index.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";
@@ -285,6 +285,25 @@ describe("manager entries", () => {
     await t.push.start();
     await t.push.setAccount(t.signer.pubkey);
     expect(await t.push.enable()).toMatchObject({ ok: false, reason: "accountMismatch" });
+    expect(t.gateway.bodies("POST", /^\/v1\/subscriptions$/)).toHaveLength(0);
+    t.push.dispose();
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("broken verifier");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("broken verifier"))],
+  ])("a verifier that %s answered: still a refusal, not a timeout", async (_n, verifier) => {
+    const t = createTestPush({ options: { verifier } });
+    await t.push.start();
+    await t.push.setAccount(t.signer.pubkey);
+    const out = await t.push.enable();
+    expect(out).toMatchObject({ ok: false, reason: "accountMismatch" });
+    expect(out).not.toHaveProperty("detail");
     expect(t.gateway.bodies("POST", /^\/v1\/subscriptions$/)).toHaveLength(0);
     t.push.dispose();
   });

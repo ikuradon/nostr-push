@@ -1,6 +1,6 @@
 /**
  * In-memory gateway behind a `fetch` function, verifying NIP-98 with @nostr-push/protocol.
- * Just enough of the NIP's registration API to exercise the SDK. Test-framework-agnostic.
+ * Just enough of the NIP's registration API to exercise a client. Test-framework-agnostic.
  */
 import {
   type CreateBody,
@@ -30,18 +30,32 @@ export interface Seen {
   body?: unknown;
 }
 
-/** A failure for `failNext`: an HTTP answer, a network error, or a lost response. */
+/**
+ * A failure for `failNext`: an HTTP answer, a network error, or a response lost after the
+ * gateway handled the request. An answer may say which requests it is for (`method`, `path`).
+ */
 export type GatewayFailure =
-  | { status: number; code?: string; body?: Record<string, unknown>; retryAfter?: number }
+  | (RequestMatch & {
+      status: number;
+      code?: string;
+      body?: Record<string, unknown>;
+      retryAfter?: number;
+    })
   | "network"
   | "loseResponse";
 
 /** Which requests a `failNext` or `hold` applies to (default: any). */
 export interface RequestMatch {
   method?: string;
-  /** Matched against the path below the origin, e.g. `/v1/subscriptions`. */
-  path?: RegExp;
+  /** The path below the origin, e.g. `/v1/subscriptions` (a string matches exactly). */
+  path?: RegExp | string;
 }
+
+const pathMatches = (want: RegExp | string, path: string): boolean =>
+  typeof want === "string" ? want === path : want.test(path);
+
+/** Where requests to other origins go unless replaced: a 404. */
+export const nowhere: typeof fetch = async () => new Response(null, { status: 404 });
 
 export class FakeGateway {
   readonly origin: string;
@@ -50,12 +64,17 @@ export class FakeGateway {
   readonly seen: Seen[] = [];
   readonly usedIds = new Set<string>();
   now = Math.floor(Date.now() / 1000);
-  /** Return this response once for the next matching request (by method + path regex). */
-  overrides: { method: string; path: RegExp; respond: () => Response; process?: boolean }[] = [];
+  /** Return this response once for the next matching request (by method and path). */
+  overrides: {
+    method: string;
+    path: RegExp | string;
+    respond: () => Response;
+    process?: boolean;
+  }[] = [];
   maxBodyBytes = 524288;
   denied = new Set<string>();
   /** Requests to other origins (e.g. a relay's NIP-11 document); default 404, never recorded. */
-  elsewhere: typeof fetch = async () => new Response(null, { status: 404 });
+  elsewhere: typeof fetch = nowhere;
 
   constructor(origin = "https://push.example.com", meta: Partial<GatewayMetadata> = {}) {
     this.origin = origin;
@@ -64,14 +83,18 @@ export class FakeGateway {
 
   readonly #holds: { match: RequestMatch; arrived: () => void; gate: Promise<void> }[] = [];
 
-  /** Answers the next request matching `match` with `failure` (once). */
+  /**
+   * Answers the next matching request with `failure` (once). The request is given by `match`,
+   * or by the failure's own `method` and `path`.
+   */
   failNext(failure: GatewayFailure, match: RequestMatch = {}): void {
+    const on = typeof failure === "string" ? match : { ...match, ...failure };
     const networkError = () => {
       throw new TypeError("network error");
     };
     this.overrides.push({
-      method: match.method ?? "*",
-      path: match.path ?? /.*/,
+      method: on.method ?? "*",
+      path: on.path ?? /.*/,
       ...(failure === "network"
         ? { respond: networkError }
         : failure === "loseResponse"
@@ -147,6 +170,31 @@ export class FakeGateway {
     return { id, token };
   }
 
+  /** The push service reported the endpoint gone (of one subscription, or of all). */
+  setGone(id?: string): void {
+    for (const sub of this.#some(id)) {
+      sub.settings.status = "gone";
+    }
+  }
+
+  /** The lease ran out: the next request finds the subscription deleted (`404`). */
+  expire(id?: string): void {
+    for (const sub of this.#some(id)) {
+      sub.settings.expires_at = this.now;
+    }
+  }
+
+  #some(id: string | undefined): Sub[] {
+    if (id === undefined) {
+      return [...this.subs.values()];
+    }
+    const sub = this.subs.get(id);
+    if (!sub) {
+      throw new Error(`no subscription ${id}`);
+    }
+    return [sub];
+  }
+
   /** Request bodies seen for `method` and a path matching `path`, in order. */
   bodies(method: string, path: RegExp = /.*/): unknown[] {
     return this.seen.filter((s) => s.method === method && path.test(s.path)).map((s) => s.body);
@@ -163,7 +211,7 @@ export class FakeGateway {
     const path = url.slice(this.origin.length);
     const matches = (m: RequestMatch) =>
       (m.method === undefined || m.method === method) &&
-      (m.path === undefined || m.path.test(path));
+      (m.path === undefined || pathMatches(m.path, path));
     const h = this.#holds.findIndex((x) => matches(x.match));
     if (h >= 0) {
       const [held] = this.#holds.splice(h, 1);
@@ -171,7 +219,7 @@ export class FakeGateway {
       await held?.gate;
     }
     const o = this.overrides.findIndex(
-      (x) => (x.method === "*" || x.method === method) && x.path.test(path),
+      (x) => (x.method === "*" || x.method === method) && pathMatches(x.path, path),
     );
     if (o >= 0) {
       const ov = this.overrides[o];
@@ -228,6 +276,11 @@ export class FakeGateway {
       auth = "nip98";
     } else if (authz.startsWith("Bearer ")) {
       auth = "bearer";
+    }
+    for (const [key, s] of this.subs) {
+      if (s.settings.expires_at <= this.now) {
+        this.subs.delete(key);
+      }
     }
     const parsed = body ? JSON.parse(body) : undefined;
     this.seen.push({ method, path, auth, ...(pubkey ? { pubkey } : {}), body: parsed });
@@ -308,7 +361,8 @@ export class FakeGateway {
         if (sub.settings.status === "gone") {
           return this.#json(409, { error: "gone" });
         }
-        return this.#json(200, { expires_at: this.now + 2592000 });
+        sub.settings.expires_at = this.now + 2592000;
+        return this.#json(200, { expires_at: sub.settings.expires_at });
       case "POST token":
         sub.token = randomId(256);
         return this.#json(200, { token: sub.token });
@@ -349,6 +403,13 @@ export class FakeGateway {
       existing.settings.status = "active";
       return this.#json(200, { ...existing.settings, token: existing.token });
     }
+    const live = [...this.subs.values()].filter(
+      (s) => s.pubkey === pubkey && s.settings.status !== "gone",
+    );
+    const max = this.meta.limits?.max_subscriptions_per_pubkey;
+    if (max !== undefined && live.length >= max) {
+      return this.#json(429, { error: "limit" });
+    }
     const unsupported = unsupportedSources(b.relays, this.meta);
     const settings: Settings = {
       id: randomId(128),
@@ -371,3 +432,24 @@ export class FakeGateway {
     return this.#json(201, { ...settings, token });
   }
 }
+
+export interface FakeGatewayOptions {
+  /** Default `https://push.example.com`. */
+  origin?: string;
+  /** Replaces members of the sample metadata. */
+  metadata?: Partial<GatewayMetadata>;
+  /** Subscriptions an account may have before a create answers `429 limit`. */
+  maxSubscriptions?: number;
+}
+
+/** A `FakeGateway`; pass its `fetch` to the client under test. */
+export const createFakeGateway = (opts: FakeGatewayOptions = {}): FakeGateway => {
+  const gateway = new FakeGateway(opts.origin, opts.metadata);
+  if (opts.maxSubscriptions !== undefined) {
+    gateway.meta.limits = {
+      ...gateway.meta.limits,
+      max_subscriptions_per_pubkey: opts.maxSubscriptions,
+    };
+  }
+  return gateway;
+};

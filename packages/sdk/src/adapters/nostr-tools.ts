@@ -60,21 +60,8 @@ export const nostrToolsFetcher = (pool?: AbstractSimplePool): EventFetcher => ({
         end();
         return undefined;
       }
-      const closers = targets.map((url) =>
-        p.subscribeEose(
-          [url],
-          { ...filter },
-          {
-            onevent: (event) => push({ event, relay: url }),
-            onclose: () => {
-              if (--open === 0) {
-                end();
-              }
-            },
-          },
-        ),
-      );
-      return () => {
+      const closers: ReturnType<AbstractSimplePool["subscribeEose"]>[] = [];
+      const closeAll = () => {
         // `close` waits for the connections; an own pool is closed after the CLOSEs went out.
         void Promise.allSettled(closers.map((c) => c.close())).then(() => {
           if (!pool) {
@@ -82,5 +69,28 @@ export const nostrToolsFetcher = (pool?: AbstractSimplePool): EventFetcher => ({
           }
         });
       };
+      try {
+        for (const url of targets) {
+          closers.push(
+            p.subscribeEose(
+              [url],
+              { ...filter },
+              {
+                onevent: (event) => push({ event, relay: url }),
+                onclose: () => {
+                  if (--open === 0) {
+                    end();
+                  }
+                },
+              },
+            ),
+          );
+        }
+      } catch (e) {
+        // `feed` ends the query; what was already subscribed must not stay open.
+        closeAll();
+        throw e;
+      }
+      return closeAll;
     }),
 });

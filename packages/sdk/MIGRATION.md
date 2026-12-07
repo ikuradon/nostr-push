@@ -102,6 +102,10 @@ README), `@nostr-push/sdk/nostr-login` (`trackNostrLogin`). New in the main entr
 `nip11Url`, `confirmAttachedRelays`, `nip11Fetch`), and `ndkFetcher`, `nostrToolsFetcher`,
 `rxNostrFetcher` in the adapter entries.
 
+`@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
+APIs, `createTestPush()`, and the contract suites `recordStoreContract` and
+`eventFetcherContract` (see the README's "Testing"). Nothing else imports it.
+
 The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7`,
 `rx-nostr >= 3`). The new fetchers need newer versions; on older ones they find nothing, or a
 forged copy can hide the event (fail-closed), and no version sends a REQ to a relay other than
@@ -110,5 +114,6 @@ nothing, 2.16 drops the genuine copy after a forged one), `rxNostrFetcher` rx-no
 (`use(req, { on: { relays } })`; before it the approved relays are asked, and 3.0.0-3.3.0 find
 nothing while 3.3.1-3.3.4 may),
 `nostrToolsFetcher` nostr-tools >= 2.12.0 (`subscribeEose`). `ndkSigner`'s `nip44` needs
-NDK >= 2.10.1. See the README's "Library versions". A fetcher skips an approved relay whose
+NDK >= 2.10.1 (`NDKNip46Signer`: >= 2.11.1): older ones encrypt with NIP-04 whatever the
+scheme, and `nip44.encrypt` now rejects there instead of returning that. See the README's "Library versions". A fetcher skips an approved relay whose
 URL its library would rewrite into another endpoint (README "Relay URL forms").

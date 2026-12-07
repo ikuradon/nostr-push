@@ -23,7 +23,17 @@ import {
 import { feed } from "../feed.ts";
 import type { EventFetcher, FetchCandidate } from "../relays.ts";
 
-/** Any NDK signer as a NIP-07-shaped one. `nip44` needs NDK >= 2.10.1 (2.10.0 encrypts with NIP-04). */
+/** A NIP-04 payload is `<base64>?iv=<base64>`; a NIP-44 one is plain base64, so has no `?`. */
+const isNip04 = (payload: string): boolean => payload.includes("?iv=");
+
+const NOT_NIP44 = "this NDK signer used NIP-04 for a NIP-44 operation (needs a newer NDK)";
+
+/**
+ * Any NDK signer as a NIP-07-shaped one. Some NDK versions ignore the `"nip44"` argument and
+ * use NIP-04: the private-key and NIP-07 signers of 2.10.0, `NDKNip46Signer` up to 2.11.0.
+ * There `nip44.encrypt` rejects instead of returning NIP-04 output, and `nip44.decrypt` never
+ * takes a NIP-04 payload.
+ */
 export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
   getPublicKey: async () => (await signer.user()).pubkey,
   signEvent: async (t: EventTemplate): Promise<NostrEvent> => {
@@ -40,8 +50,20 @@ export const ndkSigner = (signer: NDKSigner): Nip07Signer => ({
     return { ...unsigned, id, sig };
   },
   nip44: {
-    encrypt: (pubkey, plaintext) => signer.encrypt(new NDKUser({ pubkey }), plaintext, "nip44"),
-    decrypt: (pubkey, ciphertext) => signer.decrypt(new NDKUser({ pubkey }), ciphertext, "nip44"),
+    // Checked on the result, so it holds for every signer class and version.
+    encrypt: async (pubkey, plaintext) => {
+      const payload = await signer.encrypt(new NDKUser({ pubkey }), plaintext, "nip44");
+      if (isNip04(payload)) {
+        throw new Error(NOT_NIP44);
+      }
+      return payload;
+    },
+    decrypt: async (pubkey, ciphertext) => {
+      if (isNip04(ciphertext)) {
+        throw new Error("not a NIP-44 payload");
+      }
+      return signer.decrypt(new NDKUser({ pubkey }), ciphertext, "nip44");
+    },
   },
 });
 
@@ -79,7 +101,13 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
       if (open === 0) {
         end();
       }
-      const subs = relays.map((relay) => {
+      const subs: NDKSubscription[] = [];
+      const stopAll = () => {
+        for (const sub of subs) {
+          sub.stop();
+        }
+      };
+      const ask = (relay: string): void => {
         let closed = false;
         const done = () => {
           if (!closed) {
@@ -98,7 +126,7 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         const asked = tryNormalizeRelayUrl(relay);
         if (!ndkUrl || !asked || tryNormalizeRelayUrl(ndkUrl) !== asked) {
           done();
-          return undefined;
+          return;
         }
         const take = (e: NDKEvent | object, from: NDKRelay | undefined, cached?: boolean) => {
           if (from?.url && !cached) {
@@ -112,7 +140,7 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         const app = ndk as unknown as { outboxTracker?: unknown };
         if (!("outboxTracker" in app)) {
           done();
-          return undefined;
+          return;
         }
         const tracker = app.outboxTracker;
         app.outboxTracker = undefined;
@@ -154,16 +182,19 @@ export const ndkFetcher = (ndk: NDK): EventFetcher => ({
         ) {
           sub.stop();
           done();
-          return undefined;
+          return;
         }
         monitored.startPoolMonitor = () => {};
+        subs.push(sub);
         sub.start();
-        return sub;
-      });
-      return () => {
-        for (const sub of subs) {
-          sub?.stop();
-        }
       };
+      try {
+        relays.forEach(ask);
+      } catch (e) {
+        // `feed` ends the query; what was already started must not stay open.
+        stopAll();
+        throw e;
+      }
+      return stopAll;
     }),
 });

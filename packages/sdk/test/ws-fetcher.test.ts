@@ -1,9 +1,9 @@
 /** The built-in WebSocket fetcher, against fake relays (protocol frames). */
 import { finalizeEvent, type NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { FakeRelays } from "@nostr-push/sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { builtinFetcher, type FetchCandidate, queryVerified } from "../src/index.ts";
-import { FakeRelays } from "../src/testing/fake-relays.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";

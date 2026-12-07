@@ -33,6 +33,43 @@ const adapters: [string, () => Nip07Signer, boolean][] = [
   ["rx-nostr", () => rxNostrSigner(seckeySigner(skHex)), false],
 ];
 
+describe("ndkSigner nip44 never uses NIP-04 (gate F3)", () => {
+  const nip04Payload = "dGVzdA==?iv=AAAAAAAAAAAAAAAAAAAAAA==";
+  // As NDK 2.10.0 (and NDKNip46Signer up to 2.11.0): the scheme argument does not exist.
+  const stand = (encrypted: string) => {
+    const calls: string[] = [];
+    const ndk = {
+      encrypt: async () => {
+        calls.push("encrypt");
+        return encrypted;
+      },
+      decrypt: async () => {
+        calls.push("decrypt");
+        return "plain";
+      },
+    };
+    return { signer: ndkSigner(ndk as never), calls };
+  };
+
+  it("encrypt rejects when the NDK signer answered with a NIP-04 payload", async () => {
+    const { signer } = stand(nip04Payload);
+    await expect(signer.nip44?.encrypt(TEST_PUBKEYS.gateway, "secret")).rejects.toThrow("NIP-04");
+  });
+
+  it("a NIP-44 payload passes", async () => {
+    const { signer } = stand("AgAAbase64");
+    expect(await signer.nip44?.encrypt(TEST_PUBKEYS.gateway, "secret")).toBe("AgAAbase64");
+  });
+
+  it("decrypt does not hand a NIP-04 payload to the signer", async () => {
+    const { signer, calls } = stand("");
+    await expect(signer.nip44?.decrypt?.(TEST_PUBKEYS.gateway, nip04Payload)).rejects.toThrow(
+      "NIP-44",
+    );
+    expect(calls).toEqual([]);
+  });
+});
+
 afterEach(() => {
   delete (globalThis as { window?: unknown }).window;
 });

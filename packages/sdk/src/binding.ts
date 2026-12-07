@@ -48,9 +48,10 @@ const plainEvent = (e: NostrEvent): NostrEvent => ({
  * must be a valid event (id and signature) of `account`, else `SignerMismatchError`. With
  * `activeAccount` (the account logged in now), it must still be `account` before signing,
  * after signing and after the (possibly asynchronous) verification. Errors of the signer
- * itself become `SignerUnavailableError`. `nip44` has only `encrypt`, and only if `signer`
- * has it. `opts.verify` replaces the built-in signature check (design §17); the id is still
- * recomputed by the SDK.
+ * itself become `SignerUnavailableError`, and so does a verification that timed out (rejected
+ * with a `TimeoutError`; `detail: "verifierTimeout"`). `nip44` has only `encrypt`, and only if
+ * `signer` has it. `opts.verify` replaces the built-in signature check (design §17); the id is
+ * still recomputed by the SDK.
  */
 export const bindSigner = (
   signer: Nip07Signer,
@@ -96,8 +97,20 @@ export const bindSignerWith = (
       checkActive();
       // Verify and return a plain copy: the signer's object could change after the check.
       const event = signed ? plainEvent(signed) : undefined;
-      if (event?.pubkey !== account || !(await checkEvent(verify, event))) {
-        throw new SignerMismatchError(account, event?.pubkey ?? "");
+      // A verifier that timed out gave no verdict on the event: not "another account's".
+      let late: unknown;
+      const check: Verifier = (e) =>
+        Promise.resolve(verify(e)).catch((x) => {
+          late = x?.name === "TimeoutError" && x;
+          throw x;
+        });
+      if (event?.pubkey !== account || !(await checkEvent(check, event))) {
+        if (late) {
+          checkActive(); // an account change wins over the timeout
+        }
+        throw late
+          ? new SignerUnavailableError(late, "verifierTimeout")
+          : new SignerMismatchError(account, event?.pubkey ?? "");
       }
       // The verifier may be asynchronous: the account can have changed meanwhile.
       checkActive();

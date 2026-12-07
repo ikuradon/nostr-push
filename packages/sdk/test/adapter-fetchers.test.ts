@@ -6,6 +6,7 @@
 import NDK from "@nostr-dev-kit/ndk";
 import { finalizeEvent, type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { FakeRelays } from "@nostr-push/sdk/testing";
 import { AbstractSimplePool } from "nostr-tools/abstract-pool";
 import { useWebSocketImplementation } from "nostr-tools/pool";
 import { createRxNostr, noopVerifier, type RxNostr } from "rx-nostr";
@@ -14,7 +15,6 @@ import { ndkFetcher } from "../src/adapters/ndk.ts";
 import { nostrToolsFetcher } from "../src/adapters/nostr-tools.ts";
 import { rxNostrFetcher } from "../src/adapters/rx-nostr.ts";
 import { type EventFetcher, type FetchCandidate, queryVerified } from "../src/index.ts";
-import { FakeRelays } from "../src/testing/fake-relays.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const R1 = "wss://relay.one.example/";
@@ -483,6 +483,66 @@ describe("gate G2: an NDK whose internals the fetcher switches off are missing s
       "function",
     );
     sub.stop();
+  });
+});
+
+describe("gate nit 2: a subscribe that throws for a later relay stops the earlier ones", () => {
+  it("NDK", async () => {
+    const stopped: string[] = [];
+    const ndk = {
+      outboxTracker: undefined,
+      subscribe: (_f: unknown, o: { relayUrls: string[] }) => {
+        const [url] = o.relayUrls as [string];
+        if (url === R2) {
+          throw new Error("subscribe failed");
+        }
+        return {
+          relaySet: { relayUrls: [url] },
+          startPoolMonitor: () => {},
+          start: () => {},
+          stop: () => stopped.push(url),
+        };
+      },
+    };
+    expect(await collect(ndkFetcher(ndk as never), [R1, R2])).toEqual([]);
+    expect(stopped).toEqual([R1]);
+  });
+
+  it("NDK: a start that throws stops that subscription and the earlier ones", async () => {
+    const stopped: string[] = [];
+    const ndk = {
+      outboxTracker: undefined,
+      subscribe: (_f: unknown, o: { relayUrls: string[] }) => {
+        const [url] = o.relayUrls as [string];
+        return {
+          relaySet: { relayUrls: [url] },
+          startPoolMonitor: () => {},
+          start: () => {
+            if (url === R2) {
+              throw new Error("start failed");
+            }
+          },
+          stop: () => stopped.push(url),
+        };
+      },
+    };
+    expect(await collect(ndkFetcher(ndk as never), [R1, R2])).toEqual([]);
+    expect(stopped).toEqual([R1, R2]);
+  });
+
+  it("nostr-tools", async () => {
+    const closed: string[] = [];
+    const pool = {
+      subscribeEose: ([url]: string[]) => {
+        if (url === R2) {
+          throw new Error("subscribe failed");
+        }
+        return { close: () => closed.push(url as string) };
+      },
+    };
+    expect(await collect(nostrToolsFetcher(pool as never), [R1, R2])).toEqual([]);
+    await settle(0);
+    expect(closed).toEqual([R1]);
   });
 });
 

@@ -6,7 +6,7 @@ Nostr Web Push Gateway
 
 `draft` `optional`
 
-A **push gateway** is an HTTPS service that watches relays for a user and delivers notifications to the user's devices with Web Push (RFC 8030, RFC 8291 `aes128gcm`, RFC 8292 VAPID). This NIP fixes what clients, relays, bridges and gateways need to interoperate: discovery, a registration API, a preference vocabulary, the push payload, use of [NIP-9A](https://github.com/nostr-protocol/nips/pull/2194) relay callbacks, and diagnostic state names. How a gateway is built is out of scope. No new event kind is defined; registrations are not published to relays. Wire version is `1`.
+A **push gateway** is an HTTPS service that watches relays for a user and delivers notifications to the user's devices with Web Push (RFC 8030, RFC 8291 `aes128gcm`, RFC 8292 VAPID). This NIP fixes what clients, relays, bridges and gateways need to interoperate: discovery, a registration API, a preference vocabulary, the push payload, use of [NIP-9A](https://github.com/nostr-protocol/nips/pull/2194) relay callbacks, and diagnostic state names. NIP-9A is cited at revision `8034a82` of that draft. How a gateway is built is out of scope. No new event kind is defined; registrations are not published to relays. Wire version is `1`.
 
 ## Terminology
 
@@ -20,10 +20,10 @@ A **push gateway** is an HTTPS service that watches relays for a user and delive
 
 ## Discovery
 
-A relay with an attached gateway SHOULD add `push_gateway` (gateway origin, HTTPS) to its [NIP-11](11.md) document. A relay that accepts NIP-9A `kind:30390` subscriptions SHOULD add `"nip9a": true`. `supported_nips` stays integer-only; clients detect NIP-9A only through `nip9a === true`.
+A relay with an attached gateway SHOULD add `push_gateway` (gateway origin, HTTPS) to its [NIP-11](11.md) document. A relay that accepts NIP-9A `kind:30390` subscriptions advertises it as NIP-9A requires: the string `"9a"` in `supported_nips`. Clients detect NIP-9A only by that entry, so NIP-11 decoders MUST accept string entries in `supported_nips`.
 
 ```json
-{"name": "relay.example.com", "supported_nips": [1, 11, 42, 65], "push_gateway": "https://push.example.com", "nip9a": true}
+{"name": "relay.example.com", "supported_nips": [1, 11, 42, 65, "9a"], "push_gateway": "https://push.example.com"}
 ```
 
 The gateway serves `GET <origin>/.well-known/nostr-push.json` (`application/json`, `Access-Control-Allow-Origin: *`):
@@ -198,7 +198,7 @@ Client rules:
 
 ## NIP-9A usage
 
-A relay that implements NIP-9A pushes matching events to a callback URL, including AUTH-gated events the gateway cannot read itself. The gateway issues **one secret callback URL per subscription per relay** (`callbacks` in Settings). The client signs one `kind:30390` per relay with the user's key and publishes it only to that relay, only if its NIP-11 has `"nip9a": true`. The callback URL is the only authenticator of a callback `POST`, so the event is secret: clients MUST publish it only to relays that serve `kind:30390` to its author alone (NIP-42), as NIP-9A requires of conforming relays, and never to other relays:
+A relay that implements NIP-9A pushes matching events to a callback URL, including AUTH-gated events the gateway cannot read itself. The gateway issues **one secret callback URL per subscription per relay** (`callbacks` in Settings). The client signs one `kind:30390` per relay with the user's key and publishes it only to that relay, only if its NIP-11 `supported_nips` contains `"9a"`. The callback URL is the only authenticator of a callback `POST`, so the event is secret. NIP-9A (`8034a82`) states: "Relays MUST serve `kind 30390` events only to their author." A client cannot test that, so clients MUST publish `kind:30390` only to relays advertising `"9a"`, and never to other relays:
 
 ```json
 {"kind": 30390, "content": "", "created_at": 1764720000, "tags": [
@@ -213,7 +213,7 @@ A relay that implements NIP-9A pushes matching events to a callback URL, includi
 - The `d` is stored in `relays.nip9a[].d` and is never reused for another callback, subscription or gateway.
 - When the enabled categories change, the client that made the PATCH MUST republish each affected `kind:30390` at the same `d`, with the same callback, the new filters and a `created_at` greater than the previous version's. The gateway applies stored preferences to every callback event, so narrowing is safe at once.
 - **Acceptance.** A relay covers a filter group (`public`, `dm`) only if the `kind:30390` revision it accepted (`OK true`) contains that group's filter **and** its diagnostics `callback` state is `callback-verified` (the relay fetched the challenge). The gateway cannot see which revision a relay holds, so clients MUST apply this rule to `callback-verified` relays and show newly enabled groups as pending on a relay until it accepts the revision containing them. Otherwise the client shows the relay as not covered with the relay's message.
-- The gateway answers `GET <callback>?challenge=<c>` with exactly `c` as `text/plain`. To `POST <callback>` it answers `200` when it has accepted the delivery, so the relay MUST NOT retry it; this includes deliveries for a `gone` subscription, which the gateway drops. `404` means the callback is retired for good (revoked by a PATCH, or its subscription deleted or expired); the relay SHOULD delete the `kind:30390` and stop. Other statuses are temporary. Callback events, inline or refetched, are verified (id, hash, signature, recipient) and filtered exactly like events the gateway reads itself.
+- The gateway answers `GET <callback>?challenge=<c>` with `200` and a `text/plain` body that is exactly `c`, percent-decoded, with nothing appended. To `POST <callback>` it answers `200` when it has accepted the delivery, so the relay MUST NOT retry it; this includes deliveries for a `gone` subscription, which the gateway drops. `404` means the callback is retired for good (revoked by a PATCH, or its subscription deleted or expired); the relay SHOULD delete the `kind:30390` and stop. Other statuses are temporary. Callback events, inline or refetched, are verified (id, hash, signature, recipient) and filtered exactly like events the gateway reads itself.
 
 Data reaches a gateway in one hop: from the relay, or from the relay's own NIP-9A sender. Gateways MUST NOT accept events forwarded by other gateways.
 

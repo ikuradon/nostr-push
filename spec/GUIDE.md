@@ -1,6 +1,6 @@
 # Nostr Web Push Gateway: implementation guide
 
-*Non-normative.* This guide accompanies [NIP-WP](NIP-WP.md). The NIP fixes the wire contract; this document is SHOULD-level advice for building a gateway, running an attached relay, operating a vendor bridge and writing a client SDK. It describes how the reference implementation is meant to work. Other implementations may differ as long as they keep the NIP's observable behaviour. Where this guide uses MUST it repeats a rule whose violation breaks safety or the NIP's guarantees, not an additional wire rule.
+*Non-normative.* This guide accompanies [NIP-WP](NIP-WP.md). NIP-9A references are to [nostr-protocol/nips PR #2194](https://github.com/nostr-protocol/nips/pull/2194) at revision `8034a82`. The NIP fixes the wire contract; this document is SHOULD-level advice for building a gateway, running an attached relay, operating a vendor bridge and writing a client SDK. It describes how the reference implementation is meant to work. Other implementations may differ as long as they keep the NIP's observable behaviour. Where this guide uses MUST it repeats a rule whose violation breaks safety or the NIP's guarantees, not an additional wire rule.
 
 Contents: 1 Gateway internals · 2 Relay operators · 3 Vendor bridges · 4 iOS notes · 5 Client SDK · 6 Pilot stages and deferred features.
 
@@ -86,7 +86,8 @@ A crash after a push service accepted a push but before the gateway recorded it 
 ### 1.5 NIP-9A ingest
 
 - Callback URL: one per subscription per relay, at least 128 bits of entropy; it alone identifies both.
-- Challenge: answer `GET ?challenge=` with the percent-decoded value exactly, `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`; refusing challenges over 1024 bytes with `400` is reasonable. Mark the relay `callback-verified`.
+- Challenge: answer `GET ?challenge=` with `200` and the percent-decoded value exactly (RFC 3986 decoding: `+` stays `+`; no trailing newline), `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`. Read `challenge` from anywhere in the query; the first one wins. Mark the relay `callback-verified`.
+- Challenge size is **local policy, not interop**: NIP-9A sets no bound, so a gateway should echo any challenge a relay can reasonably send. The reference gateway echoes up to 4096 bytes (UTF-8, after decoding; `MAX_CHALLENGE_BYTES`) and answers `400` above that, to an absent challenge or to malformed percent-encoding. Relays commonly send 16–32 random bytes as base64url or hex. `supports9a`, `answerChallenge` and the interop vectors (`nip11Vectors`, `challengeVectors`) are in `@nostr-push/protocol` and its `fixtures`.
 - `POST`: the NIP fixes what `200` acknowledges (accepted, no retry) and what `404` means (retired). The reference gateway answers `200` only after the body is durably stored, processes it asynchronously and deletes the stored body once processed. A `gone` subscription answers `200` without storing. Unknown or revoked callbacks answer `404`. Rate limit per callback URL. Ignore a body whose `relay` does not normalise to the callback's relay.
 - Missing `event`: refetch anonymously only from an attached relay, or with `watches_external` and `refetch: true` for that relay; never AUTH. Otherwise, or on failure, do not notify; report `callback-degraded`.
 - Inline and refetched events pass identical checks: id equals the callback `id`, id is the correct hash, signature verifies, addressed to the subscription's pubkey. A failing event is dropped silently and counted as `callback-degraded`.
@@ -172,7 +173,7 @@ The NIP states the grant abstractly. Constraints for the attached relay:
 
 ### 2.2 Advertising
 
-Add `push_gateway` and, if NIP-9A is supported, `"nip9a": true` to NIP-11. Keep `supported_nips` integer-only so typed NIP-11 decoders keep working.
+Add `push_gateway` to NIP-11 and, if NIP-9A is supported, the string `"9a"` to `supported_nips` (NIP-9A's own requirement; there is no other signal). Typed NIP-11 decoders must accept that string entry among the integers.
 
 ## 3. Vendor bridges
 
@@ -220,7 +221,7 @@ Native apps cannot receive Web Push. A blind bridge accepts RFC 8030 requests an
 ## 5. Client SDK
 
 - **Dependencies.** No Nostr library dependency. A NIP-07-shaped signer (`getPublicKey`, `signEvent`, `nip44.encrypt`), defaulting to `window.nostr`, with thin adapters for NDK, nostr-tools and rx-nostr. A dependency-free Service Worker module for `importScripts` plus an ESM build. A drop-in script and Web Component. No global `window.nostrPush`.
-- **Publishing `kind:30390`.** Publish only to relays that serve `kind:30390` to its author alone (NIP-9A's rule); the event carries the secret callback URL. A host-supplied `publish(relay, event) → OK` hook; the SDK checks `OK`, reads the address back and checks the event id, polls diagnostics for `callback-verified`. Republish with `created_at` greater than the previous version; on a collision, re-read settings and retry from current state. Detect NIP-9A only by NIP-11 `"nip9a": true`.
+- **Publishing `kind:30390`.** NIP-9A requires "Relays MUST serve `kind 30390` events only to their author." (`8034a82`), but a client cannot check it, so publish only to relays whose NIP-11 advertises `"9a"`; the event carries the secret callback URL. A host-supplied `publish(relay, event) → OK` hook; the SDK checks `OK`, reads the address back and checks the event id, polls diagnostics for `callback-verified`. Republish with `created_at` greater than the previous version; on a collision, re-read settings and retry from current state. Detect NIP-9A only by the string `"9a"` in NIP-11 `supported_nips` (`supports9a`).
 - **Tokens and renewal.** Keep tokens in IndexedDB for the Service Worker. Renew on app open and from the Service Worker when a push arrives, at most about once a day, only for the account's current subscription at its selected gateway. Never renew a retired subscription; use its token only to delete it. After a re-create, replace the stored token at once: the old one answers `401 invalid_token`.
 - **Routing records.** Keep one record per subscription: gateway (`api`), subscription id, account pubkey, token, retired flag, keyed so the Service Worker can look up (gateway of the receiving endpoint, `sub`, `to`). A web origin has one endpoint, so its gateway is the selected one; a native app maps each handle to its gateway.
 - **Activation before create returns.** The activation push can beat the create response. Store the code under (`sub`, `to`) and post it when create returns that id; drop it after a few minutes.

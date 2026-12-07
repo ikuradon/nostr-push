@@ -318,8 +318,11 @@ for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) t
   `updateRecord` / `updateValue`, one winner among concurrent `takeNotificationTap` calls.
   `otherConnection(store)` returns a second handle on the same data.
 - **`eventFetcherContract(makeFetcher, { timeoutMs, throwingSocket })`**: asks only the given
-  relays, reports the endpoint it used, passes on every copy, ends on all-EOSE and on abort, and
-  a failing relay does not stop the others. `makeFetcher` may return `{ fetcher, dispose }`.
+  relays, reports for each event the endpoint it came from (also across queries, so not from a
+  cache), passes on every copy, ends on all-EOSE and on abort, and a failing relay does not stop
+  the others. It sees only the sockets made through the fake relays or `globalThis.WebSocket`
+  (replaced while a case runs): one opened another way is not seen and may reach the network.
+  `makeFetcher` may return `{ fetcher, dispose }`.
   Dispose what keeps reconnecting (NDK: `ndk.pool.removeRelay(url)` for each pool relay).
   `throwingSocket: false` leaves out the case a library cannot pass because it raises an error
   of its own there (rx-nostr 3).

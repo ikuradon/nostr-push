@@ -24,6 +24,10 @@ export interface FetcherUnderTest {
  * Makes the fetcher under test, connected to `relays` and to nothing else: pass `relays.open`
  * (a socket factory) or `relays.WebSocket` (a class) to the library. Give the library no relays
  * of its own. Called anew for every case.
+ *
+ * The cases see only the sockets made through `relays` or through `globalThis.WebSocket` (which
+ * is `relays.WebSocket` while a case runs). A socket opened another way (another implementation,
+ * a reference to the real `WebSocket` kept from before) is not seen and may reach the network.
  */
 export type MakeFetcher = (
   relays: FakeRelays,
@@ -73,10 +77,48 @@ const asked = (relays: FakeRelays, from = 0): string[] => [
   ),
 ];
 
+let stubbed = 0;
+let realWebSocket: PropertyDescriptor | undefined;
+
+/** Makes `fake` the global `WebSocket`; call the result to undo (the last one restores). */
+const stubWebSocket = (fake: unknown): (() => void) => {
+  if (stubbed++ === 0) {
+    realWebSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  }
+  Object.defineProperty(globalThis, "WebSocket", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: fake,
+  });
+  return () => {
+    if (--stubbed > 0) {
+      return;
+    }
+    if (realWebSocket) {
+      Object.defineProperty(globalThis, "WebSocket", realWebSocket);
+    } else {
+      Reflect.deleteProperty(globalThis, "WebSocket");
+    }
+  };
+};
+
+/** Every candidate names a relay that serves its event: not merely one that was asked. */
+const checkSources = (relays: FakeRelays, got: FetchCandidate[]): void => {
+  for (const c of got) {
+    const event = c.event as { id?: unknown; sig?: unknown } | null;
+    const served = (relays.relays.get(normal(c.relay))?.events ?? []) as NostrEvent[];
+    check(
+      served.some((e) => e.id === event?.id && e.sig === event?.sig),
+      `${c.relay} is reported for an event it does not serve (${String(event?.id)})`,
+    );
+  }
+};
+
 /**
- * Cases for an `EventFetcher`: it asks only the relays it is given, reports the endpoint it
- * really used, passes on every copy, ends when all relays sent EOSE and when aborted, and a
- * failing relay does not stop the others.
+ * Cases for an `EventFetcher`: it asks only the relays it is given, reports for each event the
+ * endpoint it really came from, passes on every copy, ends when all relays sent EOSE and when
+ * aborted, and a failing relay does not stop the others.
  *
  * ```ts
  * const make = (relays: FakeRelays) => builtinFetcher({ webSocket: relays.open });
@@ -97,7 +139,10 @@ export const eventFetcherContract = (
       key,
     );
 
-  /** Runs `body` with a fresh network and fetcher; whatever it started is aborted afterwards. */
+  /**
+   * Runs `body` with a fresh network and fetcher, then checks the source of every candidate of
+   * every query; whatever was started is aborted afterwards.
+   */
   const using = async (
     behaviours: Record<string, FakeRelayBehaviour>,
     body: (run: {
@@ -114,28 +159,36 @@ export const eventFetcherContract = (
     for (const [url, behaviour] of Object.entries(behaviours)) {
       relays.set(url, behaviour);
     }
-    const made = await makeFetcher(relays);
-    const { fetcher, dispose } = "fetcher" in made ? made : { fetcher: made, dispose: undefined };
-    const abort = new AbortController();
+    const restore = stubWebSocket(relays.WebSocket);
     try {
-      await body({
-        relays,
-        abort,
-        query: (filter, to, signal = abort.signal) => {
-          const got: FetchCandidate[] = [];
-          const ended = (async () => {
-            for await (const c of fetcher.query(filter, to, { signal })) {
-              got.push(c);
-            }
-          })();
-          // Observed by the case through `within`; never an unhandled rejection.
-          ended.catch(() => undefined);
-          return { got, ended };
-        },
-      });
+      const made = await makeFetcher(relays);
+      const { fetcher, dispose } = "fetcher" in made ? made : { fetcher: made, dispose: undefined };
+      const abort = new AbortController();
+      const results: FetchCandidate[][] = [];
+      try {
+        await body({
+          relays,
+          abort,
+          query: (filter, to, signal = abort.signal) => {
+            const got: FetchCandidate[] = [];
+            results.push(got);
+            const ended = (async () => {
+              for await (const c of fetcher.query(filter, to, { signal })) {
+                got.push(c);
+              }
+            })();
+            // Observed by the case through `within`; never an unhandled rejection.
+            ended.catch(() => undefined);
+            return { got, ended };
+          },
+        });
+        checkSources(relays, results.flat());
+      } finally {
+        abort.abort();
+        await dispose?.();
+      }
     } finally {
-      abort.abort();
-      await dispose?.();
+      restore();
     }
   };
 
@@ -165,6 +218,32 @@ export const eventFetcherContract = (
           // It need not end by itself while a relay is failing, but must when aborted.
           abort.abort();
           await within(ended, PROMPT_MS, "the query ends after abort");
+        },
+      );
+    },
+  });
+
+  /**
+   * One fetcher, two queries for one event: FOREIGN has it, ONE does not. ONE serves nothing, so
+   * a candidate naming it fails the source check.
+   */
+  const keepsApart = (when: string, concurrent: boolean): ContractCase => ({
+    name: `reports a relay's event only as that relay's, also ${when}`,
+    run: async () => {
+      const event = note();
+      await using(
+        {
+          [FOREIGN]: { events: [event], delayMs: concurrent ? 20 : 0 },
+          [ONE]: { delayMs: concurrent ? 150 : 0 },
+        },
+        async ({ query }) => {
+          const foreign = query({ ids: [event.id] }, [FOREIGN]);
+          if (!concurrent) {
+            await within(foreign.ended, timeoutMs, "the first query ends");
+          }
+          const one = query({ ids: [event.id] }, [ONE]);
+          await within(Promise.all([foreign.ended, one.ended]), timeoutMs, "both queries end");
+          check(from(foreign.got, FOREIGN, event), "the event of the relay that has it");
         },
       );
     },
@@ -314,6 +393,8 @@ export const eventFetcherContract = (
         );
       },
     },
+    keepsApart("after another query got it", false),
+    keepsApart("while another query gets it", true),
     tolerates("that refuses the connection", { refuse: true }),
     tolerates("that closes the subscription", { closed: "error: shutting down" }),
     tolerates("that requires AUTH", { authRequired: true }),

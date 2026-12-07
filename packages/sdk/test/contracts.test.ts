@@ -143,7 +143,7 @@ describe.each(libs)("eventFetcherContract: $name", ({ make, harness }) => {
 });
 
 describe("eventFetcherContract fails broken fetchers", () => {
-  const run = (make: MakeFetcher) => failures(eventFetcherContract(make, { timeoutMs: 300 }));
+  const run = (make: MakeFetcher) => failures(eventFetcherContract(make, { timeoutMs: 1000 }));
   const wrap =
     (change: (inner: EventFetcher) => EventFetcher["query"]): MakeFetcher =>
     (net) => ({ query: change(builtinFetcher({ webSocket: net.open })) });
@@ -222,5 +222,96 @@ describe("eventFetcherContract fails broken fetchers", () => {
     expect(failed).toContain(
       "a relay whose socket cannot be opened (it throws) does not stop the others",
     );
+  }, 30_000);
+
+  const EARLIER = "reports a relay's event only as that relay's, also after another query got it";
+  const CONCURRENT =
+    "reports a relay's event only as that relay's, also while another query gets it";
+
+  it("one that answers from its cache as the first asked relay (an earlier query's event)", async () => {
+    // Process-wide, like a library's event store.
+    const cache = new Map<unknown, unknown>();
+    const failed = await run(
+      wrap(
+        (inner) =>
+          async function* (filter, relays, opts) {
+            for (const id of filter.ids ?? []) {
+              if (cache.has(id) && relays[0]) {
+                yield { event: cache.get(id), relay: relays[0] };
+              }
+            }
+            for await (const c of inner.query(filter, relays, opts)) {
+              cache.set((c.event as { id?: unknown }).id, c.event);
+              yield c;
+            }
+          },
+      ),
+    );
+    expect(failed).toContain(EARLIER);
+  }, 30_000);
+
+  it("one that also reports every event as the first asked relay's", async () => {
+    const failed = await run(
+      wrap(
+        (inner) =>
+          async function* (filter, relays, opts) {
+            for await (const c of inner.query(filter, relays, opts)) {
+              yield c;
+              yield { ...c, relay: relays[0] as string };
+            }
+          },
+      ),
+    );
+    expect(failed).toContain(
+      "yields each relay's events with that relay and ends once all sent EOSE",
+    );
+  }, 30_000);
+
+  it("one whose running queries share what any of them receives", async () => {
+    const failed = await run((net) => {
+      const inner = builtinFetcher({ webSocket: net.open });
+      // The events each running query still has to pass on as its own.
+      const running = new Set<{ events: unknown[] }>();
+      return {
+        query: async function* (filter, relays, opts) {
+          const own = { events: [] as unknown[] };
+          running.add(own);
+          try {
+            for await (const c of inner.query(filter, relays, opts)) {
+              for (const other of running) {
+                if (other !== own) {
+                  other.events.push(c.event);
+                }
+              }
+              yield c;
+            }
+            for (const event of own.events) {
+              yield { event, relay: relays[0] as string };
+            }
+          } finally {
+            running.delete(own);
+          }
+        },
+      };
+    });
+    expect(failed).toContain(CONCURRENT);
+    expect(failed).not.toContain(EARLIER);
+  }, 30_000);
+
+  it("one that also connects through the global WebSocket, which is restored afterwards", async () => {
+    const before = globalThis.WebSocket;
+    const failed = await run((net) => {
+      const inner = builtinFetcher({ webSocket: net.open });
+      return {
+        query: async function* (filter, relays, opts) {
+          if (relays.length > 0 && !opts.signal.aborted) {
+            new WebSocket("wss://foreign.example.com/").close();
+          }
+          yield* inner.query(filter, relays, opts);
+        },
+      };
+    });
+    expect(failed).toContain("sends nothing to relays it was not asked for");
+    expect(globalThis.WebSocket).toBe(before);
   }, 30_000);
 });

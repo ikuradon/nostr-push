@@ -38,7 +38,7 @@ import type {
   PushSettings,
 } from "./types.ts";
 
-const isFail = (v: unknown): v is FailOutcome =>
+export const isFail = (v: unknown): v is FailOutcome =>
   typeof v === "object" && v !== null && (v as { ok?: unknown }).ok === false;
 
 export const gatewayInUseOutcome = (): FailOutcome =>
@@ -74,7 +74,7 @@ export const ensureGateway = async (ctx: Ctx): Promise<LoadedGateway | FailOutco
 };
 
 /** A push service error from `subscribe` (design §3.2: the push service's AbortError is `failed`). */
-const subscribeFailure = (e: unknown): FailOutcome => {
+export const subscribeFailure = (e: unknown): FailOutcome => {
   const name = (e as { name?: unknown } | null)?.name;
   return name === "NotAllowedError"
     ? fail("needsUserGesture", { cause: e })
@@ -196,13 +196,6 @@ export const dropCreated = async (ctx: Ctx, client: NostrPushClient, id: string)
   }
 };
 
-const enableEdit = (
-  input: EnableInput,
-): { categories?: PublicCategory[]; dm?: false | DmConsent } => ({
-  ...(input.categories !== undefined ? { categories: input.categories } : {}),
-  ...(input.dm !== undefined ? { dm: input.dm } : {}),
-});
-
 /** The fields an edit touches. */
 const fieldsOf = (change: { categories?: unknown; dm?: unknown }): (keyof ManagedSettings)[] => [
   ...(change.categories !== undefined ? (["categories"] as const) : []),
@@ -293,20 +286,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   };
   const undoLocked = () => ctx.lock(undo);
   const signer = ctx.opSigner(account);
-  const bound = ctx.boundSigner(account);
-  if (!signer || !bound) {
+  // Any login UI happens here, never under the lock.
+  const refused = signer ? await ctx.verifyAccount(account) : fail("signerUnavailable");
+  if (!signer || refused) {
     await undoLocked();
-    return fail("signerUnavailable");
-  }
-  if (!ctx.verified(account)) {
-    // Any login UI happens here, never under the lock.
-    try {
-      await bound.getPublicKey();
-      ctx.markVerified(account);
-    } catch (e) {
-      await undoLocked();
-      return classifyError(e);
-    }
+    return refused as FailOutcome;
   }
   const loaded = gw;
   return ctx.lock(async () => {
@@ -377,7 +361,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       }
       return out;
     }
-    const explicit = fieldsOf(enableEdit(input));
+    const explicit = fieldsOf(input);
     const adopted = await adoptCreate(client, result, wire.desired, explicit, loaded, consent);
     const committed = await ctx.commit(
       account,
@@ -533,10 +517,9 @@ const alreadyOn = async (
 ): Promise<Outcome<PushSettings>> => {
   const client = ctx.client(signer, gw, account);
   // Explicit input first: it is recorded (desired + pending (a)) before anything can fail.
-  const change = enableEdit(input);
   let edited: Outcome<PushSettings | null> | undefined;
-  if (fieldsOf(change).length > 0) {
-    edited = await applyEdit(ctx, account, epoch, s, change);
+  if (fieldsOf(input).length > 0) {
+    edited = await applyEdit(ctx, account, epoch, s, input);
     if (!edited.ok) {
       return edited;
     }
@@ -557,7 +540,7 @@ const alreadyOn = async (
   if (edited?.ok) {
     return edited.value === null ? notEnabled() : ok(edited.value);
   }
-  if (a.applied && a.applied.id === record.sub) {
+  if (a.applied?.relays && a.applied.id === record.sub) {
     const { relays: _r, ...applied } = a.applied;
     return ok(applied);
   }

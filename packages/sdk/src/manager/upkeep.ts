@@ -15,7 +15,9 @@ import {
   adoptCreate,
   ensureGateway,
   gatewayInUseOutcome,
+  isFail,
   notEnabled,
+  subscribeFailure,
   unsubscribeIfUnused,
 } from "./lifecycle.ts";
 import { withTimeout } from "./platform.ts";
@@ -42,9 +44,6 @@ import type { ManagedSettings, PushManagerLike } from "./types.ts";
 
 /** Bound on the browser's subscribe under the lock (ms). */
 const SUBSCRIBE_TIMEOUT_MS = 30_000;
-
-const isFail = (v: unknown): v is FailOutcome =>
-  typeof v === "object" && v !== null && (v as { ok?: unknown }).ok === false;
 
 /** Errors after which only the foreground (signer, re-create) can help. */
 const needsForeground = (e: unknown): boolean =>
@@ -347,17 +346,9 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
     return fail("failed", { detail: "serviceWorker", cause: e });
   }
   const signer = ctx.opSigner(account);
-  const bound = ctx.boundSigner(account);
-  if (!signer || !bound) {
-    return fail("signerUnavailable");
-  }
-  if (!ctx.verified(account)) {
-    try {
-      await bound.getPublicKey();
-      ctx.markVerified(account);
-    } catch (e) {
-      return classifyError(e);
-    }
+  const refused = signer ? await ctx.verifyAccount(account) : fail("signerUnavailable");
+  if (!signer || refused) {
+    return refused as FailOutcome;
   }
   return ctx.lock(async () => {
     const s = await ctx.read();
@@ -384,10 +375,7 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
         // Under the lock: bounded, so a stuck push service cannot hold every tab.
         return await withTimeout(fresh(), SUBSCRIBE_TIMEOUT_MS, "subscribe");
       } catch (e) {
-        const name = (e as { name?: unknown } | null)?.name;
-        return name === "NotAllowedError"
-          ? fail("needsUserGesture", { cause: e })
-          : fail("failed", { detail: "pushService", cause: e });
+        return subscribeFailure(e);
       }
     };
     // The browser subscription: missing or for another key → a new one.

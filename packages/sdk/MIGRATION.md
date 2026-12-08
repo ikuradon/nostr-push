@@ -102,6 +102,18 @@ README), `@nostr-push/sdk/nostr-login` (`trackNostrLogin`). New in the main entr
 `nip11Url`, `confirmAttachedRelays`, `nip11Fetch`), and `ndkFetcher`, `nostrToolsFetcher`,
 `rxNostrFetcher` in the adapter entries.
 
+Managed API changes since its first preview (additive; an exhaustive `switch` over a
+widened union needs the new value):
+
+- `PushState.signer` gains `"pending"`: until `presence.whenReady()` resolved or its 10 s bound
+  passed.
+- `setAccount` accepts `undefined`: the account is unknown again (as before the first call).
+- `PushState.busy` gains `"loadGateway"`: `start()` (or a reload after another tab moved the
+  device) fetches the gateway's metadata; a failure is in `lastOutcome`.
+- A `RelaySource` function is called as `(account, { signal })`; `signal` aborts once
+  `tapTimeouts.relays` passed or on `dispose()`. One-argument functions keep working.
+- `/manager` and `/manager/core` export `PUBLIC_CATEGORIES` and `isPublicCategory`.
+
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and
 `eventFetcherContract` (see the README's "Testing"). Nothing else imports it.

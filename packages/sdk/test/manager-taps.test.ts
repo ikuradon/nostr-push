@@ -1028,3 +1028,208 @@ describe("review r2 fixes", () => {
     w.t.push.dispose();
   });
 });
+
+describe("F3: the app's relays are authoritative, so no NIP-11 check runs", () => {
+  const ATT2 = "wss://attached-two.example/";
+  /** The event at both attached relays and at READ; only ATT names this gateway back. */
+  const both = () =>
+    new FakeRelays()
+      .set(FB, { events: [] })
+      .set(READ, { events: [reply] })
+      .set(ATT, { events: [reply], nip11: { push_gateway: ORIGIN } })
+      .set(ATT2, { events: [reply], nip11: { push_gateway: "https://evil.example" } });
+  const withTwoAttached = (w: World): World => {
+    w.t.gateway.meta.attached_relays = [ATT, ATT2];
+    return w;
+  };
+
+  it("with relays: no NIP-11 request, attachedRelays stays [], the app's relays are approved as given", async () => {
+    const w = await ready(withTwoAttached(world(both(), { options: { relays: [READ] } })), true);
+    const click = await warm(w);
+    expect(click.verified?.relay).toBe(READ);
+    await w.t.push.setGateway(ORIGIN);
+    await settle(20);
+    expect(w.net.nip11Requests).toEqual([]);
+    expect(w.t.push.state.gateway?.attachedRelays).toEqual([]);
+    // Attached relays are not asked either, confirmed or not.
+    expect([...w.filters(ATT), ...w.filters(ATT2)]).toEqual([]);
+    w.t.push.dispose();
+  });
+
+  it("with relays: []: still nothing approved (no attached relay instead)", async () => {
+    const w = await ready(withTwoAttached(world(both(), { options: { relays: [] } })), true);
+    expect((await warm(w)).failure).toBe("noRelays");
+    expect(w.net.nip11Requests).toEqual([]);
+    w.t.push.dispose();
+  });
+
+  it("without relays: the back-link check runs and an unconfirmed attached relay is never approved", async () => {
+    const net = both().set(READ, { events: [] });
+    const w = await ready(withTwoAttached(world(net)), true);
+    await until(() => (w.t.push.state.gateway?.attachedRelays.length ?? 0) > 0);
+    expect(w.net.nip11Requests.map((r) => r.url).sort()).toEqual([
+      "https://attached-two.example/",
+      "https://attached.example/",
+    ]);
+    expect(w.t.push.state.gateway?.attachedRelays).toEqual([ATT]);
+    expect((await warm(w)).verified?.relay).toBe(ATT);
+    expect(w.filters(ATT2).filter((f) => f.ids !== undefined)).toEqual([]);
+    w.t.push.dispose();
+  });
+});
+
+describe("F2: setAccount(undefined) makes the account unknown again", () => {
+  it("state loading, and a tap waits for its account instead of ending as otherAccount", async () => {
+    const w = await ready(world(standard(), { options: { tapTimeouts: { account: 3000 } } }));
+    expect(w.t.push.state.status).toBe("off");
+    await w.t.push.setAccount(undefined);
+    expect(w.t.push.state).toMatchObject({ account: undefined, status: "loading" });
+    const n = w.clicks.length;
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(1200);
+    expect(w.clicks.length).toBe(n);
+    await w.t.push.setAccount(ME);
+    await until(() => w.clicks.length > n);
+    expect(w.clicks[n]).toMatchObject({ verified: { relay: READ }, forActiveAccount: true });
+    expect(w.clicks[n]?.failure).toBeUndefined();
+    w.t.push.dispose();
+  });
+
+  it("anything but a lowercase hex pubkey, null or undefined throws TypeError", async () => {
+    const w = world(standard());
+    await expect(w.t.push.setAccount("npub1xyz")).rejects.toThrow(TypeError);
+    await expect(w.t.push.setAccount(ME.toUpperCase())).rejects.toThrow(TypeError);
+    await expect(w.t.push.setAccount(null)).resolves.toBeUndefined();
+    await expect(w.t.push.setAccount()).resolves.toBeUndefined();
+    expect(w.t.push.state.account).toBeUndefined();
+    w.t.push.dispose();
+  });
+});
+
+describe("F10: a tap for another account than the known active one ends early", () => {
+  const OTHER = TEST_PUBKEYS.bob;
+  const slow = { tapTimeouts: { account: 5000, relays: 1500, fetch: 1500 } };
+
+  it("the other account stays: otherAccount after about the 1 s grace, not tapTimeouts.account", async () => {
+    const w = await ready(world(standard(), { options: slow }));
+    await w.t.push.setAccount(OTHER);
+    const at = Date.now();
+    const click = await warm(w);
+    const took = Date.now() - at;
+    expect(click.failure).toBe("otherAccount");
+    expect(took).toBeGreaterThanOrEqual(900);
+    expect(took).toBeLessThan(3000);
+    w.t.push.dispose();
+  });
+
+  it("switched to the tap's account within the grace: delivered for it", async () => {
+    const w = await ready(world(standard(), { options: slow }));
+    await w.t.push.setAccount(OTHER);
+    const n = w.clicks.length;
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(300);
+    await w.t.push.setAccount(ME);
+    await until(() => w.clicks.length > n);
+    expect(w.clicks[n]).toMatchObject({ verified: { relay: READ }, forActiveAccount: true });
+    expect(w.clicks[n]?.failure).toBeUndefined();
+    w.t.push.dispose();
+  });
+
+  it("signed out (null) is not another account: the tap waits for tapTimeouts.account", async () => {
+    const w = await ready(world(standard(), { options: { tapTimeouts: { account: 2500 } } }));
+    await w.t.push.setAccount(null);
+    const n = w.clicks.length;
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(1500);
+    expect(w.clicks.length).toBe(n);
+    await w.t.push.setAccount(ME);
+    await until(() => w.clicks.length > n);
+    expect(w.clicks[n]?.verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+});
+
+describe("F8: a RelaySource function gets a signal", () => {
+  const fast = { account: 300, relays: 300, fetch: 1500 };
+
+  it("one-argument functions keep working; an answer in time leaves the signal alone", async () => {
+    let signal: AbortSignal | undefined;
+    const oneArg = (account: string) => (account === ME ? [READ] : []);
+    const w = await ready(world(standard(), { options: { relays: oneArg } }));
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    const v = await ready(
+      world(standard(), {
+        options: {
+          relays: (_a, opts) => {
+            signal = opts.signal;
+            return [READ];
+          },
+        },
+      }),
+    );
+    expect((await warm(v)).verified?.relay).toBe(READ);
+    expect(signal?.aborted).toBe(false);
+    w.t.push.dispose();
+    v.t.push.dispose();
+  });
+
+  it("aborted when tapTimeouts.relays passes", async () => {
+    let signal: AbortSignal | undefined;
+    const w = await ready(
+      world(standard(), {
+        options: {
+          tapTimeouts: fast,
+          relays: (_a, opts) => {
+            signal = opts.signal;
+            return new Promise(() => {});
+          },
+        },
+      }),
+    );
+    expect((await warm(w)).failure).toBe("noRelays");
+    expect(signal?.aborted).toBe(true);
+    w.t.push.dispose();
+  });
+
+  it("aborted by dispose()", async () => {
+    let signal: AbortSignal | undefined;
+    const w = await ready(
+      world(standard(), {
+        options: {
+          tapTimeouts: { ...fast, relays: 5000 },
+          relays: (_a, opts) => {
+            signal = opts.signal;
+            return new Promise(() => {});
+          },
+        },
+      }),
+    );
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await until(() => signal !== undefined);
+    expect(signal?.aborted).toBe(false);
+    w.t.push.dispose();
+    expect(signal?.aborted).toBe(true);
+  });
+});
+
+describe("F4: one log-safe line per delivered click", () => {
+  it("source, type and the failure or target/none; no ids, accounts or relays", async () => {
+    const lines: string[] = [];
+    const log = (op: string, summary: string) => lines.push(`${op} ${summary}`);
+    const w = await ready(world(standard(), { options: { log } }));
+    await warm(w);
+    await warm(w, routing({ type: "test", category: undefined }));
+    await w.t.push.setAccount(TEST_PUBKEYS.bob);
+    await warm(w);
+    const taps = lines.filter((l) => l.startsWith("tap "));
+    expect(taps).toEqual([
+      "tap warm event target",
+      "tap warm test none",
+      "tap warm event otherAccount",
+    ]);
+    for (const l of lines) {
+      expect(l).not.toMatch(/[0-9a-f]{16}|wss?:|https?:/);
+    }
+    w.t.push.dispose();
+  });
+});

@@ -151,7 +151,7 @@ import { createNostrPush, DM_CONSENT_STATEMENTS } from "@nostr-push/sdk/manager"
 const push = createNostrPush({ gateway: "https://push.example.com" });
 push.subscribe((state) => render(state)); // Svelte store contract; React: useSyncExternalStore(push.subscribe, push.getSnapshot)
 await push.start(); // prompt-free upkeep and listeners; nothing runs before this
-await push.setAccount(pubkeyHex); // null when signed out (registrations are kept)
+await push.setAccount(pubkeyHex); // null when signed out, undefined while not known
 
 // In the click handler (permission prompt and subscribe follow the tap):
 const result = await push.enable({ categories: ["reply", "mention"] });
@@ -161,14 +161,19 @@ if (!result.ok) showError(result.reason, result.action);
 - **State** (`push.state`, immutable, a new object only on change): `status`
   (`loading` / `noAccount` / `off` / `on`), `desired` and `applied` (categories and `dm`),
   `attention` (`repair`: call `repair()` from the UI; `pending`: a change the gateway has not
-  accepted yet; `permission`), `busy`, `lastOutcome`, `gateway`, `permission`, `signer`,
+  accepted yet; `permission`), `busy` (`loadGateway` while `start()` fetches the gateway's
+  metadata; a failure is then in `lastOutcome`, and `setGateway(origin)` retries), `lastOutcome`,
+  `gateway`, `permission`, `signer`
+  (`silent` / `interactive` / `none` / `unknown` from `presence`, and `pending` until
+  `presence.whenReady()` resolved or 10 s passed: disable the "Turn on" button meanwhile),
   `otherAccounts`.
 - **Operations** resolve to an `Outcome` (`{ ok: true, value }` or `{ ok: false, reason,
   action, detail?, gateway?, retryAfter? }`); only programmer errors throw (bad arguments,
   `"dm"` in `categories`, a store without `updateValue`, use after `dispose()`). `enable`,
   `disable`, `setCategories`, `setDm`, `refresh`, `repair`, `sendTest`, `updateLists`,
   `setGateway` (the "Load" button; `refused`/`gatewayInUse` while another gateway has live
-  registrations) and `withClient(fn)` (the bound `NostrPushClient` under the lock; once the
+  registrations, checked again right before it selects; it becomes `state.gateway` only when the whole call succeeds; the same origin
+  again reloads its metadata, also while registrations exist) and `withClient(fn)` (the bound `NostrPushClient` under the lock; once the
   account changes, every request of that client is refused, bearer ones included).
 - **Turning off** is always `disable()`. Do not delete the current subscription through
   `withClient`: the account stays `on` in the manager's state, so `repair()` (and
@@ -178,7 +183,12 @@ if (!result.ok) showError(result.reason, result.action);
   and keep the rest as the gateway holds it; `enable()` without input while `on` sends
   nothing. A change the gateway did not accept stays `pending` until the next edit or
   `repair()`; `refresh()` and `autoRepair` never apply it.
-- **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
+- **Accounts**: `setAccount` is the only source of the logged-in account. It takes a lowercase
+  hex pubkey (decode `npub` yourself; anything else throws `TypeError`), `null` when signed out
+  (registrations are kept; a tap for an account then ends as `otherAccount` once
+  `tapTimeouts.account` passed) or `undefined` while the account is not known, for example
+  until the app's settings have loaded (`status: "loading"`; taps wait for their account, as
+  before the first call). Do not pass `null` for "not loaded yet". Every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
   `signTimeoutMs` (`signerUnavailable`). The same bound applies to the `verifier` checking a
   signed NIP-98 event: one that does not answer is `signerUnavailable` with detail
@@ -191,15 +201,26 @@ if (!result.ok) showError(result.reason, result.action);
   (`start`, visibility and online triggers, Service Worker messages) never calls the signer: a
   step that needs it sets `attention: "repair"`. `presence` tells whether the signer can sign
   without UI; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it
-  is `silent`.
+  is `silent`. Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`,
+  `withClient`) first wait for `presence.whenReady()` (at most 10 s; an account change
+  meanwhile refuses them with `accountMismatch`, nothing sent). `setGateway` waits too; with
+  `verifyAccount` it checks the account active after the wait. `enable` does not wait (its
+  prompt must follow the tap) and answers `needsUserGesture` with detail `signerNotReady`
+  until it resolved.
+- **Categories**: `PUBLIC_CATEGORIES` lists every category `setCategories` and `enable`
+  accept (all but `dm`); `isPublicCategory(value)` checks one (for example when importing
+  stored settings: anything else throws `TypeError` there).
 - **DM** is never a category: show `DM_CONSENT_STATEMENTS`, then pass
   `push.createDmConsent()` to `enable({ dm })` or `setDm`. A token from before an account
-  switch or a disable is refused (`cancelled`, `staleConsent`).
+  switch or a disable is refused (`cancelled`, `staleConsent`). A consent is for the gateway
+  it was given for: once another gateway is selected it is dropped and `desired.dm` is `false`.
 - **Storage and tabs**: one value in the `RecordStore` shared with the Service Worker
   (default `IndexedDbRecordStore`; a custom store must implement `updateValue`), changes under
   the `nostr-push` Web Lock, other tabs updated through `BroadcastChannel("nostr-push")`. An
   app upgrading from its own L1 code shows `on`: the state is derived from existing routing
-  records on first run.
+  records on first run. DM is never taken over as consented: a record with DM shows
+  `desired.dm: false`, `applied.dm: true` and `attention: "pending"`, so ask again
+  (`setDm(createDmConsent())` keeps DM; otherwise the next edit or `repair()` turns it off).
 - Apps that load the manager lazily set `listen: { serviceWorkerMessages: false }` and forward
   messages that pass `isNostrPushMessage` (from `@nostr-push/sw/messages`) to
   `push.handleMessage(data)`.
@@ -243,8 +264,11 @@ push.onNotificationClick((click) => {
   navigates.
 - Only an `event` click of a public category is fetched; test, wake, activation, DM and other
   clicks are delivered as they are. It waits for its account (`tapTimeouts.account`, default
-  10 s; else `failure: "otherAccount"`), then fetches by id from the **approved relays** only:
-  `relays` when the app gives it (an array or `(account) => relays`; authoritative, also when
+  10 s; else `failure: "otherAccount"`; while another known account is active, it ends after a
+  1 s grace instead, unless the account changes meanwhile), then fetches by id from the **approved relays** only:
+  `relays` when the app gives it (an array or `(account, { signal }) => relays`, where `signal`
+  aborts once `tapTimeouts.relays` passed or on `dispose()`; authoritative, also when
+  `[]`: then no attached relay is checked over NIP-11 and `gateway.attachedRelays` stays
   `[]`), otherwise the account's NIP-65 read relays, its `extra` relays at the gateway and,
   when its `attached` source is on, the gateway's attached relays whose NIP-11 document names
   this gateway as `push_gateway` (served at the relay's own URL: a redirect, or a body over
@@ -253,6 +277,8 @@ push.onNotificationClick((click) => {
   `tapTimeouts.relays`; it is cached for 24 h, and the cached list (even an expired one) is
   used when a lookup finds nothing newer. Never the payload's relay hint; fallback relays are
   never approved.
+- Each click is logged through `log` as one line, `tap <source> <type> <failure | target |
+  none>` (for example `tap warm event notFound`): no ids, accounts, relays or content.
 - `click.verified` (`{ event, relay }`) and `click.target` are set only after every check and
   `checkTappedEvent`. On `noRelays`, `notFound` or `invalid` the manager also emits `sync`
   for the account (refresh its notifications). `fetcher` replaces the built-in WebSocket

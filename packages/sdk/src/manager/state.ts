@@ -57,9 +57,13 @@ export const emptyState = (): ManagerState => ({ device: {}, accounts: {} });
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
-const PUBLIC: readonly string[] = CATEGORIES.filter((c) => c !== "dm");
+/** Every category but `dm`, in the protocol's order (DM changes only with a consent token). */
+export const PUBLIC_CATEGORIES: readonly PublicCategory[] = Object.freeze(
+  CATEGORIES.filter((c): c is PublicCategory => c !== "dm"),
+);
+/** Whether `c` is a category `setCategories` / `enable` accept (any but `dm`). */
 export const isPublicCategory = (c: unknown): c is PublicCategory =>
-  typeof c === "string" && PUBLIC.includes(c);
+  (PUBLIC_CATEGORIES as readonly unknown[]).includes(c);
 
 const settings = (v: unknown): ManagedSettings | undefined =>
   isObject(v) && Array.isArray(v.categories)
@@ -232,12 +236,22 @@ export const loadOrBootstrap = async (store: RecordStore, now: number): Promise<
       if (!best || derived.accounts[r.to]) {
         continue;
       }
+      // The record's last known preferences; the gateway's are adopted on the next refresh.
+      const known = best.preferences && managedOf(best.preferences.categories);
       derived.accounts[r.to] = {
         enabled: true,
         epoch: 0,
         sub: best.sub,
-        // The record's last known preferences; the gateway's are adopted on the next refresh.
-        ...(best.preferences ? { desired: managedOf(best.preferences.categories) } : {}),
+        // DM is never taken over as consented: with DM on the record, `desired.dm` is false
+        // and pending against `applied.dm` true, until the user agrees again (`setDm` with a
+        // token) or the next edit or `repair()` turns DM off.
+        ...(known && {
+          desired: { ...known, dm: false },
+          ...(known.dm && {
+            applied: { ...known, id: best.sub, status: "active", expiresAt: best.expiresAt ?? 0 },
+            pending: { kind: "edit", fields: ["dm"] },
+          }),
+        }),
         updatedAt: now,
       };
       if (best.endpoint && !derived.device.endpoint) {

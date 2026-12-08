@@ -57,6 +57,7 @@ import {
 import { coldTap, runTap, type TapCtx } from "./taps.ts";
 import type {
   EnableInput,
+  EventTargetLike,
   GatewayInfo,
   LowLevelContext,
   ManagedSettings,
@@ -82,6 +83,8 @@ const CHANNEL = "nostr-push";
 /** Clicks kept until the first handler (oldest dropped first). */
 const MAX_CLICKS = 32;
 const NIP11_TIMEOUT_MS = 5_000;
+/** A tap for one account while another known one is active ends after this (ms). */
+const OTHER_ACCOUNT_GRACE_MS = 1_000;
 
 const UNKNOWN_PRESENCE: SignerPresence = { state: () => "unknown" };
 
@@ -108,14 +111,11 @@ const checkPubkey = (pubkey: unknown): string => {
   return pubkey;
 };
 
-const sameState = (a: PushState, b: PushState): boolean => {
-  for (const k of Object.keys(a) as (keyof PushState)[]) {
-    if (k === "lastOutcome" ? a[k] !== b[k] : JSON.stringify(a[k]) !== JSON.stringify(b[k])) {
-      return false;
-    }
-  }
-  return true;
-};
+/** `lastOutcome` by identity (its `cause` may not serialise), the rest by value. */
+const sameState = (
+  { lastOutcome: x, ...a }: PushState,
+  { lastOutcome: y, ...b }: PushState,
+): boolean => x === y && JSON.stringify(a) === JSON.stringify(b);
 
 type Busy = NonNullable<PushState["busy"]>;
 
@@ -189,9 +189,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   constructor(opts: NostrPushCoreOptions) {
     if (typeof opts.verifier !== "function") {
-      throw new TypeError(
-        "the manager needs a verifier (e.g. verifyEvent from @nostr-push/sdk/verify)",
-      );
+      throw new TypeError("the manager needs a verifier (@nostr-push/sdk/verify)");
     }
     this.verifier = opts.verifier;
     if (opts.store && typeof opts.store.updateValue !== "function") {
@@ -209,7 +207,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       !Array.isArray(opts.relays) &&
       typeof opts.relays !== "function"
     ) {
-      throw new TypeError("relays must be an array of relay URLs or a function");
+      throw new TypeError("relays must be an array or a function");
     }
     this.relaySource = opts.relays;
     if (opts.defaultCategories !== undefined) {
@@ -274,7 +272,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     this.#verified = undefined;
     const target = this.gatewayTarget();
     if (this.#started && target !== undefined && !this.#disposed) {
-      this.loadGateway(target).catch(() => undefined);
+      this.#loadVisibly(target).catch(() => undefined);
     }
   }
 
@@ -288,16 +286,15 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   }
 
   async #write(fn: (s: ManagerState) => ManagerState | undefined): Promise<boolean> {
-    const update = this.store().updateValue?.bind(this.store());
-    if (!update) {
-      throw new TypeError("the manager needs a RecordStore with updateValue");
-    }
     if (!this.#persisted) {
       // Never the first value under the key: bootstrap from the routing records first.
       await this.read();
     }
-    const res = await update<ManagerState>(STATE_KEY, (cur) =>
-      fn(cur === undefined ? (this.#persisted ?? emptyState()) : normalize(cur)),
+    // `fn` gets a fresh copy (it may change it in place). The constructor checked that the
+    // store has `updateValue` (the default one has).
+    const res = await (this.store() as Required<RecordStore>).updateValue<ManagerState>(
+      STATE_KEY,
+      (cur) => fn(normalize(cur ?? this.#persisted)),
     );
     this.#persisted = normalize(res.value);
     if (res.written) {
@@ -345,11 +342,27 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   /**
    * Selects `gw`; the first time, starts the NIP-11 back-link check of its attached relays
-   * (`info.attachedRelays` lists the confirmed ones once it ends).
+   * (`info.attachedRelays` lists the confirmed ones once it ends). Not with the app's `relays`:
+   * they are authoritative, so attached relays are never used (and never asked).
    */
   #select(gw: LoadedGateway): void {
     this.#gw = gw;
-    if (!gw.attached) {
+    // DM consent is for one gateway (design §5.2): with another one selected it is dropped,
+    // and the DM choice with it, so the state shows what `enable` would send.
+    void this.update((s) => {
+      let changed: ManagerState | undefined;
+      for (const a of Object.values(s.accounts)) {
+        if (a.dmConsent && a.dmConsent.gateway !== gw.origin) {
+          delete a.dmConsent;
+          if (a.desired) {
+            a.desired.dm = false;
+          }
+          changed = s;
+        }
+      }
+      return changed;
+    }).catch(() => undefined);
+    if (!gw.attached && !this.relaySource) {
       const listed = gw.meta.attached_relays;
       gw.attached = confirmAttachedRelays(
         gw.origin,
@@ -377,6 +390,17 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return gw;
   }
 
+  /**
+   * Loads the device's gateway at `start()` or after another tab moved the device, visibly:
+   * `busy: "loadGateway"` meanwhile, and a failure in `lastOutcome`.
+   */
+  #loadVisibly(origin: string): Promise<Outcome<unknown>> {
+    return this.#op("loadGateway", "loadGateway", async () => {
+      const gw = await this.loadGateway(origin);
+      return "ok" in gw ? gw : ok(gw);
+    });
+  }
+
   gatewayTarget(): string | undefined {
     const configured =
       this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
@@ -392,7 +416,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (!this.#pm) {
       const sw = this.platform.serviceWorker;
       if (!sw) {
-        return Promise.reject(new Error("no service worker container"));
+        return Promise.reject(new Error("no service worker"));
       }
       const pm = withTimeout(sw.ready, SW_READY_TIMEOUT_MS, "service worker ready").then(
         (r) => r.pushManager,
@@ -497,12 +521,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       return undefined;
     }
     return {
+      ...bound,
       getPublicKey: async () => {
         this.#active(account);
         return account;
       },
-      signEvent: (t) => bound.signEvent(t),
-      ...(bound.nip44 ? { nip44: bound.nip44 } : {}),
     };
   }
 
@@ -518,21 +541,27 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return this.#presenceSettled;
   }
 
-  verified(account: string): boolean {
+  async verifyAccount(
+    account: string,
+    origin = this.#gw?.origin,
+  ): Promise<FailOutcome | undefined> {
     const v = this.#verified;
-    return (
-      v !== undefined &&
-      v.account === account &&
-      v.origin === this.#gw?.origin &&
-      v.presence === this.presence(account)
-    );
-  }
-
-  markVerified(account: string): void {
-    const origin = this.#gw?.origin;
+    if (v?.account === account && v.origin === origin && v.presence === this.presence(account)) {
+      return undefined;
+    }
+    const bound = this.boundSigner(account);
+    if (!bound) {
+      return fail("signerUnavailable");
+    }
+    try {
+      await bound.getPublicKey();
+    } catch (e) {
+      return classifyError(e);
+    }
     if (origin) {
       this.#verified = { account, origin, presence: this.presence(account) };
     }
+    return undefined;
   }
 
   touch(): void {
@@ -566,24 +595,21 @@ export class Manager implements NostrPush, Ctx, TapCtx {
               ? "pending"
               : null;
     }
-    const applied = a?.applied
-      ? {
-          categories: [...a.applied.categories],
-          dm: a.applied.dm,
-          id: a.applied.id,
-          status: a.applied.status,
-          expiresAt: a.applied.expiresAt,
-        }
-      : null;
+    // A copy without the relay sources (they stay internal).
+    const { relays: _r, ...applied } = structuredClone(a?.applied) ?? {};
     return {
       support: this.platform.support(),
       permission,
       account,
-      signer: typeof account === "string" ? this.presence(account) : "unknown",
+      signer: !this.#presenceSettled
+        ? "pending"
+        : typeof account === "string"
+          ? this.presence(account)
+          : "unknown",
       gateway: this.#gw ? structuredClone(this.#gw.info) : null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,
-      applied,
+      applied: a?.applied ? (applied as PushSettings) : null,
       attention,
       busy: this.#busy.at(-1) ?? null,
       lastOutcome: this.#lastOutcome,
@@ -639,7 +665,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   #alive(): void {
     if (this.#disposed) {
-      throw new Error("this nostr-push manager was disposed");
+      throw new Error("the manager was disposed");
     }
   }
 
@@ -651,20 +677,35 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     }
   }
 
-  async #op<T>(name: string, busy: Busy, fn: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  /**
+   * Runs an operation: busy flag, outcome, log. `sign`: it may sign, so it first waits
+   * (bounded) for the signer library to finish its start-up (design §4); `enable` does not
+   * (its permission prompt must follow the tap).
+   */
+  async #op<T>(
+    name: string,
+    busy: Busy,
+    fn: () => Promise<Outcome<T>>,
+    sign?: boolean,
+  ): Promise<Outcome<T>> {
     this.#alive();
     this.#busy.push(busy);
     this.#emit();
     let out: Outcome<T>;
     try {
-      out = await fn();
+      // The operation is for the account active when it was called (design §4): after a wait
+      // for the signer's start-up, another account (or a dispose) refuses it. Without a wait
+      // `fn` starts synchronously and captures the account itself.
+      const account = this.#account;
+      if (sign && !this.#presenceSettled) {
+        await this.#settlePresence();
+      }
+      out = account !== this.#account || this.#disposed ? fail("accountMismatch") : await fn();
     } catch (e) {
       out = classifyError(e);
     } finally {
-      const i = this.#busy.lastIndexOf(busy);
-      if (i >= 0) {
-        this.#busy.splice(i, 1);
-      }
+      // Its own entry (pushed above): the latest of its kind.
+      this.#busy.splice(this.#busy.lastIndexOf(busy), 1);
     }
     this.#lastOutcome = out.ok ? null : out;
     this.#log(name, out.ok ? "ok" : safeSummary(out));
@@ -672,9 +713,10 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return out;
   }
 
-  async setAccount(pubkey: string | null): Promise<void> {
+  async setAccount(pubkey?: string | null): Promise<void> {
     this.#alive();
-    const next = pubkey === null ? null : checkPubkey(pubkey);
+    // `undefined`: unknown again, as before the first call.
+    const next = pubkey == null ? pubkey : checkPubkey(pubkey);
     if (next === this.#account) {
       return;
     }
@@ -710,7 +752,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   setGateway(url: string, opts: { verifyAccount?: boolean } = {}): Promise<Outcome<GatewayInfo>> {
     this.#alive();
     if (typeof url !== "string") {
-      throw new TypeError("gateway must be a URL string");
+      throw new TypeError("gateway must be a string");
     }
     return this.#op("setGateway", "update", async () => {
       let origin: string;
@@ -731,7 +773,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       if (gatewayInUse(this.#records, gw.api)) {
         return life.gatewayInUseOutcome();
       }
-      this.#select(gw);
+      // Selected only once every step passed: a failure leaves the loaded gateway as it was.
       await this.#settlePresence();
       if (opts.verifyAccount) {
         const account = this.#account;
@@ -741,15 +783,10 @@ export class Manager implements NostrPush, Ctx, TapCtx {
         if (this.presence(account) === "none") {
           return fail("signerUnavailable", { detail: "readOnlySigner" });
         }
-        const bound = this.boundSigner(account);
-        if (!bound) {
-          return fail("signerUnavailable");
-        }
-        try {
-          await bound.getPublicKey();
-          this.markVerified(account);
-        } catch (e) {
-          return classifyError(e);
+        this.#verified = undefined;
+        const refused = await this.verifyAccount(account, gw.origin);
+        if (refused) {
+          return refused;
         }
       }
       try {
@@ -757,6 +794,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       } catch (e) {
         return fail("failed", { detail: "serviceWorker", cause: e });
       }
+      // Another tab may have enabled at another gateway during the waits above.
+      if (gatewayInUse(await this.records(), gw.api)) {
+        return life.gatewayInUseOutcome();
+      }
+      this.#select(gw);
       return ok(gw.info);
     });
   }
@@ -793,16 +835,14 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       const configured =
         this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
       const target = this.gatewayTarget();
-      if (configured && target && configured !== target) {
-        // The device gateway with live registrations wins over the configured one.
-        this.#lastOutcome = life.gatewayInUseOutcome();
-        this.#emit();
+      if (target && (await this.#loadVisibly(target)).ok) {
+        this.pushManager().catch(() => undefined);
       }
-      if (target) {
-        const gw = await this.loadGateway(target);
-        if (!("ok" in gw)) {
-          this.pushManager().catch(() => undefined);
-        }
+      if (configured && target && configured !== target) {
+        // The device gateway with live registrations wins over the configured one (a failed
+        // load of it is reported first).
+        this.#lastOutcome ??= life.gatewayInUseOutcome();
+        this.#emit();
       }
     } catch {
       // Upkeep below and later triggers retry.
@@ -838,10 +878,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
         flagged = await keep.upkeep(this).catch(() => [] as string[]);
       } while (this.#upkeepAgain && !this.#disposed);
     } finally {
-      const i = this.#busy.lastIndexOf("upkeep");
-      if (i >= 0) {
-        this.#busy.splice(i, 1);
-      }
+      // Its own entry (pushed above): the latest of its kind.
+      this.#busy.splice(this.#busy.lastIndexOf("upkeep"), 1);
       this.#upkeepRun = undefined;
       this.#emit();
     }
@@ -906,42 +944,29 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   #listen(): void {
     const p = this.platform;
-    const on = (
-      target:
-        | {
-            addEventListener(t: string, l: () => void): void;
-            removeEventListener(t: string, l: () => void): void;
-          }
-        | undefined,
-      type: string,
-      l: () => void,
-    ) => {
-      if (!target) {
+    /** Listens on `target` (any of the platform's event targets) until `dispose()`. */
+    const on = (target: unknown, type: string, l: (e: { data: unknown }) => void) => {
+      const t = target as EventTargetLike | undefined;
+      if (!t) {
         return;
       }
-      target.addEventListener(type, l);
-      this.#cleanups.push(() => target.removeEventListener(type, l));
+      t.addEventListener(type, l as () => void);
+      this.#cleanups.push(() => t.removeEventListener(type, l as () => void));
     };
-    if (this.#opts.listen?.serviceWorkerMessages !== false && p.serviceWorker) {
-      const sw = p.serviceWorker;
-      const l = (e: { data: unknown }) => {
+    const sw = p.serviceWorker;
+    if (this.#opts.listen?.serviceWorkerMessages !== false && sw) {
+      on(sw, "message", (e) => {
         void this.handleMessage(e.data).catch(() => false);
-      };
-      sw.addEventListener("message", l);
-      this.#cleanups.push(() => sw.removeEventListener("message", l));
+      });
       // Messages queued before this listener existed are delivered now.
       sw.startMessages?.();
     }
     const channel = this.#openChannel();
-    if (channel) {
-      const l = (e: { data: unknown }) => {
-        if ((e.data as { type?: unknown } | null)?.type === "state") {
-          this.#reloadQuietly();
-        }
-      };
-      channel.addEventListener("message", l);
-      this.#cleanups.push(() => channel.removeEventListener("message", l));
-    }
+    on(channel, "message", (e) => {
+      if ((e.data as { type?: unknown } | null)?.type === "state") {
+        this.#reloadQuietly();
+      }
+    });
     const doc = p.document;
     const onVisible = () => {
       if (doc?.visibilityState !== "visible") {
@@ -1037,15 +1062,23 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   whenAccount(account: string, ms: number): Promise<void> {
     return new Promise((resolve) => {
+      let grace: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
         clearTimeout(timer);
+        clearTimeout(grace);
         this.#accountWaiters.delete(check);
         resolve();
       };
       const check = () => {
-        if (this.#account === account || this.#disposed) {
+        const now = this.#account;
+        if (now === account || this.#disposed) {
           done();
+          return;
         }
+        // Another known account: done after a short grace (a switch in progress), unless the
+        // account changes again meanwhile. Unknown (`undefined`) or signed out: keep waiting.
+        clearTimeout(grace);
+        grace = typeof now === "string" ? setTimeout(done, OTHER_ACCOUNT_GRACE_MS) : undefined;
       };
       const timer = setTimeout(done, ms);
       this.#accountWaiters.add(check);
@@ -1063,6 +1096,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (this.#disposed) {
       return;
     }
+    // Log-safe: no ids, accounts, relays or content.
+    this.#log(
+      "tap",
+      `${click.source} ${click.type} ${click.failure ?? (click.target ? "target" : "none")}`,
+    );
     this.#clicks.push(click);
     if (this.#clicks.length > MAX_CLICKS) {
       this.#clicks.shift();
@@ -1178,15 +1216,20 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   setCategories(categories: PublicCategory[]): Promise<Outcome<PushSettings | null>> {
     this.#alive();
     const checked = checkCategories(categories);
-    return this.#op("setCategories", "update", () => life.edit(this, { categories: checked }));
+    return this.#op(
+      "setCategories",
+      "update",
+      () => life.edit(this, { categories: checked }),
+      true,
+    );
   }
 
   setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>> {
     this.#alive();
     if (dm !== false && (typeof dm !== "object" || dm === null)) {
-      throw new TypeError("setDm takes false or a token from createDmConsent()");
+      throw new TypeError("setDm takes false or createDmConsent()");
     }
-    return this.#op("setDm", "update", () => life.edit(this, { dm }));
+    return this.#op("setDm", "update", () => life.edit(this, { dm }), true);
   }
 
   createDmConsent(): DmConsent {
@@ -1203,19 +1246,19 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   updateLists(lists: NostrEvent[]): Promise<Outcome> {
     this.#alive();
     if (!Array.isArray(lists)) {
-      throw new TypeError("lists must be an array of events");
+      throw new TypeError("lists must be an array");
     }
     return this.#op("updateLists", "update", () => life.updateLists(this, lists));
   }
 
   refresh(opts: { interactive?: boolean } = {}): Promise<Outcome<PushSettings>> {
     this.#alive();
-    return this.#op("refresh", "refresh", () => life.refresh(this, opts.interactive ?? true));
+    return this.#op("refresh", "refresh", () => life.refresh(this, opts.interactive ?? true), true);
   }
 
   repair(): Promise<Outcome> {
     this.#alive();
-    return this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: true }));
+    return this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: true }), true);
   }
 
   sendTest(): Promise<Outcome> {
@@ -1230,7 +1273,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (typeof fn !== "function") {
       throw new TypeError("withClient takes a function");
     }
-    return this.#op("withClient", "update", () => life.withClient(this, fn));
+    return this.#op("withClient", "update", () => life.withClient(this, fn), true);
   }
 
   dispose(): void {
@@ -1262,33 +1305,35 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   }
 }
 
+type Words<S extends string> = S extends `${infer H} ${infer T}` ? H | Words<T> : S;
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+/** `S` if its words are exactly the members of `NostrPush` the facade forwards, else `never`. */
+type Complete<S extends string> =
+  Same<Words<S>, Exclude<keyof NostrPush, "state" | "getSnapshot" | "subscribe">> extends true
+    ? S
+    : never;
+type MethodNames =
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose";
+/**
+ * The methods of `NostrPush` the facade forwards (`state`, `getSnapshot`, `subscribe` aside);
+ * typecheck fails when one is missing or unknown.
+ */
+const METHODS = (
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose" satisfies Complete<MethodNames>
+).split(" ");
+
 /** What `createNostrPush` returns: the `NostrPush` API only (the manager's internals stay unreachable). */
 export const facade = (m: Manager): NostrPush => {
-  const api: NostrPush = {
+  const api: Record<string, unknown> = {
     get state() {
       return m.state;
     },
     getSnapshot: m.getSnapshot,
     subscribe: m.subscribe,
-    setAccount: (pubkey) => m.setAccount(pubkey),
-    setGateway: (url, opts) => m.setGateway(url, opts),
-    clearGateway: () => m.clearGateway(),
-    start: () => m.start(),
-    handleMessage: (data) => m.handleMessage(data),
-    enable: (input) => m.enable(input),
-    disable: (opts) => m.disable(opts),
-    setCategories: (categories) => m.setCategories(categories),
-    setDm: (dm) => m.setDm(dm),
-    createDmConsent: () => m.createDmConsent(),
-    updateLists: (lists) => m.updateLists(lists),
-    refresh: (opts) => m.refresh(opts),
-    repair: () => m.repair(),
-    sendTest: () => m.sendTest(),
-    on: (event, handler) => m.on(event, handler),
-    onNotificationClick: (handler) => m.onNotificationClick(handler),
-    handleColdTap: () => m.handleColdTap(),
-    withClient: (fn) => m.withClient(fn),
-    dispose: () => m.dispose(),
   };
-  return Object.freeze(api);
+  const methods = m as unknown as Record<string, (...a: unknown[]) => unknown>;
+  for (const k of METHODS) {
+    api[k] = (...args: unknown[]) => methods[k]?.(...args);
+  }
+  return Object.freeze(api) as unknown as NostrPush;
 };

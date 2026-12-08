@@ -39,6 +39,7 @@ export interface GatewayInfo {
   /**
    * Attached relays whose NIP-11 back-link was confirmed (`push_gateway` has this origin and the
    * gateway lists the relay). Empty until the check finished; failures mean not confirmed.
+   * Always empty with the app's `relays` (no check runs).
    */
   attachedRelays: string[];
 }
@@ -49,7 +50,10 @@ export type SignerPresenceState = "silent" | "interactive" | "none" | "unknown";
 export interface SignerPresence {
   /** `silent`: signs with no UI at all; `interactive`: may show UI; `none`: no or read-only signer. */
   state(account: string): SignerPresenceState;
-  /** Resolves once the signer library finished its start-up (awaited with a bound). */
+  /**
+   * Resolves once the signer library finished its start-up. Operations that may sign wait for
+   * it (at most 10 s) before they start; `enable` does not (`signerNotReady` until then).
+   */
   whenReady?(): Promise<void>;
   /** Called when `state` may have changed; returns the unsubscribe. */
   onChange?(cb: () => void): () => void;
@@ -61,8 +65,11 @@ export interface PushState {
   permission: "default" | "granted" | "denied" | "unsupported";
   /** `undefined`: not told yet (unknown); `null`: signed out. */
   account: string | null | undefined;
-  /** Signer presence for the active account. */
-  signer: SignerPresenceState;
+  /**
+   * Signer presence for the active account; `pending` until `presence.whenReady()` resolved
+   * (or its 10 s bound passed). The wait starts with `start()`, `setGateway` or an operation.
+   */
+  signer: SignerPresenceState | "pending";
   /** The device's gateway, once loaded. */
   gateway: GatewayInfo | null;
   /** For the active account: `loading` until the stored state is read and the account known. */
@@ -73,7 +80,8 @@ export interface PushState {
   applied: PushSettings | null;
   /** `repair`: call `repair()`; `pending`: a change the gateway has not accepted yet; `permission`: notifications blocked. */
   attention: null | "repair" | "pending" | "permission";
-  busy: null | "enable" | "disable" | "update" | "repair" | "upkeep" | "refresh";
+  /** What runs in this tab; `loadGateway`: `start()` (or a reload) fetches the gateway's metadata. */
+  busy: null | "enable" | "disable" | "update" | "repair" | "upkeep" | "refresh" | "loadGateway";
   /** Last non-ok outcome of this tab (cleared by the next ok). */
   lastOutcome: FailOutcome | null;
   /** Other accounts with live registrations on this device. */
@@ -188,11 +196,14 @@ export interface UpkeepOptions {
 /**
  * Relays the user approved for reading tapped events: the only relays a tapped event is
  * fetched from and accepted from. A function may wait for the app's settings (bounded by
- * `tapTimeouts.relays`).
+ * `tapTimeouts.relays`); `signal` aborts when that bound passes or the manager is disposed.
  */
 export type RelaySource =
   | readonly string[]
-  | ((account: string) => readonly string[] | Promise<readonly string[]>);
+  | ((
+      account: string,
+      opts: { signal: AbortSignal },
+    ) => readonly string[] | Promise<readonly string[]>);
 
 /**
  * A notification click (design §7). Only `verified` and `target` come from a checked event;
@@ -221,7 +232,10 @@ export interface NotificationClick {
 }
 
 export interface TapTimeouts {
-  /** Wait for the active account to be the notified one (ms, default 10000). */
+  /**
+   * Wait for the active account to be the notified one (ms, default 10000). While another known
+   * account is active the wait ends after 1 s (`otherAccount`) unless the account changes.
+   */
   account?: number;
   /** Wait for the approved relays (ms, default 8000). */
   relays?: number;
@@ -247,7 +261,8 @@ export interface NostrPushOptions {
   /** Public categories preselected on the first enable (filtered to the advertised ones). */
   defaultCategories?: PublicCategory[];
   /**
-   * Relays approved for tapped events. When given it is authoritative, even when it yields `[]`.
+   * Relays approved for tapped events. When given it is authoritative, even when it yields `[]`
+   * (the gateway's attached relays are then never checked or used).
    * Default: the account's NIP-65 read relays, its `extra` relays at the gateway and, when its
    * `attached` source is on, the gateway's confirmed attached relays.
    */
@@ -268,7 +283,10 @@ export interface NostrPushOptions {
    * verifier on a signed NIP-98 event (`signerUnavailable`, detail `verifierTimeout`).
    */
   signTimeoutMs?: number;
-  /** Operation name and a log-safe outcome summary only. */
+  /**
+   * Operation name and a log-safe outcome summary only; also one line per notification click
+   * (`"tap"`, `"warm event target"`: source, type, failure or `target` / `none`).
+   */
   log?: (op: string, summary: string) => void;
   platform?: Partial<PlatformSeams>;
 }
@@ -284,9 +302,16 @@ export interface NostrPush {
   /** Svelte store contract: calls `listener` at once, returns the unsubscribe. */
   subscribe(listener: (state: PushState) => void): () => void;
 
-  /** Hex pubkey of the logged-in account, or `null` when signed out (registrations are kept). */
-  setAccount(pubkey: string | null): Promise<void>;
-  /** Load a gateway (the "Load" button); `verifyAccount` checks the signer is the active account. */
+  /**
+   * Lowercase hex pubkey of the logged-in account (anything else throws `TypeError`), `null`
+   * when signed out (registrations are kept), `undefined` when not known (yet, or again): the
+   * state is `loading` and taps wait for their account, as before the first call.
+   */
+  setAccount(pubkey?: string | null): Promise<void>;
+  /**
+   * Load a gateway (the "Load" button); `verifyAccount` checks the signer is the active account.
+   * The gateway becomes `state.gateway` only when the whole call succeeds.
+   */
   setGateway(url: string, opts?: { verifyAccount?: boolean }): Promise<Outcome<GatewayInfo>>;
   /** Forget a loaded gateway no account uses. */
   clearGateway(): void;

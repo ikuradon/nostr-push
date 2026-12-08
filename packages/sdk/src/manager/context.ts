@@ -63,9 +63,11 @@ export interface Ctx {
   opSigner(account: string): Nip07Signer | undefined;
   presence(account: string): SignerPresenceState;
   presenceSettled(): boolean;
-  /** Whether `getPublicKey` was verified for `account` at the loaded gateway and this presence. */
-  verified(account: string): boolean;
-  markVerified(account: string): void;
+  /**
+   * Bound `getPublicKey` must answer `account` (may open login UI): checked once per gateway
+   * `origin` (default: the loaded one) and presence. A failure is an outcome.
+   */
+  verifyAccount(account: string, origin?: string): Promise<FailOutcome | undefined>;
   /** Re-reads live facts (permission) into the snapshot. */
   touch(): void;
 }

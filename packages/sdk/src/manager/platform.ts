@@ -59,7 +59,7 @@ const DEFAULTS: { [K in keyof PlatformSeams]: () => PlatformSeams[K] } = {
   fetch: () => (input, init) => {
     const f = g().fetch;
     if (!f) {
-      return Promise.reject(new TypeError("fetch is not available"));
+      return Promise.reject(new TypeError("no fetch"));
     }
     return f(input, init);
   },

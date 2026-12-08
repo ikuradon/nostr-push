@@ -132,9 +132,15 @@ describe("bootstrap from L1 records", () => {
     await t.push.start();
     await t.push.setAccount(signer.pubkey);
     expect(t.push.state.status).toBe("on");
-    expect(t.push.state.desired).toEqual({ categories: ["reply"], dm: true });
+    // DM is not taken over as consented: shown as a pending change against the record (F12).
+    expect(t.push.state.desired).toEqual({ categories: ["reply"], dm: false });
+    expect(t.push.state.applied).toMatchObject({
+      id: settings.id,
+      categories: ["reply"],
+      dm: true,
+    });
     expect(t.push.state.gateway?.origin).toBe(gateway.origin);
-    expect(t.push.state.attention).toBeNull();
+    expect(t.push.state.attention).toBe("pending");
     // Bootstrapped once; the routing record was kept as it is.
     expect((await store.listRecords()).map((r) => r.sub)).toEqual([settings.id]);
   });

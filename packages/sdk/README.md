@@ -143,10 +143,10 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   `withClient`) first wait for `presence.whenReady()` (at most 10 s). An account change
   meanwhile refuses them with `accountMismatch`; a disable of the account meanwhile (in this
   tab, including a `disable()` called in the same tick, or one this tab saw from another tab,
-  also when that tab turned it on again) with `cancelled`; nothing is sent either way. A tab
-  that has not loaded the stored state yet (no `start()` or earlier operation) has nothing to
-  compare with: its `repair` and `withClient` then run on a registration another tab re-created
-  meanwhile. `setGateway` waits too; with `verifyAccount` it checks the account active after
+  also when that tab turned it on again) with `cancelled`; nothing is sent either way. Call
+  `start()` first: without it the tab does not see other tabs' changes, and its `repair` and
+  `withClient` (before any state was loaded, also `setCategories`, `setDm` and `refresh`) run
+  on a registration another tab re-created meanwhile. `setGateway` waits too; with `verifyAccount` it checks the account active after
   the wait. `enable` does not wait (its prompt must follow the tap) and answers
   `needsUserGesture` with detail `signerNotReady` until it resolved.
 - **nostr-login**: `presence: trackNostrLogin()` from `@nostr-push/sdk/nostr-login` (imports
@@ -332,7 +332,7 @@ export const problem = (o: Outcome<unknown>): string | null => {
       return "Log in with a signing method first.";
     case "accountMismatch":
     case "cancelled":
-      return "The account or the settings changed meanwhile; nothing was sent.";
+      return "The account or the settings changed meanwhile. Check them and try again.";
     case "needsRepair":
       return "Notifications need a repair.";
     case "retryLater":
@@ -749,7 +749,13 @@ export const loadPush = (): Promise<NostrPush> => {
       forward(data);
     }
     return created;
-  })();
+  })().catch((e: unknown) => {
+    // A failed load (for example the chunk could not be fetched): the next call tries again.
+    push?.dispose();
+    push = undefined;
+    loading = undefined;
+    throw e;
+  });
   return loading;
 };
 

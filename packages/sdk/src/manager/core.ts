@@ -109,14 +109,11 @@ const checkPubkey = (pubkey: unknown): string => {
   return pubkey;
 };
 
-const sameState = (a: PushState, b: PushState): boolean => {
-  for (const k of Object.keys(a) as (keyof PushState)[]) {
-    if (k === "lastOutcome" ? a[k] !== b[k] : JSON.stringify(a[k]) !== JSON.stringify(b[k])) {
-      return false;
-    }
-  }
-  return true;
-};
+/** `lastOutcome` by identity (its `cause` may not serialise), the rest by value. */
+const sameState = (
+  { lastOutcome: x, ...a }: PushState,
+  { lastOutcome: y, ...b }: PushState,
+): boolean => x === y && JSON.stringify(a) === JSON.stringify(b);
 
 type Busy = NonNullable<PushState["busy"]>;
 
@@ -289,17 +286,15 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   }
 
   async #write(fn: (s: ManagerState) => ManagerState | undefined): Promise<boolean> {
-    const update = this.store().updateValue?.bind(this.store());
-    if (!update) {
-      throw new TypeError("the manager needs a RecordStore with updateValue");
-    }
     if (!this.#persisted) {
       // Never the first value under the key: bootstrap from the routing records first.
       await this.read();
     }
-    // `fn` gets a fresh copy (it may change it in place).
-    const res = await update<ManagerState>(STATE_KEY, (cur) =>
-      fn(normalize(cur ?? this.#persisted)),
+    // `fn` gets a fresh copy (it may change it in place). The constructor checked that the
+    // store has `updateValue` (the default one has).
+    const res = await (this.store() as Required<RecordStore>).updateValue<ManagerState>(
+      STATE_KEY,
+      (cur) => fn(normalize(cur ?? this.#persisted)),
     );
     this.#persisted = normalize(res.value);
     if (res.written) {
@@ -515,12 +510,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       return undefined;
     }
     return {
+      ...bound,
       getPublicKey: async () => {
         this.#active(account);
         return account;
       },
-      signEvent: (t) => bound.signEvent(t),
-      ...(bound.nip44 ? { nip44: bound.nip44 } : {}),
     };
   }
 
@@ -590,15 +584,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
               ? "pending"
               : null;
     }
-    const applied = a?.applied
-      ? {
-          categories: [...a.applied.categories],
-          dm: a.applied.dm,
-          id: a.applied.id,
-          status: a.applied.status,
-          expiresAt: a.applied.expiresAt,
-        }
-      : null;
+    // A copy without the relay sources (they stay internal).
+    const { relays: _r, ...applied } = structuredClone(a?.applied) ?? {};
     return {
       support: this.platform.support(),
       permission,
@@ -607,7 +594,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       gateway: this.#gw ? structuredClone(this.#gw.info) : null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,
-      applied,
+      applied: a?.applied ? (applied as PushSettings) : null,
       attention,
       busy: this.#busy.at(-1) ?? null,
       lastOutcome: this.#lastOutcome,
@@ -698,10 +685,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     } catch (e) {
       out = classifyError(e);
     } finally {
-      const i = this.#busy.lastIndexOf(busy);
-      if (i >= 0) {
-        this.#busy.splice(i, 1);
-      }
+      // Its own entry (pushed above): the latest of its kind.
+      this.#busy.splice(this.#busy.lastIndexOf(busy), 1);
     }
     this.#lastOutcome = out.ok ? null : out;
     this.#log(name, out.ok ? "ok" : safeSummary(out));
@@ -871,10 +856,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
         flagged = await keep.upkeep(this).catch(() => [] as string[]);
       } while (this.#upkeepAgain && !this.#disposed);
     } finally {
-      const i = this.#busy.lastIndexOf("upkeep");
-      if (i >= 0) {
-        this.#busy.splice(i, 1);
-      }
+      // Its own entry (pushed above): the latest of its kind.
+      this.#busy.splice(this.#busy.lastIndexOf("upkeep"), 1);
       this.#upkeepRun = undefined;
       this.#emit();
     }

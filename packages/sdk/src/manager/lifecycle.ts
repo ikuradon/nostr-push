@@ -196,13 +196,6 @@ export const dropCreated = async (ctx: Ctx, client: NostrPushClient, id: string)
   }
 };
 
-const enableEdit = (
-  input: EnableInput,
-): { categories?: PublicCategory[]; dm?: false | DmConsent } => ({
-  ...(input.categories !== undefined ? { categories: input.categories } : {}),
-  ...(input.dm !== undefined ? { dm: input.dm } : {}),
-});
-
 /** The fields an edit touches. */
 const fieldsOf = (change: { categories?: unknown; dm?: unknown }): (keyof ManagedSettings)[] => [
   ...(change.categories !== undefined ? (["categories"] as const) : []),
@@ -368,7 +361,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       }
       return out;
     }
-    const explicit = fieldsOf(enableEdit(input));
+    const explicit = fieldsOf(input);
     const adopted = await adoptCreate(client, result, wire.desired, explicit, loaded, consent);
     const committed = await ctx.commit(
       account,
@@ -524,10 +517,9 @@ const alreadyOn = async (
 ): Promise<Outcome<PushSettings>> => {
   const client = ctx.client(signer, gw, account);
   // Explicit input first: it is recorded (desired + pending (a)) before anything can fail.
-  const change = enableEdit(input);
   let edited: Outcome<PushSettings | null> | undefined;
-  if (fieldsOf(change).length > 0) {
-    edited = await applyEdit(ctx, account, epoch, s, change);
+  if (fieldsOf(input).length > 0) {
+    edited = await applyEdit(ctx, account, epoch, s, input);
     if (!edited.ok) {
       return edited;
     }

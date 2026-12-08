@@ -107,10 +107,12 @@ describe("gate G3: the account changes while a NIP-98 request is prepared", () =
     // An unbound signer: only the dispatch check stands between it and the gateway.
     const client = t.manager.client(fakeSigner({ secretKey: TEST_SECRET_KEYS.recipient }), gw, ME);
     expect(await client.list()).toHaveLength(1);
-    const before = gateway.seen.length;
+    // Requests other than metadata reads (the upkeep of the account change reads it).
+    const requests = () => gateway.seen.filter((s) => s.path !== "/.well-known/nostr-push.json");
+    const before = requests().length;
     void t.push.setAccount(OTHER);
     await expect(client.list()).rejects.toBeInstanceOf(SignerMismatchError);
-    expect(gateway.seen.length).toBe(before);
+    expect(requests()).toHaveLength(before);
     t.push.dispose();
   });
 });

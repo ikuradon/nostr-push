@@ -560,6 +560,7 @@ describe("review r1 m2: setGateway re-checks the device's gateway before it sele
     await idle(tab.push);
     expect(slow.push.state.gateway?.origin).not.toBe(other.origin);
     expect(await stored(tab, me)).toEqual(before);
-    expect(other.seen).toEqual([]);
+    // Only its metadata was read.
+    expect(other.seen.filter((s) => s.path !== "/.well-known/nostr-push.json")).toEqual([]);
   });
 });

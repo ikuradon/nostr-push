@@ -837,8 +837,10 @@ import { test } from "node:test";
 for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) test(c.name, c.run);
 ```
 
-- **Fakes**: `createFakeGateway({ metadata, maxSubscriptions })` (`failNext`, `hold`, `setGone`,
-  `expire`, the `seen` log), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
+- **Fakes**: `createFakeGateway({ metadata, maxSubscriptions })` (`failNext` for one request,
+  `down = true` for an outage: every request fails as a network error until set back, so the
+  retry of the upkeep right after a failed load at `start()` fails too; `hold`, `setGone`,
+  `expire`, the `seen` log, metadata reads included), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
   `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
   `fakePushManager()`, `fakeNotification(permission)`, `fakeServiceWorker()` (`postClick`,
   `postEndpointChanged`, `postSync`), `fakeLocks()`, `fakeBroadcastChannel()`, `FakeClock`.

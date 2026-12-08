@@ -199,10 +199,12 @@ describe("upkeep: browser subscription (step 4)", () => {
   it("permission revoked: attention permission, no subscribe, no gateway call", async () => {
     const t = await on();
     t.notification.permission = "denied";
-    const seen = t.gateway.seen.length;
+    // No registration request (a metadata read is not one).
+    const calls = () => t.gateway.seen.filter((s) => s.path !== "/.well-known/nostr-push.json");
+    const seen = calls().length;
     t.clock.advance(2 * DAY_MS);
     await promptFree(t, () => upkeep(t));
-    expect(t.gateway.seen.length).toBe(seen);
+    expect(calls()).toHaveLength(seen);
     expect(t.push.state.attention).toBe("permission");
     expect(t.push.state.permission).toBe("denied");
     // The permission change event re-evaluates the state.

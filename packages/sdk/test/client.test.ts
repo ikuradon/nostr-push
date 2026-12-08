@@ -57,7 +57,7 @@ describe("create", () => {
     const pending = await store.getValue<{ createId: string }>(
       pendingCreateKey(API, TEST_PUBKEYS.alice, endpoint),
     );
-    const sent = (gw.seen[0]?.body as { create_id?: string } | undefined)?.create_id;
+    const sent = (gw.bodies("POST")[0] as { create_id?: string } | undefined)?.create_id;
     expect(pending?.createId).toBe(sent);
 
     const r = await client.create(input());

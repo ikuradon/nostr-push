@@ -242,7 +242,8 @@ export interface NotificationClick {
 export interface TapTimeouts {
   /**
    * Wait for the active account to be the notified one (ms, default 10000). While another known
-   * account is active the wait ends after 1 s (`otherAccount`) unless the account changes.
+   * account is active the wait ends after 1 s (`otherAccount`) unless the account changes; while
+   * signed out (`null`) it lasts the whole time: pass less if `null` is final in your app.
    */
   account?: number;
   /** Wait for the approved relays (ms, default 8000). */

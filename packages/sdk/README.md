@@ -717,6 +717,22 @@ listener in the first bundle, before `DOMContentLoaded`, and call `startMessages
 it: the browser queues the worker's messages only until `DOMContentLoaded` or
 `startMessages()`, so a listener added later loses those that came before.
 
+SvelteKit loads the app's code with a dynamic `import()` from an inline script, so its earliest
+app code, `src/hooks.client.ts`, may run after `DOMContentLoaded`: import `lazy.ts` there (not
+in a layout, which runs later still). A message the worker posts in the gap before it runs is
+lost; to close it, buffer messages in an inline `<script>` in `app.html` and hand them to
+`lazy.ts`. A notification tap that opens the page is not such a message: the fragment
+(`#nostr-push-tap=…`) is read whenever the code runs.
+
+`start()` is called but not awaited before messages are forwarded: it resolves only after the
+upkeep, which takes the `nostr-push` lock (another tab may hold it, for example while a signer
+prompt is open) and may wait on the network. A click needs none of that: with the app's
+`relays` it needs no gateway at all, and the default relay source waits for the gateway load
+`start()` began. Clicks reach the router only once it can navigate (`routerReady`): the
+manager keeps clicks that resolve before any handler exists (at most 32) and delivers them to
+the first one, so a test, wake or DM click, which needs no fetch and resolves at once, does not
+reach a router that is not ready yet.
+
 ```ts
 // file: lazy.ts
 import type { NostrPush } from "@nostr-push/sdk/manager";
@@ -726,6 +742,8 @@ import { isNostrPushMessage } from "@nostr-push/sw/messages";
 let account: string | null | undefined;
 let push: NostrPush | undefined;
 let loading: Promise<NostrPush> | undefined;
+// The router's navigate, once it can navigate.
+let go: ((path: string) => void) | undefined;
 
 // Until the manager runs, messages wait here; the first one loads it.
 const early: unknown[] = [];
@@ -740,6 +758,22 @@ navigator.serviceWorker.addEventListener("message", (e) => {
 });
 navigator.serviceWorker.startMessages();
 
+/** Clicks go to the router only once both exist; earlier ones wait in the manager. */
+const routeClicks = (): void => {
+  const navigate = go;
+  if (push && navigate) {
+    push.onNotificationClick((click) => {
+      navigate(click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications");
+    });
+  }
+};
+
+/** Once, when the router can navigate (SvelteKit: `routerReady(goto)` in the root layout's `onMount`). */
+export const routerReady = (navigate: (path: string) => void): void => {
+  go = navigate;
+  routeClicks();
+};
+
 /** One manager per page: every caller gets the same one. */
 export const loadPush = (): Promise<NostrPush> => {
   loading ??= (async () => {
@@ -748,12 +782,11 @@ export const loadPush = (): Promise<NostrPush> => {
       gateway: "https://push.example.com",
       listen: { serviceWorkerMessages: false },
     });
-    created.onNotificationClick((click) => {
-      location.assign(click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications");
-    });
     push = created;
+    routeClicks();
     void created.setAccount(account); // a tap waits for its account
-    await created.start(); // before handleMessage: a click needs the loaded gateway
+    // Not awaited (see above); called before handleMessage, so a click waits for its gateway load.
+    void created.start();
     forward = (data) => void created.handleMessage(data);
     for (const data of early.splice(0)) {
       forward(data);
@@ -782,8 +815,9 @@ if (new URLSearchParams(location.hash.slice(1)).has("nostr-push-tap")) {
 ```
 
 `@nostr-push/sw/messages` and `@nostr-push/sdk/nostr-login` import nothing else, so both fit in
-the app's first bundle. A router that must be ready before a cold tap is handled sets
-`listen: { coldTap: false }` too and calls `push.handleColdTap()` after `start()`.
+the app's first bundle. A router that must also handle the cold-tap fragment itself (its own
+URL clean-up) sets `listen: { coldTap: false }` too and calls `push.handleColdTap()` once it is
+ready, after `start()` was called.
 
 ### iOS
 

@@ -328,8 +328,9 @@ export interface NostrPush {
   start(): Promise<void>;
   /**
    * Forward a Service Worker message (with `listen.serviceWorkerMessages: false`); `true` if it
-   * was nostr-push's. Call after `start()`: before it no gateway is loaded, and a click's
-   * default relay sources have no lookup relays (`noRelays`).
+   * was nostr-push's. Call after `start()` was called (it need not have resolved: a click waits
+   * for the gateway load it began): before it no gateway is loaded, and a click's default relay
+   * sources have no lookup relays (`noRelays`).
    */
   handleMessage(data: unknown): Promise<boolean>;
   /**

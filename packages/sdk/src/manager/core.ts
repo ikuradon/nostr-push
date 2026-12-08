@@ -416,7 +416,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (!this.#pm) {
       const sw = this.platform.serviceWorker;
       if (!sw) {
-        return Promise.reject(new Error("no service worker container"));
+        return Promise.reject(new Error("no service worker"));
       }
       const pm = withTimeout(sw.ready, SW_READY_TIMEOUT_MS, "service worker ready").then(
         (r) => r.pushManager,
@@ -793,6 +793,10 @@ export class Manager implements NostrPush, Ctx, TapCtx {
         await this.pushManager();
       } catch (e) {
         return fail("failed", { detail: "serviceWorker", cause: e });
+      }
+      // Another tab may have enabled at another gateway during the waits above.
+      if (gatewayInUse(await this.records(), gw.api)) {
+        return life.gatewayInUseOutcome();
       }
       this.#select(gw);
       return ok(gw.info);

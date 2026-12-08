@@ -466,3 +466,44 @@ describe("review r1 M1: a signing operation stays with the account it was called
     expect((await saved(first, b.pubkey))?.desired?.categories).toEqual(["reply"]);
   });
 });
+
+describe("review r1 m2: setGateway re-checks the device's gateway before it selects", () => {
+  it("another tab enabled at the device's gateway meanwhile: gatewayInUse, DM untouched", async () => {
+    const base = createTestPush();
+    const { other, fetch } = twoGateways(base);
+    // Nothing loaded, and a signer library still starting: setGateway passes its first
+    // gatewayInUse check, then waits.
+    const slow = createTestPush({
+      gateway: base.gateway,
+      configuredGateway: null,
+      options: {
+        platform: { fetch },
+        presence: {
+          state: () => "silent",
+          whenReady: () => new Promise<void>((r) => setTimeout(r, 100)),
+        },
+      },
+    });
+    const tab = tabOf(slow, { platform: { fetch } });
+    const me = slow.signer.pubkey;
+    await slow.push.setAccount(me);
+    const pending = slow.push.setGateway(other.origin);
+    await new Promise((r) => setTimeout(r, 20));
+    await tab.push.start();
+    await tab.push.setAccount(me);
+    expect(
+      (await tab.push.enable({ categories: ["reply"], dm: tab.push.createDmConsent() })).ok,
+    ).toBe(true);
+    await idle(tab.push);
+    const before = await stored(tab, me);
+    expect(before?.dmConsent).toBeDefined();
+    expect(before?.desired?.dm).toBe(true);
+
+    expect(await pending).toMatchObject({ ok: false, reason: "refused", detail: "gatewayInUse" });
+    await idle(slow.push);
+    await idle(tab.push);
+    expect(slow.push.state.gateway?.origin).not.toBe(other.origin);
+    expect(await stored(tab, me)).toEqual(before);
+    expect(other.seen).toEqual([]);
+  });
+});

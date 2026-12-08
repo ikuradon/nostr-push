@@ -172,7 +172,7 @@ if (!result.ok) showError(result.reason, result.action);
   `"dm"` in `categories`, a store without `updateValue`, use after `dispose()`). `enable`,
   `disable`, `setCategories`, `setDm`, `refresh`, `repair`, `sendTest`, `updateLists`,
   `setGateway` (the "Load" button; `refused`/`gatewayInUse` while another gateway has live
-  registrations; it becomes `state.gateway` only when the whole call succeeds; the same origin
+  registrations, checked again right before it selects; it becomes `state.gateway` only when the whole call succeeds; the same origin
   again reloads its metadata, also while registrations exist) and `withClient(fn)` (the bound `NostrPushClient` under the lock; once the
   account changes, every request of that client is refused, bearer ones included).
 - **Turning off** is always `disable()`. Do not delete the current subscription through

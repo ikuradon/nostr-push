@@ -74,6 +74,10 @@ export const fail = (
   extra: Partial<Omit<FailOutcome, "ok" | "reason">> = {},
 ): FailOutcome => ({ ok: false, reason, action: DEFAULT_ACTIONS[reason], ...extra });
 
+/** The origin does not serve nostr-push gateway metadata. */
+export const notAGateway = (cause: unknown): FailOutcome =>
+  fail("refused", { detail: "notAGateway", cause });
+
 const isErrorCode = (code: unknown): code is string =>
   (ERROR_CODES as readonly unknown[]).includes(code);
 
@@ -127,7 +131,8 @@ const nameOf = (e: unknown): unknown =>
  */
 export const classifyError = (e: unknown): FailOutcome => {
   if (e instanceof UnsupportedGatewayError) {
-    return fail("gatewayUnsupported", { cause: e });
+    // No `version`: the answer was not gateway metadata (a website, a typo).
+    return e.version === undefined ? notAGateway(e) : fail("gatewayUnsupported", { cause: e });
   }
   if (e instanceof SignerMismatchError) {
     return fail("accountMismatch", { cause: e });
@@ -174,6 +179,7 @@ export const OUTCOME_DETAILS = [
   "notEnabled",
   "noGateway",
   "invalidGateway",
+  "notAGateway",
   // signer
   "readOnlySigner",
   "notSilent",

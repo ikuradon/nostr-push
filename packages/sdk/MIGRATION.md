@@ -132,6 +132,11 @@ Managed API behaviour an app can observe after upgrading from the preview:
   consented, so ask again.
 - `setGateway` selects the gateway only when the whole call succeeds; before, a failed account
   check or Service Worker wait left the new gateway selected.
+- An origin that serves no gateway metadata (`404`, a web page, JSON without a `version`) is
+  `refused` with detail `notAGateway` (action `none`) in `setGateway` and the load at `start()`;
+  before, a `404` was `needsRepair` (action `repair`) and a page `gatewayUnsupported`. The same
+  `classifyError` change applies to low-level code: an `UnsupportedGatewayError` without a
+  `version` is `notAGateway`.
 
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and

@@ -1,5 +1,6 @@
 /** The manager: state, persistence, account, gateway, listeners (design §3–§5). */
 import {
+  type GatewayMetadata,
   gatewayOrigin,
   isLowerHex,
   type Nip07Signer,
@@ -20,6 +21,7 @@ import {
   classifyError,
   type FailOutcome,
   fail,
+  notAGateway,
   type Outcome,
   ok,
   safeSummary,
@@ -333,10 +335,15 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       signer: neverSigner(""),
       fetch: this.platform.fetch,
     });
+    let meta: GatewayMetadata | undefined;
     try {
-      return loadedGateway(loader.origin, await loader.metadata(true));
+      meta = await loader.metadata(true);
+      return loadedGateway(loader.origin, meta);
     } catch (e) {
-      return classifyError(e);
+      const o = classifyError(e);
+      // No metadata there (404), or metadata that cannot be read: not a nostr-push gateway
+      // (never `needsRepair`: no registration is wrong). Network errors and 5xx stay `retryLater`.
+      return meta || o.gateway?.status === 404 ? notAGateway(e) : o;
     }
   }
 

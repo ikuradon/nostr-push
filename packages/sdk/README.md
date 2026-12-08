@@ -103,8 +103,10 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 - `setGateway(url, { verifyAccount })` is the "Load" button: `refused`/`gatewayInUse` while
   another gateway has live registrations (checked again right before it selects); it becomes
   `state.gateway` only when the whole call succeeds; the same origin again reloads its
-  metadata, also while registrations exist. `clearGateway()` forgets a loaded gateway no
-  account uses.
+  metadata, also while registrations exist. An origin that serves no nostr-push metadata (a
+  `404`, a web page, JSON without a `version`; a typo or a website) is `refused` with detail
+  `notAGateway` (action `none`: check the URL), never `needsRepair`; a network error or a `5xx`
+  is `retryLater`. `clearGateway()` forgets a loaded gateway no account uses.
 - `withClient(fn)` runs `fn` with the bound `NostrPushClient` under the lock; once the account
   changes, every request of that client is refused, bearer ones included. Do not call another
   manager operation inside it (it waits for the same lock).
@@ -985,6 +987,8 @@ copy of the curve code. The SDK still recomputes the id and does every other che
   `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
   such as `refused gateway 429 limit` (a `detail` is printed only when it is one of the SDK's
   own codes, `OUTCOME_DETAILS`); do not log `cause`. A plain `TypeError` counts as a
-  network failure because `fetch` throws one.
+  network failure because `fetch` throws one. An `UnsupportedGatewayError` with a `version` is
+  `gatewayUnsupported`; without one (the answer was not gateway metadata) it is `refused`,
+  detail `notAGateway`.
 - `RecordStore.updateValue?(key, fn)` is an atomic read-modify-write of a stored value, with a
   synchronous `fn` (`undefined` writes nothing). The shipped stores implement it.

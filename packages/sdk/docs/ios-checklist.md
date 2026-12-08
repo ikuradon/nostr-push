@@ -3,9 +3,11 @@
 Automated tests cannot cover this: a real iPhone or iPad decides when the permission prompt
 may appear. Run it once per release that changes `enable()`, and on a new major iOS version.
 
-Needs: an iPhone or iPad on iOS 16.4 or later, an app build with the managed API (for example
-one of the README recipes) served over HTTPS, a gateway it can reach, and a signer that can
-log in on the device.
+Needs: an iPhone or iPad on iOS 16.4 or later; an app build with the managed API (for example
+one of the README recipes) served over HTTPS with a web app manifest (`"display":
+"standalone"`, otherwise iOS opens it as a Safari page without Web Push) and the Service Worker
+that installs `@nostr-push/sw` registered; a gateway it can reach; and a signer that can log in
+on the device.
 
 ## Steps
 
@@ -18,11 +20,12 @@ log in on the device.
    nothing awaited before it.
    - Expected: the system permission prompt appears right after the tap. Allow.
    - Expected: the page shows on (`status: "on"`), no error.
-5. Lock the device. From another account, reply to or mention the logged-in account.
+5. Close the app: swipe it away in the app switcher, so the next tap starts it cold. Lock the
+   device. From another account, reply to or mention the logged-in account.
    - Expected: a notification arrives with the right title.
 6. Tap the notification.
-   - Expected: the app opens on that note (cold tap), or on the generic notifications page if
-     the note cannot be fetched from the approved relays.
+   - Expected: the app starts and opens on that note (cold tap), or on the generic
+     notifications page if the note cannot be fetched from the approved relays.
 7. With the app open in the foreground, send another mention and tap its notification.
    - Expected: the app moves to that note (warm tap).
 8. Turn off, then turn on again with one tap.

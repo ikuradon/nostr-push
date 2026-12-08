@@ -29,3 +29,19 @@ jobs:
         run: pnpm build
       - name: Size
         run: pnpm size
+
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        run: pnpm --filter @nostr-push/smoke exec playwright install --with-deps chromium
+      - name: Smoke (headless Chromium, reference gateway on loopback)
+        run: pnpm smoke

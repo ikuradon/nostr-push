@@ -1,0 +1,20 @@
+{
+  "name": "@nostr-push/smoke",
+  "version": "0.0.0",
+  "description": "Headless-browser smoke of the managed API against the reference gateway (not published)",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "smoke": "node --conditions=@nostr-push/source run.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@nostr-push/gateway": "workspace:*",
+    "@nostr-push/protocol": "workspace:*",
+    "@nostr-push/sdk": "workspace:*",
+    "@nostr-push/sw": "workspace:*",
+    "esbuild": "^0.28.2",
+    "playwright": "1.65.2"
+  }
+}

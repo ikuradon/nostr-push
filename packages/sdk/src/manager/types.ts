@@ -291,7 +291,10 @@ export interface NostrPush {
 
   /** Hex pubkey of the logged-in account, or `null` when signed out (registrations are kept). */
   setAccount(pubkey: string | null): Promise<void>;
-  /** Load a gateway (the "Load" button); `verifyAccount` checks the signer is the active account. */
+  /**
+   * Load a gateway (the "Load" button); `verifyAccount` checks the signer is the active account.
+   * The gateway becomes `state.gateway` only when the whole call succeeds.
+   */
   setGateway(url: string, opts?: { verifyAccount?: boolean }): Promise<Outcome<GatewayInfo>>;
   /** Forget a loaded gateway no account uses. */
   clearGateway(): void;

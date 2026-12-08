@@ -768,7 +768,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       if (gatewayInUse(this.#records, gw.api)) {
         return life.gatewayInUseOutcome();
       }
-      this.#select(gw);
+      // Selected only once every step passed: a failure leaves the loaded gateway as it was.
       await this.#settlePresence();
       if (opts.verifyAccount) {
         const account = this.#account;
@@ -779,7 +779,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
           return fail("signerUnavailable", { detail: "readOnlySigner" });
         }
         this.#verified = undefined;
-        const refused = await this.verifyAccount(account);
+        const refused = await this.verifyAccount(account, gw.origin);
         if (refused) {
           return refused;
         }
@@ -789,6 +789,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       } catch (e) {
         return fail("failed", { detail: "serviceWorker", cause: e });
       }
+      this.#select(gw);
       return ok(gw.info);
     });
   }

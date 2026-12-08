@@ -150,3 +150,30 @@ describe("B2: DM consent is bound to its gateway", () => {
     expect((await stored(tab, me))?.dmConsent).toBeUndefined();
   });
 });
+
+describe("F13: setGateway selects only when the whole call succeeds", () => {
+  it("a failed verifyAccount leaves the loaded gateway as it was", async () => {
+    const base = createTestPush();
+    const { other, fetch } = twoGateways(base);
+    const t = await ready({ gateway: base.gateway, options: { platform: { fetch } } });
+    expect((await t.push.setGateway(t.gateway.origin)).ok).toBe(true);
+    // The signer is not the active account: the check fails.
+    await t.push.setAccount("ab".repeat(32));
+    expect(
+      await t.push.setGateway(`${other.origin}/some/path`, { verifyAccount: true }),
+    ).toMatchObject({ ok: false, reason: "accountMismatch" });
+    expect(t.push.state.gateway?.origin).toBe(t.gateway.origin);
+    await t.push.setAccount(t.signer.pubkey);
+    expect(
+      await t.push.setGateway(`${other.origin}/some/path`, { verifyAccount: true }),
+    ).toMatchObject({ ok: true, value: { origin: other.origin } });
+    expect(t.push.state.gateway?.origin).toBe(other.origin);
+  });
+
+  it("nothing loaded before: a failure leaves state.gateway null", async () => {
+    const t = createTestPush({ configuredGateway: null });
+    await t.push.setAccount("ab".repeat(32));
+    expect((await t.push.setGateway(t.gateway.origin, { verifyAccount: true })).ok).toBe(false);
+    expect(t.push.state.gateway).toBeNull();
+  });
+});

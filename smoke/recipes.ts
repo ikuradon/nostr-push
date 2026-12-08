@@ -7,8 +7,10 @@
  *
  * What it holds the recipes to: a checkbox shows the state, not the click (Cancel, a failed
  * `setDm` or `setCategories` leave it as it was); the boxes are disabled while `on` with
- * unknown settings, with "Load settings" offered; a DM registration taken over from earlier
- * code asks for consent again instead of offering only "Repair".
+ * unknown settings, with "Load settings" offered; when the push server still sends DM but the
+ * choice is off (taken over from earlier code, or a failed turn-off), the page says so and
+ * offers Keep (through the statements) or Turn off instead of only "Repair", and not while an
+ * operation runs (every turn-off of DM passes through that state).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -276,7 +278,7 @@ const checks: Record<string, (page: Page) => Promise<void>> = {
     await click("button", "Load settings")(page);
     await until("refresh called", () => window.fake.calls.includes("refresh"))(page);
   },
-  "taken-over-dm-asks-for-consent-again": async (page) => {
+  "dm-still-on-notice-offers-keep": async (page) => {
     await page.evaluate(() =>
       window.fake.set({
         applied: { categories: ["reply"], dm: true },
@@ -284,8 +286,8 @@ const checks: Record<string, (page: Page) => Promise<void>> = {
         attention: "pending",
       }),
     );
-    await until("the consent notice", () =>
-      window.ui.text().includes("Direct messages need your consent again"),
+    await until("the DM notice", () =>
+      window.ui.text().includes("Direct message notifications are still on at the push server"),
     )(page);
     assert.equal(await read(page, () => window.ui.button("Repair")), null);
     await click("button", "Keep them")(page);
@@ -296,6 +298,28 @@ const checks: Record<string, (page: Page) => Promise<void>> = {
       () => window.ui.box("Direct messages")?.checked === true,
     )(page);
     assert.deepEqual(await read(page, () => window.fake.calls), ["createDmConsent", "setDm token"]);
+  },
+  "dm-still-on-notice-hidden-while-busy-then-turn-off": async (page) => {
+    // A turn-off of DM in flight: applied still has DM, the choice is off.
+    await page.evaluate(() =>
+      window.fake.set({
+        applied: { categories: ["reply"], dm: true },
+        desired: { categories: ["reply"], dm: false },
+        attention: "pending",
+        busy: "update",
+      }),
+    );
+    await until(
+      "the busy state rendered",
+      () => window.ui.button("Turn off")?.disabled === true,
+    )(page);
+    assert.equal(await read(page, () => window.ui.text().includes("still on at the push")), false);
+    assert.equal(await read(page, () => window.ui.button("Keep them")), null);
+    // It failed: the notice shows, and its Turn off retries.
+    await page.evaluate(() => window.fake.set({ busy: null }));
+    await until("the DM notice", () => window.ui.button("Turn them off") !== null)(page);
+    await click("button", "Turn them off")(page);
+    await until("repair called", () => window.fake.calls.includes("repair"))(page);
   },
   "repair-offered-for-attention-repair": async (page) => {
     await page.evaluate(() => window.fake.set({ attention: "repair" }));

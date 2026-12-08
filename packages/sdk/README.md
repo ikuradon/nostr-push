@@ -183,7 +183,8 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   over as consented: a record with DM shows `desired.dm: false`, `applied.dm: true` and
   `attention: "pending"`, so ask again: show the statements (the token is made then) and pass
   that token to `setDm` when the user agrees to keep DM; otherwise the next edit or `repair()`
-  turns it off. The recipes show this as "Direct messages need your consent again".
+  turns it off. The recipes show this as "Direct message notifications are still on at the
+  push server" (a turn-off of DM that has not finished, or failed, shows the same state).
 - By default the manager listens to the Service Worker's messages (and calls
   `navigator.serviceWorker.startMessages()`). Apps that load the manager lazily set
   `listen: { serviceWorkerMessages: false }` and forward messages that pass
@@ -305,10 +306,12 @@ user pick categories, ask for DM consent and offer "Load settings" and "Repair" 
 A checkbox shows the state, not the click: the handler puts the box back to the state, and the
 state ticks it once the change is made (so Cancel or a failed change leaves it as it was).
 While `on` with unknown settings (`desired: null`) the boxes are disabled until "Load
-settings": one tick would otherwise replace categories nobody has seen. A DM registration
-taken over from earlier code (`applied.dm` but not `desired.dm`) asks for consent again
-instead of a silent "Repair" that would turn DM off. They share a tiny helper that turns
-outcomes into text (put your i18n here):
+settings": one tick would otherwise replace categories nobody has seen. When the push server
+still sends DM but the choice is off (`applied.dm` but not `desired.dm`: a DM registration
+taken over from earlier code, or a turn-off of DM that failed), the page says so and offers to
+keep DM (through the statements) or turn it off, instead of a silent "Repair" that would turn
+DM off; it is hidden while an operation runs, since every turn-off of DM passes through this
+state. They share a tiny helper that turns outcomes into text (put your i18n here):
 
 ```ts
 // file: outcome.ts
@@ -368,8 +371,11 @@ The manager is a Svelte store: `$push` is the current state.
   });
   // On, but the settings are not known yet: "Load settings" first.
   const notLoaded = $derived($push.status === "on" && $push.desired === null);
-  // DM taken over from earlier code: it needs the user's consent again.
-  const dmAgain = $derived($push.applied?.dm === true && $push.desired?.dm === false);
+  // The push server still sends DM, the choice is off: taken over from earlier code, or a
+  // turn-off of DM that failed (every turn-off passes through this, so not while busy).
+  const dmStillOn = $derived(
+    $push.applied?.dm === true && $push.desired?.dm === false && $push.busy === null,
+  );
 
   const run = async (op: Promise<Outcome<unknown>>) => {
     message = problem(await op);
@@ -428,9 +434,9 @@ The manager is a Svelte store: `$push` is the current state.
       Direct messages
     </label>
   {/if}
-  {#if dmAgain}
+  {#if dmStillOn}
     <p>
-      Direct messages need your consent again.
+      Direct message notifications are still on at the push server.
       <button onclick={() => (consent = push.createDmConsent())}>Keep them</button>
       <button onclick={() => run(push.repair())}>Turn them off</button>
     </p>
@@ -478,8 +484,10 @@ export function PushSettings() {
   const chosen = state.desired?.categories ?? [];
   // On, but the settings are not known yet: "Load settings" first.
   const notLoaded = state.status === "on" && state.desired === null;
-  // DM taken over from earlier code: it needs the user's consent again.
-  const dmAgain = state.applied?.dm === true && state.desired?.dm === false;
+  // The push server still sends DM, the choice is off: taken over from earlier code, or a
+  // turn-off of DM that failed (every turn-off passes through this, so not while busy).
+  const dmStillOn =
+    state.applied?.dm === true && state.desired?.dm === false && state.busy === null;
   // Controlled boxes: React puts them back to the state after the click.
   const toggle = (c: PublicCategory) =>
     run(push.setCategories(chosen.includes(c) ? chosen.filter((x) => x !== c) : [...chosen, c]));
@@ -535,9 +543,9 @@ export function PushSettings() {
           Direct messages
         </label>
       )}
-      {dmAgain ? (
+      {dmStillOn ? (
         <p>
-          Direct messages need your consent again.{" "}
+          Direct message notifications are still on at the push server.{" "}
           <button onClick={() => setConsent(push.createDmConsent())}>Keep them</button>
           <button onClick={() => run(push.repair())}>Turn them off</button>
         </p>
@@ -599,9 +607,13 @@ watch(
 );
 // On, but the settings are not known yet: "Load settings" first.
 const notLoaded = computed(() => state.value.status === "on" && state.value.desired === null);
-// DM taken over from earlier code: it needs the user's consent again.
-const dmAgain = computed(
-  () => state.value.applied?.dm === true && state.value.desired?.dm === false,
+// The push server still sends DM, the choice is off: taken over from earlier code, or a
+// turn-off of DM that failed (every turn-off passes through this, so not while busy).
+const dmStillOn = computed(
+  () =>
+    state.value.applied?.dm === true &&
+    state.value.desired?.dm === false &&
+    state.value.busy === null,
 );
 
 async function run(op: Promise<Outcome<unknown>>) {
@@ -650,8 +662,8 @@ function agree() {
       <input type="checkbox" :disabled="notLoaded" :checked="state.desired?.dm ?? false" @change="dmChanged" />
       Direct messages
     </label>
-    <p v-if="dmAgain">
-      Direct messages need your consent again.
+    <p v-if="dmStillOn">
+      Direct message notifications are still on at the push server.
       <button @click="consent = push.createDmConsent()">Keep them</button>
       <button @click="run(push.repair())">Turn them off</button>
     </p>

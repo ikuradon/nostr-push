@@ -215,3 +215,79 @@ describe('F1: state.signer is "pending" until the presence settled', () => {
     }
   });
 });
+
+describe("F11: loading and failing to load the gateway are visible", () => {
+  it('busy is "loadGateway" while start() fetches the metadata', async () => {
+    const base = createTestPush();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      if (String(input).includes("/.well-known/")) {
+        await gate;
+      }
+      return base.gateway.fetch(input, init);
+    };
+    const t = createTestPush({ gateway: base.gateway, options: { platform: { fetch } } });
+    const seen: (string | null)[] = [];
+    t.push.subscribe((s) => seen.push(s.busy));
+    const started = t.push.start();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(t.push.state).toMatchObject({ busy: "loadGateway", gateway: null });
+    release();
+    await started;
+    await idle(t.push);
+    expect(seen).toContain("loadGateway");
+    expect(t.push.state.gateway?.origin).toBe(base.gateway.origin);
+    expect(t.push.state.lastOutcome).toBeNull();
+  });
+
+  it("a failed load at start() is in lastOutcome; setGateway(same origin) reloads it while on", async () => {
+    const first = await on();
+    let down = true;
+    let loads = 0;
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      if (String(input).includes("/.well-known/")) {
+        loads++;
+        if (down) {
+          return new Response("{}", { status: 503 });
+        }
+      }
+      return first.gateway.fetch(input, init);
+    };
+    const tab = tabOf(first, { platform: { fetch } });
+    await tab.push.setAccount(first.signer.pubkey);
+    await tab.push.start();
+    await idle(tab.push);
+    expect(tab.push.state).toMatchObject({
+      status: "on",
+      gateway: null,
+      lastOutcome: { ok: false, reason: "retryLater", gateway: { status: 503 } },
+    });
+    down = false;
+    const before = loads;
+    expect(await tab.push.setGateway(first.gateway.origin)).toMatchObject({ ok: true });
+    expect(loads).toBe(before + 1);
+    expect(tab.push.state).toMatchObject({
+      status: "on",
+      gateway: { origin: first.gateway.origin },
+      lastOutcome: null,
+    });
+  });
+
+  it("while registrations exist, another origin is still refused (gatewayInUse)", async () => {
+    const t = await on();
+    const { other, fetch } = twoGateways(t);
+    const tab = tabOf(t, { platform: { fetch } });
+    await tab.push.setAccount(t.signer.pubkey);
+    await tab.push.start();
+    await idle(tab.push);
+    expect(await tab.push.setGateway(other.origin)).toMatchObject({
+      ok: false,
+      reason: "refused",
+      detail: "gatewayInUse",
+    });
+    expect(tab.push.state.gateway?.origin).toBe(t.gateway.origin);
+  });
+});

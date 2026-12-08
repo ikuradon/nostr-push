@@ -161,7 +161,9 @@ if (!result.ok) showError(result.reason, result.action);
 - **State** (`push.state`, immutable, a new object only on change): `status`
   (`loading` / `noAccount` / `off` / `on`), `desired` and `applied` (categories and `dm`),
   `attention` (`repair`: call `repair()` from the UI; `pending`: a change the gateway has not
-  accepted yet; `permission`), `busy`, `lastOutcome`, `gateway`, `permission`, `signer`
+  accepted yet; `permission`), `busy` (`loadGateway` while `start()` fetches the gateway's
+  metadata; a failure is then in `lastOutcome`, and `setGateway(origin)` retries), `lastOutcome`,
+  `gateway`, `permission`, `signer`
   (`silent` / `interactive` / `none` / `unknown` from `presence`, and `pending` until
   `presence.whenReady()` resolved or 10 s passed: disable the "Turn on" button meanwhile),
   `otherAccounts`.
@@ -170,7 +172,8 @@ if (!result.ok) showError(result.reason, result.action);
   `"dm"` in `categories`, a store without `updateValue`, use after `dispose()`). `enable`,
   `disable`, `setCategories`, `setDm`, `refresh`, `repair`, `sendTest`, `updateLists`,
   `setGateway` (the "Load" button; `refused`/`gatewayInUse` while another gateway has live
-  registrations; it becomes `state.gateway` only when the whole call succeeds) and `withClient(fn)` (the bound `NostrPushClient` under the lock; once the
+  registrations; it becomes `state.gateway` only when the whole call succeeds; the same origin
+  again reloads its metadata, also while registrations exist) and `withClient(fn)` (the bound `NostrPushClient` under the lock; once the
   account changes, every request of that client is refused, bearer ones included).
 - **Turning off** is always `disable()`. Do not delete the current subscription through
   `withClient`: the account stays `on` in the manager's state, so `repair()` (and

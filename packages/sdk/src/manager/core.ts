@@ -272,7 +272,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     this.#verified = undefined;
     const target = this.gatewayTarget();
     if (this.#started && target !== undefined && !this.#disposed) {
-      this.loadGateway(target).catch(() => undefined);
+      this.#loadVisibly(target).catch(() => undefined);
     }
   }
 
@@ -388,6 +388,17 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       this.#select(gw);
     }
     return gw;
+  }
+
+  /**
+   * Loads the device's gateway at `start()` or after another tab moved the device, visibly:
+   * `busy: "loadGateway"` meanwhile, and a failure in `lastOutcome`.
+   */
+  #loadVisibly(origin: string): Promise<Outcome<unknown>> {
+    return this.#op("loadGateway", "loadGateway", async () => {
+      const gw = await this.loadGateway(origin);
+      return "ok" in gw ? gw : ok(gw);
+    });
   }
 
   gatewayTarget(): string | undefined {
@@ -816,16 +827,14 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       const configured =
         this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
       const target = this.gatewayTarget();
-      if (configured && target && configured !== target) {
-        // The device gateway with live registrations wins over the configured one.
-        this.#lastOutcome = life.gatewayInUseOutcome();
-        this.#emit();
+      if (target && (await this.#loadVisibly(target)).ok) {
+        this.pushManager().catch(() => undefined);
       }
-      if (target) {
-        const gw = await this.loadGateway(target);
-        if (!("ok" in gw)) {
-          this.pushManager().catch(() => undefined);
-        }
+      if (configured && target && configured !== target) {
+        // The device gateway with live registrations wins over the configured one (a failed
+        // load of it is reported first).
+        this.#lastOutcome ??= life.gatewayInUseOutcome();
+        this.#emit();
       }
     } catch {
       // Upkeep below and later triggers retry.

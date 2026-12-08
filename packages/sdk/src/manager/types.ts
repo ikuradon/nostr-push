@@ -80,7 +80,8 @@ export interface PushState {
   applied: PushSettings | null;
   /** `repair`: call `repair()`; `pending`: a change the gateway has not accepted yet; `permission`: notifications blocked. */
   attention: null | "repair" | "pending" | "permission";
-  busy: null | "enable" | "disable" | "update" | "repair" | "upkeep" | "refresh";
+  /** What runs in this tab; `loadGateway`: `start()` (or a reload) fetches the gateway's metadata. */
+  busy: null | "enable" | "disable" | "update" | "repair" | "upkeep" | "refresh" | "loadGateway";
   /** Last non-ok outcome of this tab (cleared by the next ok). */
   lastOutcome: FailOutcome | null;
   /** Other accounts with live registrations on this device. */

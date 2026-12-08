@@ -108,6 +108,8 @@ widened union needs the new value):
 - `PushState.signer` gains `"pending"`: until `presence.whenReady()` resolved or its 10 s bound
   passed.
 - `setAccount` accepts `undefined`: the account is unknown again (as before the first call).
+- `PushState.busy` gains `"loadGateway"`: `start()` (or a reload after another tab moved the
+  device) fetches the gateway's metadata; a failure is in `lastOutcome`.
 
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and

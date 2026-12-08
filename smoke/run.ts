@@ -42,7 +42,7 @@ import {
 } from "@nostr-push/protocol";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { build } from "esbuild";
-import { type BrowserContext, chromium, type Page } from "playwright";
+import { type BrowserContext, chromium, type Page, type Route } from "playwright";
 import { PushService } from "../packages/gateway/test/support/push-service.ts";
 import { relayPolicy, TestRelay } from "../packages/gateway/test/support/relay.ts";
 import type { Smoke } from "./page.ts";
@@ -606,14 +606,28 @@ try {
         window.smoke.setEnableInput({ categories: ["reply"] });
       });
     }
+    // The create request is held for 1 s, so both tabs are inside their enable at the same
+    // time: without the Web Lock the second one would also create, every run.
+    const holdCreate = async (route: Route) => {
+      if (route.request().method() === "POST") {
+        await sleep(1000);
+      }
+      await route.continue();
+    };
+    const createUrl = `${gatewayOrigin}/v1/subscriptions`;
+    await context.route(createUrl, holdCreate);
     const posts = gatewayPosts.length;
-    await Promise.all([tabA.click("#enable"), tabB.click("#enable")]);
-    for (const page of [tabA, tabB]) {
-      await page.waitForFunction(() => window.smoke.enables.length === 1, undefined, {
-        timeout: TIMEOUT,
-      });
-      assert.deepEqual(await page.evaluate(() => window.smoke.enables.map((o) => o.ok)), [true]);
-      await until(page, { status: "on", account: B, categories: ["reply"] });
+    try {
+      await Promise.all([tabA.click("#enable"), tabB.click("#enable")]);
+      for (const page of [tabA, tabB]) {
+        await page.waitForFunction(() => window.smoke.enables.length === 1, undefined, {
+          timeout: TIMEOUT,
+        });
+        assert.deepEqual(await page.evaluate(() => window.smoke.enables.map((o) => o.ok)), [true]);
+        await until(page, { status: "on", account: B, categories: ["reply"] });
+      }
+    } finally {
+      await context.unroute(createUrl, holdCreate);
     }
     // The Web Lock: the second tab finds the registration made and creates nothing. (Without
     // the lock both tabs create; the gateway may still end with one subscription.)

@@ -693,14 +693,22 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     this.#emit();
     let out: Outcome<T>;
     try {
-      // The operation is for the account active when it was called (design §4): after a wait
-      // for the signer's start-up, another account (or a dispose) refuses it. Without a wait
-      // `fn` starts synchronously and captures the account itself.
-      const account = this.#account;
+      // The operation is for the account (and its epoch) as it was when called (design §4, §5.2):
+      // after a wait for the signer's start-up, another account (or a dispose) refuses it, and so
+      // does a disable of that account meanwhile (also when another tab enabled it again), so an
+      // older edit never overwrites a newer choice. Without a wait `fn` starts synchronously and
+      // captures both itself.
+      const account = this.#account as string;
+      const was = this.#persisted;
       if (sign && !this.#presenceSettled) {
         await this.#settlePresence();
       }
-      out = account !== this.#account || this.#disposed ? fail("accountMismatch") : await fn();
+      out =
+        account !== this.#account || this.#disposed
+          ? fail("accountMismatch")
+          : was && epochOf(was, account) !== epochOf(this.#persisted as ManagerState, account)
+            ? fail("cancelled")
+            : await fn();
     } catch (e) {
       out = classifyError(e);
     } finally {

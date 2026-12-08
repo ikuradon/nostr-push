@@ -477,6 +477,39 @@ describe("review r1 M1: a signing operation stays with the account it was called
   });
 });
 
+describe("a signing operation stays with the account's epoch it was called with (P3.5 r2 E3)", () => {
+  it("another tab disables and re-enables during the wait: the older edit is not sent", async () => {
+    const first = await on();
+    const me = first.signer.pubkey;
+    let open = () => {};
+    const gate = new Promise<void>((r) => {
+      open = r;
+    });
+    const tab = tabOf(first, { presence: { state: () => "silent", whenReady: () => gate } });
+    await tab.push.setAccount(me);
+    // start() reads the state and follows the other tab over the channel; it does not wait
+    // for the presence, the edit does.
+    await tab.push.start();
+    const edit = tab.push.setCategories(["mention"]);
+    expect((await first.push.disable()).ok).toBe(true);
+    expect((await first.push.enable({ categories: ["repost"] })).ok).toBe(true);
+    await idle(first.push);
+    // The waiting tab has seen the newer choice (so its edit would start from it). It stays
+    // busy with the edit, so no idle() here.
+    await vi.waitFor(() => expect(tab.push.state.desired?.categories).toEqual(["repost"]));
+    const requests = first.gateway.seen.length;
+    open();
+    expect(await edit).toMatchObject({ ok: false, reason: "cancelled" });
+    await idle(tab.push);
+    expect(first.gateway.seen.length).toBe(requests);
+    const stored = ((await first.store.getValue(STATE_KEY)) as ManagerState).accounts[me];
+    expect(stored?.desired?.categories).toEqual(["repost"]);
+    expect([...first.gateway.subs.values()].map((s) => s.settings.preferences.categories)).toEqual([
+      ["repost"],
+    ]);
+  });
+});
+
 describe("review r1 m2: setGateway re-checks the device's gateway before it selects", () => {
   it("another tab enabled at the device's gateway meanwhile: gatewayInUse, DM untouched", async () => {
     const base = createTestPush();

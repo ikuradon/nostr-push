@@ -203,7 +203,8 @@ if (!result.ok) showError(result.reason, result.action);
   without UI; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it
   is `silent`. Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`,
   `withClient`) first wait for `presence.whenReady()` (at most 10 s; an account change
-  meanwhile refuses them with `accountMismatch`, nothing sent). `setGateway` waits too; with
+  meanwhile refuses them with `accountMismatch`, a disable of the account meanwhile, also when
+  another tab turned it on again, with `cancelled`; nothing sent). `setGateway` waits too; with
   `verifyAccount` it checks the account active after the wait. `enable` does not wait (its
   prompt must follow the tap) and answers `needsUserGesture` with detail `signerNotReady`
   until it resolved.

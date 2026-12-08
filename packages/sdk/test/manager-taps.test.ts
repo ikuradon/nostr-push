@@ -1077,3 +1077,31 @@ describe("F3: the app's relays are authoritative, so no NIP-11 check runs", () =
     w.t.push.dispose();
   });
 });
+
+describe("F2: setAccount(undefined) makes the account unknown again", () => {
+  it("state loading, and a tap waits for its account instead of ending as otherAccount", async () => {
+    const w = await ready(world(standard(), { options: { tapTimeouts: { account: 3000 } } }));
+    expect(w.t.push.state.status).toBe("off");
+    await w.t.push.setAccount(undefined);
+    expect(w.t.push.state).toMatchObject({ account: undefined, status: "loading" });
+    const n = w.clicks.length;
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(1200);
+    expect(w.clicks.length).toBe(n);
+    await w.t.push.setAccount(ME);
+    await until(() => w.clicks.length > n);
+    expect(w.clicks[n]).toMatchObject({ verified: { relay: READ }, forActiveAccount: true });
+    expect(w.clicks[n]?.failure).toBeUndefined();
+    w.t.push.dispose();
+  });
+
+  it("anything but a lowercase hex pubkey, null or undefined throws TypeError", async () => {
+    const w = world(standard());
+    await expect(w.t.push.setAccount("npub1xyz")).rejects.toThrow(TypeError);
+    await expect(w.t.push.setAccount(ME.toUpperCase())).rejects.toThrow(TypeError);
+    await expect(w.t.push.setAccount(null)).resolves.toBeUndefined();
+    await expect(w.t.push.setAccount()).resolves.toBeUndefined();
+    expect(w.t.push.state.account).toBeUndefined();
+    w.t.push.dispose();
+  });
+});

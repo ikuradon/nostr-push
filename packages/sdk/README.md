@@ -151,7 +151,7 @@ import { createNostrPush, DM_CONSENT_STATEMENTS } from "@nostr-push/sdk/manager"
 const push = createNostrPush({ gateway: "https://push.example.com" });
 push.subscribe((state) => render(state)); // Svelte store contract; React: useSyncExternalStore(push.subscribe, push.getSnapshot)
 await push.start(); // prompt-free upkeep and listeners; nothing runs before this
-await push.setAccount(pubkeyHex); // null when signed out (registrations are kept)
+await push.setAccount(pubkeyHex); // null when signed out, undefined while not known
 
 // In the click handler (permission prompt and subscribe follow the tap):
 const result = await push.enable({ categories: ["reply", "mention"] });
@@ -178,7 +178,12 @@ if (!result.ok) showError(result.reason, result.action);
   and keep the rest as the gateway holds it; `enable()` without input while `on` sends
   nothing. A change the gateway did not accept stays `pending` until the next edit or
   `repair()`; `refresh()` and `autoRepair` never apply it.
-- **Accounts**: `setAccount` is the only source of the logged-in account; every signer call is
+- **Accounts**: `setAccount` is the only source of the logged-in account. It takes a lowercase
+  hex pubkey (decode `npub` yourself; anything else throws `TypeError`), `null` when signed out
+  (registrations are kept; a tap for an account then ends as `otherAccount` once
+  `tapTimeouts.account` passed) or `undefined` while the account is not known, for example
+  until the app's settings have loaded (`status: "loading"`; taps wait for their account, as
+  before the first call). Do not pass `null` for "not loaded yet". Every signer call is
   bound to the operation's account (`accountMismatch`, nothing sent) and bounded by
   `signTimeoutMs` (`signerUnavailable`). The same bound applies to the `verifier` checking a
   signed NIP-98 event: one that does not answer is `signerUnavailable` with detail

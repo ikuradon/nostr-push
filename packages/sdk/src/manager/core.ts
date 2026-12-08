@@ -694,9 +694,10 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return out;
   }
 
-  async setAccount(pubkey: string | null): Promise<void> {
+  async setAccount(pubkey?: string | null): Promise<void> {
     this.#alive();
-    const next = pubkey === null ? null : checkPubkey(pubkey);
+    // `undefined`: unknown again, as before the first call.
+    const next = pubkey == null ? pubkey : checkPubkey(pubkey);
     if (next === this.#account) {
       return;
     }

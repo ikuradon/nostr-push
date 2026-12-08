@@ -289,8 +289,12 @@ export interface NostrPush {
   /** Svelte store contract: calls `listener` at once, returns the unsubscribe. */
   subscribe(listener: (state: PushState) => void): () => void;
 
-  /** Hex pubkey of the logged-in account, or `null` when signed out (registrations are kept). */
-  setAccount(pubkey: string | null): Promise<void>;
+  /**
+   * Lowercase hex pubkey of the logged-in account (anything else throws `TypeError`), `null`
+   * when signed out (registrations are kept), `undefined` when not known (yet, or again): the
+   * state is `loading` and taps wait for their account, as before the first call.
+   */
+  setAccount(pubkey?: string | null): Promise<void>;
   /**
    * Load a gateway (the "Load" button); `verifyAccount` checks the signer is the active account.
    * The gateway becomes `state.gateway` only when the whole call succeeds.

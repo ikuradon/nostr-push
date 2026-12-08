@@ -231,7 +231,9 @@ push.onNotificationClick((click) => {
   1 s grace instead, unless the account changes meanwhile; while signed out, `null`, it waits
   the whole time, since the app may still be restoring a session: an app whose `null` is final,
   set only once its login state is known, passes a shorter `tapTimeouts.account`, such as
-  `3_000`), then fetches by id from the
+  `3_000`; it is one bound from the click on, so it also limits how long the account may still
+  be unknown, `undefined`, while the login is restored: keep it longer than that takes, or a slow
+  cold start ends as `otherAccount`), then fetches by id from the
   **approved relays** only: `relays` when the app gives it (an array or
   `(account, { signal }) => relays`, where `signal` aborts once `tapTimeouts.relays` passed or
   on `dispose()`; authoritative, also when `[]`: then no attached relay is checked over NIP-11

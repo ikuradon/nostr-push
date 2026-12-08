@@ -243,7 +243,9 @@ export interface TapTimeouts {
   /**
    * Wait for the active account to be the notified one (ms, default 10000). While another known
    * account is active the wait ends after 1 s (`otherAccount`) unless the account changes; while
-   * signed out (`null`) it lasts the whole time: pass less if `null` is final in your app.
+   * signed out (`null`) it lasts the whole time: pass less if `null` is final in your app, but
+   * more than your login restore takes (the bound also covers the time the account is still
+   * `undefined`).
    */
   account?: number;
   /** Wait for the approved relays (ms, default 8000). */

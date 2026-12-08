@@ -17,8 +17,10 @@
  *   DevTools `ServiceWorker.deliverPushMessage` command (what the browser's push service would
  *   do), so the worker's own `push` handler runs.
  * - The notification click: headless Chromium cannot click a notification, so the worker runs
- *   its installed click handler on the real shown notification (`smoke:click` in sw.js); a cold
- *   tap is a page opened on the URL the worker would open (`/#nostr-push-tap=<id>`).
+ *   its installed click handler on the shown notification (`smoke:click` in sw.js: the one
+ *   `getNotifications()` lists, else the one its `showNotification` call showed, since Chromium
+ *   sometimes drops a shown notification); a cold tap is a page opened on the URL the worker
+ *   would open (`/#nostr-push-tap=<id>`).
  * - The signer: a test key behind the NIP-07 shape (page.ts).
  * - Notification permission is granted up front (no prompt can be answered headless).
  */
@@ -84,83 +86,94 @@ const freePort = () =>
     });
   });
 
-// ---- relay, push service, gateway (loopback) ----
-
-const relay = new TestRelay();
-await relay.start();
-const pushService = new PushService();
-await pushService.start();
-const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "nostr-push-smoke-"));
-const gatewayKey = generateSecretKey();
-relay.privilegedReaders.add(getPublicKey(gatewayKey));
-const gatewayPort = await freePort();
-const gatewayOrigin = `http://127.0.0.1:${gatewayPort}`;
+const results: { name: string; ok: boolean; ms: number; error?: string }[] = [];
 const gatewayLogs: string[] = [];
-const gateway = new Gateway(
-  makeConfig({
-    origin: gatewayOrigin,
-    listenHost: "127.0.0.1",
-    port: gatewayPort,
-    secretKey: gatewayKey,
-    vapid: { ...(await generateVapidKeys()), subject: "mailto:smoke@example.com" },
-    attachedRelays: [relay.url],
-    pushOrigins: [{ origin: pushService.origin }],
-    dbPath: join(dir, "gateway.sqlite"),
-    allowInsecureEndpoints: true,
-    allowPrivateRelays: true,
-    logLevel: "warn",
-    timing: { burstLimit: 100, probeIntervalSeconds: 1, senderPollMs: 20 },
-    reqPlanning: { batchWindowMs: 0 },
-  }),
-  {
-    logger: createLogger({ level: "warn", sink: (l) => gatewayLogs.push(l) }),
-    policy: functionPolicy(relayPolicy),
-  },
-);
-await gateway.start();
+let pageLogs: string[] = [];
+let t0 = Date.now();
+/** Undone in reverse order once the run ends, also when the setup failed half-way. */
+const cleanups: (() => unknown)[] = [];
 
-/** The gateway's subscriptions of `pubkey` that are not gone. */
-const liveSubs = (pubkey: string) =>
-  gateway.store.listByPubkey(pubkey).filter((s) => s.status !== "gone");
+try {
+  // ---- relay, push service, gateway (loopback) ----
 
-// ---- the browser's one push subscription (stub, shared by all tabs like the real one) ----
+  const relay = new TestRelay();
+  await relay.start();
+  cleanups.push(() => relay.stop());
+  const pushService = new PushService();
+  await pushService.start();
+  cleanups.push(() => pushService.stop());
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "nostr-push-smoke-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const gatewayKey = generateSecretKey();
+  relay.privilegedReaders.add(getPublicKey(gatewayKey));
+  const gatewayPort = await freePort();
+  const gatewayOrigin = `http://127.0.0.1:${gatewayPort}`;
+  const gateway = new Gateway(
+    makeConfig({
+      origin: gatewayOrigin,
+      listenHost: "127.0.0.1",
+      port: gatewayPort,
+      secretKey: gatewayKey,
+      vapid: { ...(await generateVapidKeys()), subject: "mailto:smoke@example.com" },
+      attachedRelays: [relay.url],
+      pushOrigins: [{ origin: pushService.origin }],
+      dbPath: join(dir, "gateway.sqlite"),
+      allowInsecureEndpoints: true,
+      allowPrivateRelays: true,
+      logLevel: "warn",
+      timing: { burstLimit: 100, probeIntervalSeconds: 1, senderPollMs: 20 },
+      reqPlanning: { batchWindowMs: 0 },
+    }),
+    {
+      logger: createLogger({ level: "warn", sink: (l) => gatewayLogs.push(l) }),
+      policy: functionPolicy(relayPolicy),
+    },
+  );
+  await gateway.start();
+  cleanups.push(() => gateway.stop());
 
-let browserSub:
-  | { device: string; endpoint: string; key: string; keys: { p256dh: string; auth: string } }
-  | undefined;
-let devices = 0;
+  /** The gateway's subscriptions of `pubkey` that are not gone. */
+  const liveSubs = (pubkey: string) =>
+    gateway.store.listByPubkey(pubkey).filter((s) => s.status !== "gone");
 
-const stubRoute = async (req: http.IncomingMessage, res: http.ServerResponse) => {
-  const json = (status: number, body?: unknown) => {
-    res.writeHead(status, { "Content-Type": "application/json" });
-    res.end(body === undefined ? "" : JSON.stringify(body));
-  };
-  if (req.method === "GET") {
-    return browserSub ? json(200, browserSub) : json(404);
-  }
-  if (req.method === "DELETE") {
-    if (browserSub) {
-      pushService.devices.delete(browserSub.device);
-      browserSub = undefined;
+  // ---- the browser's one push subscription (stub, shared by all tabs like the real one) ----
+
+  let browserSub:
+    | { device: string; endpoint: string; key: string; keys: { p256dh: string; auth: string } }
+    | undefined;
+  let devices = 0;
+
+  const stubRoute = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const json = (status: number, body?: unknown) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(body === undefined ? "" : JSON.stringify(body));
+    };
+    if (req.method === "GET") {
+      return browserSub ? json(200, browserSub) : json(404);
     }
-    return json(200);
-  }
-  let text = "";
-  for await (const c of req) {
-    text += c;
-  }
-  const { key } = JSON.parse(text) as { key: string };
-  if (browserSub && browserSub.key !== key) {
-    return json(409); // As a browser: another key needs an unsubscribe first.
-  }
-  if (!browserSub) {
-    const device = await pushService.device(`browser-${++devices}`);
-    browserSub = { device: device.id, endpoint: device.endpoint, key, keys: device.keys };
-  }
-  return json(200, browserSub);
-};
+    if (req.method === "DELETE") {
+      if (browserSub) {
+        pushService.devices.delete(browserSub.device);
+        browserSub = undefined;
+      }
+      return json(200);
+    }
+    let text = "";
+    for await (const c of req) {
+      text += c;
+    }
+    const { key } = JSON.parse(text) as { key: string };
+    if (browserSub && browserSub.key !== key) {
+      return json(409); // As a browser: another key needs an unsubscribe first.
+    }
+    if (!browserSub) {
+      const device = await pushService.device(`browser-${++devices}`);
+      browserSub = { device: device.id, endpoint: device.endpoint, key, keys: device.keys };
+    }
+    return json(200, browserSub);
+  };
 
-const STUB = `(() => {
+  const STUB = `(() => {
   const dec = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)).buffer;
   const enc = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
   const url = "/stub/subscription";
@@ -185,218 +198,239 @@ const STUB = `(() => {
   };
 })();`;
 
-// ---- the app's origin ----
+  // ---- the app's origin ----
 
-const swBuild = here("../packages/sw/dist/nostr-push-sw.js");
-let swIife: string;
-try {
-  swIife = readFileSync(swBuild, "utf8");
-} catch {
-  throw new Error("packages/sw/dist/nostr-push-sw.js is missing: run `pnpm build` first");
-}
-const app = await build({
-  entryPoints: [here("page.ts")],
-  bundle: true,
-  format: "esm",
-  target: "es2022",
-  conditions: ["@nostr-push/source"],
-  write: false,
-  logLevel: "warning",
-});
-const FILES: Record<string, [string, string]> = {
-  "/": [
-    "text/html",
-    '<!doctype html><meta charset="utf-8"><title>nostr-push smoke</title>' +
-      '<button id="enable">Turn on notifications</button><script type="module" src="/app.js"></script>',
-  ],
-  "/app.js": ["text/javascript", app.outputFiles[0]?.text ?? ""],
-  "/sw.js": ["text/javascript", readFileSync(here("sw.js"), "utf8")],
-  "/nostr-push-sw.js": ["text/javascript", swIife],
-};
-const site = http.createServer((req, res) => {
-  const path = new URL(req.url ?? "/", "http://x").pathname;
-  if (path === "/stub/subscription") {
-    stubRoute(req, res).catch(() => res.writeHead(500).end());
-    return;
-  }
-  const file = FILES[path];
-  if (!file) {
-    res.writeHead(404).end();
-    return;
-  }
-  res.writeHead(200, { "Content-Type": file[0], "Cache-Control": "no-store" });
-  res.end(file[1]);
-});
-await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
-const origin = `http://127.0.0.1:${(site.address() as { port: number }).port}`;
-
-// ---- browser ----
-
-const accountKeys = [generateSecretKey(), generateSecretKey()];
-const [A, B] = accountKeys.map((sk) => getPublicKey(sk)) as [string, string];
-const author = generateSecretKey();
-
-// The full Chromium in new headless mode: the headless shell denies notifications.
-const browser = await chromium.launch({ channel: "chromium" });
-const context: BrowserContext = await browser.newContext();
-await context.grantPermissions(["notifications"], { origin });
-await context.addInitScript(STUB);
-await context.addInitScript(
-  (cfg) => {
-    (globalThis as unknown as { __smoke: unknown }).__smoke = cfg;
-  },
-  { gateway: gatewayOrigin, relay: relay.url, keys: accountKeys.map((k) => bytesToHex(k)) },
-);
-const pageErrors: string[] = [];
-context.on("weberror", (e) => pageErrors.push(String(e.error())));
-
-const open = async (path = "/"): Promise<Page> => {
-  const page = await context.newPage();
-  await page.goto(origin + path);
-  await page.waitForFunction(() => window.smoke !== undefined);
-  return page;
-};
-
-const tabA = await open();
-await tabA.evaluate(() => window.smoke.registration.then(() => navigator.serviceWorker.ready));
-
-// Push delivery: every payload the push service decrypted goes to the worker (stub, see top).
-const cdp = await context.newCDPSession(tabA);
-let registrationId: string | undefined;
-cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
-  for (const r of e.registrations) {
-    if (r.scopeURL === `${origin}/` && !r.isDeleted) {
-      registrationId = r.registrationId;
-    }
-  }
-});
-await cdp.send("ServiceWorker.enable");
-await waitFor(() => registrationId, "the worker registration");
-const toWorker: Record<string, unknown>[] = [];
-let forwarded = 0;
-let forwarding = Promise.resolve();
-const forwarder = setInterval(() => {
-  forwarding = forwarding.then(async () => {
-    while (forwarded < pushService.deliveries.length) {
-      const d = pushService.deliveries[forwarded++];
-      if (!d || !registrationId) {
-        continue;
-      }
-      await cdp.send("ServiceWorker.deliverPushMessage", {
-        origin,
-        registrationId,
-        data: JSON.stringify(d.payload),
-      });
-      toWorker.push(d.payload);
-    }
-  });
-}, 50);
-
-const tabB = await open();
-
-// ---- helpers ----
-
-const state = (page: Page) =>
-  page.evaluate(() => {
-    const s = window.smoke.push.state;
-    return {
-      status: s.status,
-      account: s.account,
-      categories: s.desired?.categories,
-      applied: s.applied ? { categories: s.applied.categories, status: s.applied.status } : null,
-      otherAccounts: s.otherAccounts,
-      busy: s.busy,
-      lastOutcome: s.lastOutcome ? `${s.lastOutcome.reason} ${s.lastOutcome.detail ?? ""}` : null,
-    };
-  });
-const until = (page: Page, want: { status: string; account?: string; categories?: string[] }) =>
-  page.waitForFunction(
-    (w) => {
-      const s = window.smoke.push.state;
-      return (
-        s.busy === null &&
-        s.status === w.status &&
-        (w.account === undefined || s.account === w.account) &&
-        (w.categories === undefined ||
-          JSON.stringify(s.desired?.categories) === JSON.stringify(w.categories))
-      );
-    },
-    want,
-    { timeout: TIMEOUT },
-  );
-const setAccount = (page: Page, account: string | null) =>
-  page.evaluate((a) => window.smoke.setAccount(a), account);
-const clicksOf = (page: Page) => page.evaluate(() => [...window.smoke.clicks]);
-const syncsOf = (page: Page) => page.evaluate(() => [...window.smoke.syncs]);
-const persisted = (page: Page) =>
-  page.evaluate((key) => window.smoke.store.getValue<Record<string, unknown>>(key), STATE_KEY);
-
-/** Waits until the gateway's relay REQs carry `pubkey` and it is caught up. */
-const watching = async (pubkey: string) => {
-  await waitFor(
-    () =>
-      relay.reqs.some((r) =>
-        r.filters.some((f) => ((f["#p"] as string[] | undefined) ?? []).includes(pubkey)),
-      ) && gateway.health().ok,
-    "the gateway watching the account",
-  );
-  await sleep(300);
-};
-
-/** A public mention of `to`, published on the relay; resolves once the worker showed it. */
-const mention = async (to: string): Promise<{ event: NostrEvent; tag: string; tap: string }> => {
-  const event = finalizeEvent(
-    { kind: 1, created_at: unixNow(), tags: [["p", to]], content: "smoke mention" },
-    author,
-  );
-  relay.publish(event);
-  await waitFor(() => toWorker.some((p) => p.id === event.id), "the push for the event");
-  const shown = await waitFor(async () => {
-    const r = (await tabA.evaluate(() =>
-      window.smoke.askWorker({ type: "smoke:notifications" }),
-    )) as { list: { tag: string; data: { nostrPush?: { id?: string; tap?: string } } }[] };
-    return r.list.find((n) => n.data?.nostrPush?.id === event.id);
-  }, "the notification");
-  return { event, tag: shown.tag, tap: shown.data.nostrPush?.tap ?? "" };
-};
-const click = async (tag: string) => {
-  const r = (await tabA.evaluate(
-    (t) => window.smoke.askWorker({ type: "smoke:click", tag: t }),
-    tag,
-  )) as {
-    clicked: boolean;
-  };
-  assert.equal(r.clicked, true, "the worker found the notification");
-};
-/** Every click the open pages saw for `eventId` (or for no event), after a quiet period. */
-const clicksFor = async (pages: Page[], account: string, settleMs = 1500) => {
-  const all = async () => (await Promise.all(pages.map(clicksOf))).flat();
-  await waitFor(async () => (await all()).some((c) => c.account === account), "a click");
-  await sleep(settleMs);
-  return all();
-};
-const takeClicks = (pages: Page[]) =>
-  Promise.all(pages.map((p) => p.evaluate(() => window.smoke.clicks.splice(0))));
-
-// ---- checks ----
-
-const results: { name: string; ok: boolean; ms: number; error?: string }[] = [];
-const check = async (name: string, fn: () => Promise<void>) => {
-  const t0 = Date.now();
+  const swBuild = here("../packages/sw/dist/nostr-push-sw.js");
+  let swIife: string;
   try {
-    await fn();
-    results.push({ name, ok: true, ms: Date.now() - t0 });
-    say(`PASS ${name} (${Date.now() - t0} ms)`);
-  } catch (e) {
-    const error = e instanceof Error ? e.message : String(e);
-    results.push({ name, ok: false, ms: Date.now() - t0, error });
-    say(`FAIL ${name} (${Date.now() - t0} ms): ${error}`);
+    swIife = readFileSync(swBuild, "utf8");
+  } catch {
+    throw new Error("packages/sw/dist/nostr-push-sw.js is missing: run `pnpm build` first");
   }
-};
+  const app = await build({
+    entryPoints: [here("page.ts")],
+    bundle: true,
+    format: "esm",
+    target: "es2022",
+    conditions: ["@nostr-push/source"],
+    write: false,
+    logLevel: "warning",
+  });
+  const FILES: Record<string, [string, string]> = {
+    "/": [
+      "text/html",
+      '<!doctype html><meta charset="utf-8"><title>nostr-push smoke</title>' +
+        '<button id="enable">Turn on notifications</button><script type="module" src="/app.js"></script>',
+    ],
+    "/app.js": ["text/javascript", app.outputFiles[0]?.text ?? ""],
+    "/sw.js": ["text/javascript", readFileSync(here("sw.js"), "utf8")],
+    "/nostr-push-sw.js": ["text/javascript", swIife],
+  };
+  const site = http.createServer((req, res) => {
+    const path = new URL(req.url ?? "/", "http://x").pathname;
+    if (path === "/stub/subscription") {
+      stubRoute(req, res).catch(() => res.writeHead(500).end());
+      return;
+    }
+    const file = FILES[path];
+    if (!file) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": file[0], "Cache-Control": "no-store" });
+    res.end(file[1]);
+  });
+  await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
+  cleanups.push(async () => {
+    site.closeAllConnections();
+    await new Promise((r) => site.close(r));
+  });
+  const origin = `http://127.0.0.1:${(site.address() as { port: number }).port}`;
 
-const t0 = Date.now();
-let pageLogs: string[] = [];
-try {
+  // ---- browser ----
+
+  const accountKeys = [generateSecretKey(), generateSecretKey()];
+  const [A, B] = accountKeys.map((sk) => getPublicKey(sk)) as [string, string];
+  const author = generateSecretKey();
+
+  // The full Chromium in new headless mode: the headless shell denies notifications. Without a
+  // session bus it keeps notifications to itself instead of handing them to the desktop's
+  // notification daemon (which may close them).
+  const browser = await chromium.launch({
+    channel: "chromium",
+    env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
+  });
+  cleanups.push(() => browser.close());
+  const context: BrowserContext = await browser.newContext();
+  await context.grantPermissions(["notifications"], { origin });
+  await context.addInitScript(STUB);
+  await context.addInitScript(
+    (cfg) => {
+      (globalThis as unknown as { __smoke: unknown }).__smoke = cfg;
+    },
+    { gateway: gatewayOrigin, relay: relay.url, keys: accountKeys.map((k) => bytesToHex(k)) },
+  );
+  const pageErrors: string[] = [];
+  context.on("weberror", (e) => pageErrors.push(String(e.error())));
+  /** Paths of the pages' POST requests to the gateway. */
+  const gatewayPosts: string[] = [];
+  context.on("request", (r) => {
+    if (r.method() === "POST" && r.url().startsWith(`${gatewayOrigin}/`)) {
+      gatewayPosts.push(new URL(r.url()).pathname);
+    }
+  });
+
+  const open = async (path = "/"): Promise<Page> => {
+    const page = await context.newPage();
+    await page.goto(origin + path);
+    await page.waitForFunction(() => window.smoke !== undefined);
+    return page;
+  };
+
+  const tabA = await open();
+  cleanups.push(async () => {
+    pageLogs = await tabA.evaluate(() => window.smoke.logs).catch(() => []);
+  });
+  await tabA.evaluate(() => window.smoke.registration.then(() => navigator.serviceWorker.ready));
+
+  // Push delivery: every payload the push service decrypted goes to the worker (stub, see top).
+  const cdp = await context.newCDPSession(tabA);
+  let registrationId: string | undefined;
+  cdp.on("ServiceWorker.workerRegistrationUpdated", (e) => {
+    for (const r of e.registrations) {
+      if (r.scopeURL === `${origin}/` && !r.isDeleted) {
+        registrationId = r.registrationId;
+      }
+    }
+  });
+  await cdp.send("ServiceWorker.enable");
+  await waitFor(() => registrationId, "the worker registration");
+  const toWorker: Record<string, unknown>[] = [];
+  let forwarded = 0;
+  let forwarding = Promise.resolve();
+  const forwarder = setInterval(() => {
+    forwarding = forwarding.then(async () => {
+      while (forwarded < pushService.deliveries.length) {
+        const d = pushService.deliveries[forwarded++];
+        if (!d || !registrationId) {
+          continue;
+        }
+        await cdp.send("ServiceWorker.deliverPushMessage", {
+          origin,
+          registrationId,
+          data: JSON.stringify(d.payload),
+        });
+        toWorker.push(d.payload);
+      }
+    });
+  }, 50);
+  cleanups.push(async () => {
+    clearInterval(forwarder);
+    await forwarding.catch(() => undefined);
+  });
+
+  const tabB = await open();
+
+  // ---- helpers ----
+
+  const state = (page: Page) =>
+    page.evaluate(() => {
+      const s = window.smoke.push.state;
+      return {
+        status: s.status,
+        account: s.account,
+        categories: s.desired?.categories,
+        applied: s.applied ? { categories: s.applied.categories, status: s.applied.status } : null,
+        otherAccounts: s.otherAccounts,
+        busy: s.busy,
+        lastOutcome: s.lastOutcome ? `${s.lastOutcome.reason} ${s.lastOutcome.detail ?? ""}` : null,
+      };
+    });
+  const until = (page: Page, want: { status: string; account?: string; categories?: string[] }) =>
+    page.waitForFunction(
+      (w) => {
+        const s = window.smoke.push.state;
+        return (
+          s.busy === null &&
+          s.status === w.status &&
+          (w.account === undefined || s.account === w.account) &&
+          (w.categories === undefined ||
+            JSON.stringify(s.desired?.categories) === JSON.stringify(w.categories))
+        );
+      },
+      want,
+      { timeout: TIMEOUT },
+    );
+  const setAccount = (page: Page, account: string | null) =>
+    page.evaluate((a) => window.smoke.setAccount(a), account);
+  const clicksOf = (page: Page) => page.evaluate(() => [...window.smoke.clicks]);
+  const syncsOf = (page: Page) => page.evaluate(() => [...window.smoke.syncs]);
+  const persisted = (page: Page) =>
+    page.evaluate((key) => window.smoke.store.getValue<Record<string, unknown>>(key), STATE_KEY);
+
+  /** Waits until the gateway's relay REQs carry `pubkey` and it is caught up. */
+  const watching = async (pubkey: string) => {
+    await waitFor(
+      () =>
+        relay.reqs.some((r) =>
+          r.filters.some((f) => ((f["#p"] as string[] | undefined) ?? []).includes(pubkey)),
+        ) && gateway.health().ok,
+      "the gateway watching the account",
+    );
+    await sleep(300);
+  };
+
+  /** A public mention of `to`, published on the relay; resolves once the worker showed it. */
+  const mention = async (to: string): Promise<{ event: NostrEvent; tag: string; tap: string }> => {
+    const event = finalizeEvent(
+      { kind: 1, created_at: unixNow(), tags: [["p", to]], content: "smoke mention" },
+      author,
+    );
+    relay.publish(event);
+    await waitFor(() => toWorker.some((p) => p.id === event.id), "the push for the event");
+    const shown = await waitFor(async () => {
+      const r = (await tabA.evaluate(() =>
+        window.smoke.askWorker({ type: "smoke:notifications" }),
+      )) as { list: { tag: string; data: { nostrPush?: { id?: string; tap?: string } } }[] };
+      return r.list.find((n) => n.data?.nostrPush?.id === event.id);
+    }, "the notification");
+    return { event, tag: shown.tag, tap: shown.data.nostrPush?.tap ?? "" };
+  };
+  const click = async (tag: string) => {
+    const r = (await tabA.evaluate(
+      (t) => window.smoke.askWorker({ type: "smoke:click", tag: t }),
+      tag,
+    )) as {
+      clicked: boolean;
+    };
+    assert.equal(r.clicked, true, "the worker found the notification");
+  };
+  /** Every click the open pages saw for `eventId` (or for no event), after a quiet period. */
+  const clicksFor = async (pages: Page[], account: string, settleMs = 1500) => {
+    const all = async () => (await Promise.all(pages.map(clicksOf))).flat();
+    await waitFor(async () => (await all()).some((c) => c.account === account), "a click");
+    await sleep(settleMs);
+    return all();
+  };
+  const takeClicks = (pages: Page[]) =>
+    Promise.all(pages.map((p) => p.evaluate(() => window.smoke.clicks.splice(0))));
+
+  // ---- checks ----
+
+  const check = async (name: string, fn: () => Promise<void>) => {
+    const t0 = Date.now();
+    try {
+      await fn();
+      results.push({ name, ok: true, ms: Date.now() - t0 });
+      say(`PASS ${name} (${Date.now() - t0} ms)`);
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      results.push({ name, ok: false, ms: Date.now() - t0, error });
+      say(`FAIL ${name} (${Date.now() - t0} ms): ${error}`);
+    }
+  };
+
+  t0 = Date.now();
   await check("browser-apis-real", async () => {
     const facts = await tabA.evaluate(async () => ({
       permission: Notification.permission,
@@ -572,6 +606,7 @@ try {
         window.smoke.setEnableInput({ categories: ["reply"] });
       });
     }
+    const posts = gatewayPosts.length;
     await Promise.all([tabA.click("#enable"), tabB.click("#enable")]);
     for (const page of [tabA, tabB]) {
       await page.waitForFunction(() => window.smoke.enables.length === 1, undefined, {
@@ -580,6 +615,13 @@ try {
       assert.deepEqual(await page.evaluate(() => window.smoke.enables.map((o) => o.ok)), [true]);
       await until(page, { status: "on", account: B, categories: ["reply"] });
     }
+    // The Web Lock: the second tab finds the registration made and creates nothing. (Without
+    // the lock both tabs create; the gateway may still end with one subscription.)
+    assert.deepEqual(
+      gatewayPosts.slice(posts).filter((p) => p === "/v1/subscriptions"),
+      ["/v1/subscriptions"],
+      "one create request",
+    );
     assert.equal(liveSubs(B).length, 1, "one gateway subscription");
     // One browser subscription for both accounts.
     assert.equal(liveSubs(B)[0]?.endpoint, liveSubs(A)[0]?.endpoint);
@@ -659,16 +701,13 @@ try {
     assert.deepEqual(pageErrors, []);
   });
 } finally {
-  pageLogs = await tabA.evaluate(() => window.smoke.logs).catch(() => []);
-  clearInterval(forwarder);
-  await forwarding.catch(() => undefined);
-  await browser.close();
-  await gateway.stop().catch(() => undefined);
-  await relay.stop();
-  await pushService.stop();
-  site.closeAllConnections();
-  await new Promise((r) => site.close(r));
-  rmSync(dir, { recursive: true, force: true });
+  for (const undo of cleanups.reverse()) {
+    try {
+      await undo();
+    } catch {
+      // Best effort: the rest still runs.
+    }
+  }
 }
 
 const failed = results.filter((r) => !r.ok);

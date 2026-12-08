@@ -102,20 +102,42 @@ document.getElementById("enable")?.addEventListener("click", () => {
   void push.enable(enableInput).then((o) => enables.push(o));
 });
 
-/** Asks the Service Worker's smoke hook and waits for its answer. */
+/**
+ * Asks the Service Worker's smoke hook and waits for its answer: rejects with the hook's error,
+ * or after 10 s without one, so a broken path fails a check instead of hanging the smoke.
+ */
 const askWorker = async (message: Record<string, unknown>): Promise<unknown> => {
   const reg = await registration;
   const worker = reg.active ?? (await navigator.serviceWorker.ready).active;
   const id = bytesToHex(crypto.getRandomValues(new Uint8Array(8)));
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      navigator.serviceWorker.removeEventListener("message", listener);
+    };
+    const timer = setTimeout(() => {
+      done();
+      reject(new Error(`the worker did not answer ${String(message.type)} within 10 s`));
+    }, 10_000);
     const listener = (e: MessageEvent) => {
-      if ((e.data as { id?: string } | null)?.id === id) {
-        navigator.serviceWorker.removeEventListener("message", listener);
-        resolve(e.data);
+      const data = e.data as { id?: string; error?: string } | null;
+      if (data?.id !== id) {
+        return;
+      }
+      done();
+      if (data.error !== undefined) {
+        reject(new Error(`the worker failed ${String(message.type)}: ${data.error}`));
+      } else {
+        resolve(data);
       }
     };
     navigator.serviceWorker.addEventListener("message", listener);
-    worker?.postMessage({ ...message, id });
+    if (!worker) {
+      done();
+      reject(new Error("no active worker"));
+      return;
+    }
+    worker.postMessage({ ...message, id });
   });
 };
 

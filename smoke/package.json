@@ -1,12 +1,13 @@
 {
   "name": "@nostr-push/smoke",
   "version": "0.0.0",
-  "description": "Headless-browser smoke of the managed API against the reference gateway (not published)",
+  "description": "Headless-browser smoke of the managed API against the reference gateway, and of the README recipes (not published)",
   "license": "MIT",
   "type": "module",
   "private": true,
   "scripts": {
-    "smoke": "node --conditions=@nostr-push/source run.ts",
+    "smoke": "node --conditions=@nostr-push/source run.ts && node --conditions=@nostr-push/source recipes.ts",
+    "recipes": "node --conditions=@nostr-push/source recipes.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
@@ -15,6 +16,10 @@
     "@nostr-push/sdk": "workspace:*",
     "@nostr-push/sw": "workspace:*",
     "esbuild": "^0.28.2",
-    "playwright": "1.65.2"
+    "playwright": "1.65.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "svelte": "5.60.2",
+    "vue": "3.5.47"
   }
 }

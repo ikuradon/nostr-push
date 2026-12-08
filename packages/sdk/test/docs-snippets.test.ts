@@ -89,9 +89,16 @@ declare module "vue" {
   export interface ShallowRef<T> {
     value: T;
   }
+  export interface ComputedRef<T> {
+    readonly value: T;
+  }
   export function shallowRef<T>(value: T): ShallowRef<T>;
+  export function computed<T>(getter: () => T): ComputedRef<T>;
   export function onUnmounted(fn: () => void): void;
   export function watch<T>(source: () => T, cb: (value: T, old: T) => void): () => void;
+}
+declare module "nostr-login" {
+  export function init(options: object): Promise<void>;
 }
 declare module "nostr-tools/pure" {
   export function verifyEvent(event: unknown): boolean;

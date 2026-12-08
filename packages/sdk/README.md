@@ -255,26 +255,39 @@ The code blocks below are type-checked by the SDK's tests (the templates are not
 
 ### App wiring
 
-One module creates the manager, starts it on app load and maps taps to the app's routes:
+One module creates the manager, starts it on app load and maps taps to the app's routes. This
+one is for an app that logs in with nostr-login, which it loads lazily; an app without
+nostr-login leaves `presence` out (the manager then does not wait for a signer to settle):
 
 ```ts
 // file: push.ts
 import { createNostrPush, type NotificationClick } from "@nostr-push/sdk/manager";
 import { trackNostrLogin } from "@nostr-push/sdk/nostr-login";
 
-// Installed before nostr-login's init, so no nlAuth event is missed.
-export const presence = trackNostrLogin({ readyTimeoutMs: 10_000 });
+// Only with nostr-login. Installed before its init, so no nlAuth event is missed.
+const presence = trackNostrLogin({ readyTimeoutMs: 10_000 });
 
 export const push = createNostrPush({ gateway: "https://push.example.com", presence });
+
+/** nostr-login loaded lazily: once its init finished, nobody logged in need not wait 10 s. */
+export const loadLogin = async (): Promise<void> => {
+  const { init } = await import("nostr-login");
+  await init({});
+  presence.ready();
+};
 
 /** The route for a tap: the verified event of the active account, else the generic page. */
 export const routeOf = (click: NotificationClick): string =>
   click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications";
 
-/** On app load: taps go to the app's router; start() also settles `state.signer`. */
-export const startPush = (navigate: (path: string) => void): void => {
-  push.onNotificationClick((click) => navigate(routeOf(click)));
+/**
+ * On app load: taps go to the app's router; start() also settles `state.signer`. Returns the
+ * unsubscribe of the tap handler (an effect's cleanup, so React StrictMode keeps one handler).
+ */
+export const startPush = (navigate: (path: string) => void): (() => void) => {
+  const off = push.onNotificationClick((click) => navigate(routeOf(click)));
   void push.start();
+  return off;
 };
 
 /** From the app's login state: hex pubkey, `null` when signed out, `undefined` while loading. */
@@ -285,7 +298,13 @@ export const followAccount = (pubkey: string | null | undefined): Promise<void> 
 The settings pages below show the state, call `enable()` directly in the click handler (nothing
 awaited before it: on iOS the permission prompt and subscribe must follow the tap), let the
 user pick categories, ask for DM consent and offer "Load settings" and "Repair" when needed.
-They share a tiny helper that turns outcomes into text (put your i18n here):
+A checkbox shows the state, not the click: the handler puts the box back to the state, and the
+state ticks it once the change is made (so Cancel or a failed change leaves it as it was).
+While `on` with unknown settings (`desired: null`) the boxes are disabled until "Load
+settings": one tick would otherwise replace categories nobody has seen. A DM registration
+taken over from earlier code (`applied.dm` but not `desired.dm`) asks for consent again
+instead of a silent "Repair" that would turn DM off. They share a tiny helper that turns
+outcomes into text (put your i18n here):
 
 ```ts
 // file: outcome.ts
@@ -296,19 +315,24 @@ export const problem = (o: Outcome<unknown>): string | null => {
   if (o.ok) {
     return null;
   }
-  switch (o.action) {
-    case "tap":
+  switch (o.reason) {
+    case "needsUserGesture":
       return "Please press the button again.";
-    case "login":
-      return "Log in with a signing method first.";
-    case "repair":
-      return "Notifications need a repair.";
-    case "retry":
-      return "The push server cannot be reached. Try again later.";
-    case "openSettings":
+    case "permissionDenied":
       return "Notifications are blocked in the browser settings.";
+    case "noAccount":
+    case "signerUnavailable":
+      return "Log in with a signing method first.";
+    case "accountMismatch":
+    case "cancelled":
+      return "The account or the settings changed meanwhile; nothing was sent.";
+    case "needsRepair":
+      return "Notifications need a repair.";
+    case "retryLater":
+    case "failed":
+      return "The push server cannot be reached. Try again later.";
     default:
-      return `Could not change notifications (${o.reason}).`;
+      return `Could not change notifications (${o.reason}${o.detail ? `, ${o.detail}` : ""}).`;
   }
 };
 ```
@@ -338,13 +362,26 @@ The manager is a Svelte store: `$push` is the current state.
     void scope;
     consent = null;
   });
+  // On, but the settings are not known yet: "Load settings" first.
+  const notLoaded = $derived($push.status === "on" && $push.desired === null);
+  // DM taken over from earlier code: it needs the user's consent again.
+  const dmAgain = $derived($push.applied?.dm === true && $push.desired?.dm === false);
 
   const run = async (op: Promise<Outcome<unknown>>) => {
     message = problem(await op);
   };
-  const toggle = (c: PublicCategory) => {
+  const toggle = (box: HTMLInputElement, c: PublicCategory) => {
     const chosen = $push.desired?.categories ?? [];
+    box.checked = chosen.includes(c); // the state ticks it once the change is made
     void run(push.setCategories(chosen.includes(c) ? chosen.filter((x) => x !== c) : [...chosen, c]));
+  };
+  const dmChanged = (box: HTMLInputElement) => {
+    box.checked = $push.desired?.dm ?? false; // also after Cancel or a failed setDm
+    if ($push.desired?.dm) {
+      void run(push.setDm(false));
+    } else {
+      consent = push.createDmConsent();
+    }
   };
   const agree = () => {
     if (consent) {
@@ -364,12 +401,16 @@ The manager is a Svelte store: `$push` is the current state.
       disabled={$push.status !== "off" || $push.busy !== null || $push.signer === "pending"}
       onclick={() => run(push.enable())}>Turn on</button>
   {/if}
-  {#if $push.status === "on" && $push.desired === null}
+  {#if notLoaded}
     <button onclick={() => run(push.refresh())}>Load settings</button>
   {/if}
   {#each $push.gateway?.categories ?? [] as c}
     <label>
-      <input type="checkbox" checked={$push.desired?.categories.includes(c)} onchange={() => toggle(c)} />
+      <input
+        type="checkbox"
+        disabled={notLoaded}
+        checked={$push.desired?.categories.includes(c) ?? false}
+        onchange={(e) => toggle(e.currentTarget, c)} />
       {c}
     </label>
   {/each}
@@ -377,10 +418,20 @@ The manager is a Svelte store: `$push` is the current state.
     <label>
       <input
         type="checkbox"
+        disabled={notLoaded}
         checked={$push.desired?.dm ?? false}
-        onchange={() => ($push.desired?.dm ? run(push.setDm(false)) : (consent = push.createDmConsent()))} />
+        onchange={(e) => dmChanged(e.currentTarget)} />
       Direct messages
     </label>
+  {/if}
+  {#if dmAgain}
+    <p>
+      Direct messages need your consent again.
+      <button onclick={() => (consent = push.createDmConsent())}>Keep them</button>
+      <button onclick={() => run(push.repair())}>Turn them off</button>
+    </p>
+  {:else if $push.attention === "repair" || $push.attention === "pending"}
+    <button onclick={() => run(push.repair())}>Repair</button>
   {/if}
   {#if consent}
     <dialog open>
@@ -389,14 +440,11 @@ The manager is a Svelte store: `$push` is the current state.
       <button onclick={() => (consent = null)}>Cancel</button>
     </dialog>
   {/if}
-  {#if $push.attention === "repair" || $push.attention === "pending"}
-    <button onclick={() => run(push.repair())}>Repair</button>
-  {/if}
   {#if message}<p role="alert">{message}</p>{/if}
 {/if}
 ```
 
-Wire it in the root layout: `startPush(goto)` on mount (SvelteKit: also
+Wire it in the root layout: `onMount(() => startPush(goto))` (SvelteKit: also
 `clearTapFragment: (url) => goto(url, { replaceState: true })` in `createNostrPush`), and
 `$effect(() => void followAccount(session.pubkey))` from the app's login state.
 
@@ -424,8 +472,15 @@ export function PushSettings() {
 
   const run = async (op: Promise<Outcome<unknown>>) => setMessage(problem(await op));
   const chosen = state.desired?.categories ?? [];
+  // On, but the settings are not known yet: "Load settings" first.
+  const notLoaded = state.status === "on" && state.desired === null;
+  // DM taken over from earlier code: it needs the user's consent again.
+  const dmAgain = state.applied?.dm === true && state.desired?.dm === false;
+  // Controlled boxes: React puts them back to the state after the click.
   const toggle = (c: PublicCategory) =>
     run(push.setCategories(chosen.includes(c) ? chosen.filter((x) => x !== c) : [...chosen, c]));
+  const dmChanged = () =>
+    state.desired?.dm ? run(push.setDm(false)) : setConsent(push.createDmConsent());
   const agree = () => {
     if (consent) {
       void run(push.setDm(consent));
@@ -453,25 +508,39 @@ export function PushSettings() {
           Turn on
         </button>
       )}
-      {state.status === "on" && state.desired === null && (
-        <button onClick={() => run(push.refresh())}>Load settings</button>
-      )}
+      {notLoaded && <button onClick={() => run(push.refresh())}>Load settings</button>}
       {state.gateway?.categories.map((c) => (
         <label key={c}>
-          <input type="checkbox" checked={chosen.includes(c)} onChange={() => toggle(c)} /> {c}
+          <input
+            type="checkbox"
+            disabled={notLoaded}
+            checked={chosen.includes(c)}
+            onChange={() => toggle(c)}
+          />{" "}
+          {c}
         </label>
       ))}
       {state.gateway?.dmOffered && (
         <label>
           <input
             type="checkbox"
+            disabled={notLoaded}
             checked={state.desired?.dm ?? false}
-            onChange={() =>
-              state.desired?.dm ? run(push.setDm(false)) : setConsent(push.createDmConsent())
-            }
+            onChange={dmChanged}
           />{" "}
           Direct messages
         </label>
+      )}
+      {dmAgain ? (
+        <p>
+          Direct messages need your consent again.{" "}
+          <button onClick={() => setConsent(push.createDmConsent())}>Keep them</button>
+          <button onClick={() => run(push.repair())}>Turn them off</button>
+        </p>
+      ) : (
+        (state.attention === "repair" || state.attention === "pending") && (
+          <button onClick={() => run(push.repair())}>Repair</button>
+        )
       )}
       {consent && (
         <dialog open>
@@ -482,9 +551,6 @@ export function PushSettings() {
           <button onClick={() => setConsent(null)}>Cancel</button>
         </dialog>
       )}
-      {(state.attention === "repair" || state.attention === "pending") && (
-        <button onClick={() => run(push.repair())}>Repair</button>
-      )}
       {message && <p role="alert">{message}</p>}
     </section>
   );
@@ -492,8 +558,9 @@ export function PushSettings() {
 ```
 
 Wire it at the root: `useEffect(() => startPush(navigate), [])` with the router's `navigate`
-(once per page; `start()` is idempotent) and `useEffect(() => void followAccount(pubkey),
-[pubkey])` from the login state.
+(the returned unsubscribe is the cleanup, so StrictMode's second run leaves one tap handler;
+`start()` is idempotent) and `useEffect(() => void followAccount(pubkey), [pubkey])` from the
+login state.
 
 ### Vue
 
@@ -506,7 +573,7 @@ import {
   type Outcome,
   type PublicCategory,
 } from "@nostr-push/sdk/manager";
-import { onUnmounted, shallowRef, watch } from "vue";
+import { computed, onUnmounted, shallowRef, watch } from "vue";
 import { problem } from "./outcome";
 import { push } from "./push";
 
@@ -526,15 +593,25 @@ watch(
     consent.value = null;
   },
 );
+// On, but the settings are not known yet: "Load settings" first.
+const notLoaded = computed(() => state.value.status === "on" && state.value.desired === null);
+// DM taken over from earlier code: it needs the user's consent again.
+const dmAgain = computed(
+  () => state.value.applied?.dm === true && state.value.desired?.dm === false,
+);
 
 async function run(op: Promise<Outcome<unknown>>) {
   message.value = problem(await op);
 }
-function toggle(c: PublicCategory) {
+function toggle(e: Event, c: PublicCategory) {
   const chosen = state.value.desired?.categories ?? [];
+  // The state ticks the box once the change is made.
+  (e.target as HTMLInputElement).checked = chosen.includes(c);
   void run(push.setCategories(chosen.includes(c) ? chosen.filter((x) => x !== c) : [...chosen, c]));
 }
-function dmChanged() {
+function dmChanged(e: Event) {
+  // Also after Cancel or a failed setDm.
+  (e.target as HTMLInputElement).checked = state.value.desired?.dm ?? false;
   if (state.value.desired?.dm) {
     void run(push.setDm(false));
   } else {
@@ -557,26 +634,39 @@ function agree() {
       v-else
       :disabled="state.status !== 'off' || state.busy !== null || state.signer === 'pending'"
       @click="run(push.enable())">Turn on</button>
-    <button v-if="state.status === 'on' && state.desired === null" @click="run(push.refresh())">Load settings</button>
+    <button v-if="notLoaded" @click="run(push.refresh())">Load settings</button>
     <label v-for="c in state.gateway?.categories ?? []" :key="c">
-      <input type="checkbox" :checked="state.desired?.categories.includes(c)" @change="toggle(c)" /> {{ c }}
+      <input
+        type="checkbox"
+        :disabled="notLoaded"
+        :checked="state.desired?.categories.includes(c) ?? false"
+        @change="toggle($event, c)" /> {{ c }}
     </label>
     <label v-if="state.gateway?.dmOffered">
-      <input type="checkbox" :checked="state.desired?.dm ?? false" @change="dmChanged" /> Direct messages
+      <input type="checkbox" :disabled="notLoaded" :checked="state.desired?.dm ?? false" @change="dmChanged" />
+      Direct messages
     </label>
+    <p v-if="dmAgain">
+      Direct messages need your consent again.
+      <button @click="consent = push.createDmConsent()">Keep them</button>
+      <button @click="run(push.repair())">Turn them off</button>
+    </p>
+    <button v-else-if="state.attention === 'repair' || state.attention === 'pending'" @click="run(push.repair())">
+      Repair
+    </button>
     <dialog v-if="consent" open>
       <p v-for="s in DM_CONSENT_STATEMENTS" :key="s.id">{{ s.en }}</p>
       <button @click="agree">Agree</button>
       <button @click="consent = null">Cancel</button>
     </dialog>
-    <button v-if="state.attention === 'repair' || state.attention === 'pending'" @click="run(push.repair())">Repair</button>
     <p v-if="message" role="alert">{{ message }}</p>
   </section>
 </template>
 ```
 
-Wire it in the root component: `startPush((path) => router.push(path))` in `setup` and
-`watch(pubkey, (p) => void followAccount(p), { immediate: true })` from the login state.
+Wire it in the root component: `onUnmounted(startPush((path) => router.push(path)))` in
+`setup` and `watch(pubkey, (p) => void followAccount(p), { immediate: true })` from the login
+state.
 
 ### DM consent
 

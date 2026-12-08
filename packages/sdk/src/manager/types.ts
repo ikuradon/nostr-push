@@ -196,11 +196,14 @@ export interface UpkeepOptions {
 /**
  * Relays the user approved for reading tapped events: the only relays a tapped event is
  * fetched from and accepted from. A function may wait for the app's settings (bounded by
- * `tapTimeouts.relays`).
+ * `tapTimeouts.relays`); `signal` aborts when that bound passes or the manager is disposed.
  */
 export type RelaySource =
   | readonly string[]
-  | ((account: string) => readonly string[] | Promise<readonly string[]>);
+  | ((
+      account: string,
+      opts: { signal: AbortSignal },
+    ) => readonly string[] | Promise<readonly string[]>);
 
 /**
  * A notification click (design §7). Only `verified` and `target` come from a checked event;

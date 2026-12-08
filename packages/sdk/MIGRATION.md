@@ -110,6 +110,8 @@ widened union needs the new value):
 - `setAccount` accepts `undefined`: the account is unknown again (as before the first call).
 - `PushState.busy` gains `"loadGateway"`: `start()` (or a reload after another tab moved the
   device) fetches the gateway's metadata; a failure is in `lastOutcome`.
+- A `RelaySource` function is called as `(account, { signal })`; `signal` aborts once
+  `tapTimeouts.relays` passed or on `dispose()`. One-argument functions keep working.
 
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and

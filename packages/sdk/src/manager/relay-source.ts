@@ -59,10 +59,20 @@ export const approvedRelays = async (
   const bounded = <T>(p: Promise<T>, fallback: T, until = budgetMs): Promise<T> =>
     withTimeout(p, Math.max(0, start + until - Date.now()), "relays").catch(() => fallback);
   if (source !== undefined) {
+    // The app's wait is told to stop when the budget ends (or the manager is disposed).
+    const ctl = new AbortController();
+    const stop = () => ctl.abort();
+    ctx.signal.addEventListener("abort", stop);
     const relays = await bounded(
-      Promise.resolve().then(() => (typeof source === "function" ? source(account) : source)),
-      [],
+      Promise.resolve().then(() =>
+        typeof source === "function" ? source(account, { signal: ctl.signal }) : source,
+      ),
+      undefined,
     );
+    ctx.signal.removeEventListener("abort", stop);
+    if (!relays) {
+      stop(); // timed out or failed
+    }
     return Array.isArray(relays) ? normalizeRelays(relays) : [];
   }
   const store = ctx.store();

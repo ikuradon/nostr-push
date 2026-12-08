@@ -1148,3 +1148,66 @@ describe("F10: a tap for another account than the known active one ends early", 
     w.t.push.dispose();
   });
 });
+
+describe("F8: a RelaySource function gets a signal", () => {
+  const fast = { account: 300, relays: 300, fetch: 1500 };
+
+  it("one-argument functions keep working; an answer in time leaves the signal alone", async () => {
+    let signal: AbortSignal | undefined;
+    const oneArg = (account: string) => (account === ME ? [READ] : []);
+    const w = await ready(world(standard(), { options: { relays: oneArg } }));
+    expect((await warm(w)).verified?.relay).toBe(READ);
+    const v = await ready(
+      world(standard(), {
+        options: {
+          relays: (_a, opts) => {
+            signal = opts.signal;
+            return [READ];
+          },
+        },
+      }),
+    );
+    expect((await warm(v)).verified?.relay).toBe(READ);
+    expect(signal?.aborted).toBe(false);
+    w.t.push.dispose();
+    v.t.push.dispose();
+  });
+
+  it("aborted when tapTimeouts.relays passes", async () => {
+    let signal: AbortSignal | undefined;
+    const w = await ready(
+      world(standard(), {
+        options: {
+          tapTimeouts: fast,
+          relays: (_a, opts) => {
+            signal = opts.signal;
+            return new Promise(() => {});
+          },
+        },
+      }),
+    );
+    expect((await warm(w)).failure).toBe("noRelays");
+    expect(signal?.aborted).toBe(true);
+    w.t.push.dispose();
+  });
+
+  it("aborted by dispose()", async () => {
+    let signal: AbortSignal | undefined;
+    const w = await ready(
+      world(standard(), {
+        options: {
+          tapTimeouts: { ...fast, relays: 5000 },
+          relays: (_a, opts) => {
+            signal = opts.signal;
+            return new Promise(() => {});
+          },
+        },
+      }),
+    );
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await until(() => signal !== undefined);
+    expect(signal?.aborted).toBe(false);
+    w.t.push.dispose();
+    expect(signal?.aborted).toBe(true);
+  });
+});

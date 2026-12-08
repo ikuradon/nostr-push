@@ -85,6 +85,13 @@ const other = (
 
 const TABLE: [string, unknown, Expected, string][] = [
   other("UnsupportedGatewayError", new UnsupportedGatewayError("2"), "gatewayUnsupported", "none"),
+  other(
+    "UnsupportedGatewayError without a version (not gateway metadata)",
+    new UnsupportedGatewayError(undefined),
+    "refused",
+    "none",
+    "notAGateway",
+  ),
   other("SignerMismatchError", new SignerMismatchError("a", "b"), "accountMismatch", "login"),
   other("NeedsSignerError", new NeedsSignerError(), "needsRepair", "repair"),
   other("SignerUnavailableError", new SignerUnavailableError("no"), "signerUnavailable", "login"),

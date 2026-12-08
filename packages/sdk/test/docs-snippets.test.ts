@@ -202,3 +202,164 @@ describe("README and MIGRATION code type-checks", () => {
     expect(r.output).not.toMatch(/PushSettings|push\.ts|outcome\.ts|lazy\.ts|legacy/);
   }, 60_000);
 });
+
+/**
+ * README's `lazy.ts`, run (not only type-checked) against a fake `@nostr-push/sdk/manager`
+ * whose `start()` never resolves, as when the upkeep waits for another tab's lock (P5 D1, D4).
+ */
+describe("README lazy.ts runs", () => {
+  interface FakeManager {
+    calls: string[];
+    handlers: ((click: unknown) => void)[];
+  }
+  interface Env {
+    created: FakeManager[];
+    swListeners: ((e: { data: unknown }) => void)[];
+    lazy: {
+      loadPush(): Promise<unknown>;
+      routerReady(go: (path: string) => void): void;
+      receive(data: unknown): void;
+    };
+  }
+
+  /**
+   * `href` is the page URL; `browser: "none"` evaluates the module with no `navigator` and no
+   * `location` (server render), `"noServiceWorker"` with a `navigator` that has no Service Worker.
+   */
+  const load = async (
+    href = "https://app.example/",
+    browser: "full" | "none" | "noServiceWorker" = "full",
+  ): Promise<Env> => {
+    const { build } = await import("esbuild");
+    const code = snippets("README.md").find((s) => s.file === "lazy.ts")?.code ?? "";
+    const out = await build({
+      stdin: { contents: code, loader: "ts", resolveDir: sdk },
+      bundle: true,
+      write: false,
+      format: "iife",
+      globalName: "lazy",
+      conditions: ["@nostr-push/source"],
+      logLevel: "error",
+      plugins: [
+        {
+          name: "fake-manager",
+          setup(b) {
+            b.onResolve({ filter: /^@nostr-push\/sdk\/manager$/ }, () => ({
+              path: "manager",
+              namespace: "fake",
+            }));
+            b.onLoad({ filter: /.*/, namespace: "fake" }, () => ({
+              loader: "js",
+              contents: `export const createNostrPush = (opts) => {
+                const m = { calls: ["create " + JSON.stringify(opts.listen)], handlers: [] };
+                env.created.push(m);
+                return Object.assign(m, {
+                  setAccount: async (a) => { m.calls.push("setAccount " + a); },
+                  start: () => { m.calls.push("start"); return new Promise(() => {}); },
+                  handleMessage: async (d) => { m.calls.push("handleMessage " + d.type); return true; },
+                  onNotificationClick: (h) => { m.calls.push("onNotificationClick"); m.handlers.push(h); return () => {}; },
+                  dispose: () => {},
+                });
+              };`,
+            }));
+          },
+        },
+      ],
+    });
+    const env = { created: [], swListeners: [] } as unknown as Env;
+    const navigator = {
+      serviceWorker: {
+        addEventListener: (_: string, l: (e: { data: unknown }) => void) => env.swListeners.push(l),
+        startMessages: () => {},
+      },
+    };
+    const run = new Function(
+      "env",
+      "navigator",
+      "location",
+      `${out.outputFiles[0]?.text}; return lazy;`,
+    );
+    env.lazy =
+      browser === "none"
+        ? run(env, undefined, undefined)
+        : run(env, browser === "full" ? navigator : {}, new URL(href));
+    return env;
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  it("forwards a message without waiting for start(); clicks reach the router once it is ready", async () => {
+    const env = await load();
+    for (const l of env.swListeners) {
+      l({ data: { type: "nostr-push:click", notification: {} } });
+    }
+    await settle();
+    const [m] = env.created;
+    expect(m?.calls).toEqual([
+      `create {"serviceWorkerMessages":false}`,
+      "setAccount undefined",
+      "start",
+      "handleMessage nostr-push:click",
+    ]);
+    // No handler until the router is ready: the manager keeps the click meanwhile.
+    expect(m?.handlers).toHaveLength(0);
+    const paths: string[] = [];
+    env.lazy.routerReady((p) => paths.push(p));
+    expect(m?.handlers).toHaveLength(1);
+    m?.handlers[0]?.({ target: { id: "ab" }, forActiveAccount: true });
+    m?.handlers[0]?.({ forActiveAccount: true });
+    expect(paths).toEqual(["/e/ab", "/notifications"]);
+  });
+
+  it("evaluates without browser globals (server render) and without a Service Worker", async () => {
+    for (const browser of ["none", "noServiceWorker"] as const) {
+      const env = await load("https://app.example/#nostr-push-tap=abc", browser);
+      expect(env.swListeners).toHaveLength(0);
+      env.lazy.routerReady(() => {});
+      await settle();
+      // No tap fragment read without `location`; with it, the tap still loads the manager.
+      expect(env.created).toHaveLength(browser === "none" ? 0 : 1);
+    }
+  });
+
+  it("receive(data) takes messages an inline buffer kept: nostr-push ones only", async () => {
+    const env = await load();
+    env.lazy.receive({ type: "share-target" });
+    await settle();
+    expect(env.created).toHaveLength(0);
+    env.lazy.receive({ type: "nostr-push:click", notification: {} });
+    await settle();
+    expect(env.created[0]?.calls).toContain("handleMessage nostr-push:click");
+  });
+
+  it("a router ready before the load gets the clicks of the manager loaded later (cold tap)", async () => {
+    const env = await load("https://app.example/#nostr-push-tap=abc");
+    const paths: string[] = [];
+    env.lazy.routerReady((p) => paths.push(p));
+    await env.lazy.loadPush();
+    expect(env.created).toHaveLength(1);
+    expect(env.created[0]?.handlers).toHaveLength(1);
+    expect(env.created[0]?.calls).toContain("start");
+  });
+});
+
+describe("the package ships what its docs link to (P5 D3)", () => {
+  it("every relative link of README.md and MIGRATION.md is a file in package.json `files`", () => {
+    const { files } = JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")) as {
+      files: string[];
+    };
+    const links = ["README.md", "MIGRATION.md"].flatMap((doc) =>
+      [...readFileSync(join(sdk, doc), "utf8").matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)]
+        .map((m) => m[1] ?? "")
+        // Not URLs, and not the repository's files outside the package (the NIP).
+        .filter((href) => !/^[a-z]+:/.test(href) && !href.startsWith("../")),
+    );
+    expect(links).toEqual(expect.arrayContaining(["MIGRATION.md", "docs/ios-checklist.md"]));
+    for (const href of links) {
+      expect(readFileSync(join(sdk, href), "utf8").length, href).toBeGreaterThan(0);
+      // README and LICENSE are always packed; anything else must be listed.
+      const shipped =
+        href === "README.md" || files.some((f) => href === f || href.startsWith(`${f}/`));
+      expect(shipped, `${href} is not in files`).toBe(true);
+    }
+  });
+});

@@ -1233,3 +1233,39 @@ describe("F4: one log-safe line per delivered click", () => {
     w.t.push.dispose();
   });
 });
+
+describe("lazy loading: start() called, not awaited, before handleMessage (README, P5 D1)", () => {
+  for (const name of ["default relay source", "app relays"] as const) {
+    it(`${name}: a click is verified while the upkeep waits for another tab's lock`, async () => {
+      const w = world(standard(), {
+        options: {
+          listen: { serviceWorkerMessages: false },
+          ...(name === "app relays" ? { relays: [READ] } : {}),
+        },
+      });
+      // Another tab holds the nostr-push lock (e.g. its operation waits for a signer prompt).
+      let release = () => {};
+      void w.t.locks.request(
+        "nostr-push",
+        () =>
+          new Promise<void>((r) => {
+            release = r;
+          }),
+      );
+      void w.t.push.setAccount(ME);
+      let started = false;
+      void w.t.push.start().then(() => {
+        started = true;
+      });
+      expect(await w.t.push.handleMessage({ type: MESSAGE_CLICK, notification: routing() })).toBe(
+        true,
+      );
+      await until(() => w.clicks.length > 0);
+      expect(w.clicks[0]).toMatchObject({ verified: { event: reply, relay: READ } });
+      expect(started).toBe(false);
+      release();
+      await until(() => started);
+      w.t.push.dispose();
+    });
+  }
+});

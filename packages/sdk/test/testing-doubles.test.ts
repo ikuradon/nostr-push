@@ -208,6 +208,57 @@ describe("createFakeGateway", () => {
   });
 });
 
+describe("createFakeGateway: down and metadata reads (P5 F4)", () => {
+  it("down: every request fails as a network error, unrecorded, until cleared", async () => {
+    const gateway = createFakeGateway();
+    const c = client(gateway);
+    gateway.down = true;
+    await expect(c.metadata(true)).rejects.toThrow(TypeError);
+    await expect(c.create({ subscription: subscription("a") })).rejects.toThrow("network error");
+    await expect(c.create({ subscription: subscription("a") })).rejects.toThrow("network error");
+    expect(gateway.seen).toHaveLength(0);
+    expect(gateway.subs.size).toBe(0);
+    gateway.down = false;
+    await c.create({ subscription: subscription("a") });
+    expect(gateway.subs.size).toBe(1);
+  });
+
+  it("records metadata reads in seen", async () => {
+    const gateway = createFakeGateway();
+    await client(gateway).metadata(true);
+    expect(gateway.seen).toEqual([
+      { method: "GET", path: "/.well-known/nostr-push.json", auth: "none" },
+    ]);
+  });
+
+  it("down models a gateway outage across the start() load and its upkeep retry", async () => {
+    const t = createTestPush();
+    await t.push.start();
+    await t.push.setAccount(t.signer.pubkey);
+    await idle(t.push);
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    const tab = createTestPush({
+      gateway: t.gateway,
+      store: t.store,
+      signer: t.signer,
+      pushManager: t.pushManager,
+      locks: t.locks,
+      channels: t.channels,
+    });
+    t.gateway.down = true;
+    const reads = () => t.gateway.seen.filter((s) => s.path === "/.well-known/nostr-push.json");
+    const before = reads().length;
+    await tab.push.start();
+    await tab.push.setAccount(t.signer.pubkey);
+    await idle(tab.push);
+    expect(tab.push.state).toMatchObject({ gateway: null, deviceGateway: t.gateway.origin });
+    expect(reads()).toHaveLength(before);
+    t.gateway.down = false;
+    expect((await tab.push.setGateway(t.gateway.origin)).ok).toBe(true);
+    expect(reads()).toHaveLength(before + 1);
+  });
+});
+
 describe("factories and the manager on fakes", () => {
   it("each factory gives its fake", () => {
     expect(fakePushManager()).toBeInstanceOf(FakePushManager);

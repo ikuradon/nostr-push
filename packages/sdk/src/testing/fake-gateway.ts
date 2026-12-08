@@ -75,6 +75,11 @@ export class FakeGateway {
   denied = new Set<string>();
   /** Requests to other origins (e.g. a relay's NIP-11 document); default 404, never recorded. */
   elsewhere: typeof fetch = nowhere;
+  /**
+   * While `true` every request to this origin fails as a network error (a `TypeError`, as
+   * `fetch` throws) and is not recorded: the gateway is down until set back to `false`.
+   */
+  down = false;
 
   constructor(origin = "https://push.example.com", meta: Partial<GatewayMetadata> = {}) {
     this.origin = origin;
@@ -205,6 +210,9 @@ export class FakeGateway {
     if (new URL(url).origin !== this.origin) {
       return this.elsewhere(input, init);
     }
+    if (this.down) {
+      throw new TypeError("network error");
+    }
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? init.body : undefined;
     const headers = new Headers(init?.headers);
@@ -247,6 +255,7 @@ export class FakeGateway {
     body: string | undefined,
   ): Promise<Response> {
     if (path === "/.well-known/nostr-push.json") {
+      this.seen.push({ method, path, auth: "none" });
       return this.#json(200, this.meta);
     }
     if (body && body.length > this.maxBodyBytes) {

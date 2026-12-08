@@ -71,12 +71,20 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
   accepted yet; the next edit or `repair()` applies it), `permission` (notifications blocked).
 - `busy`: what runs in this tab (`enable`, `disable`, `update`, `repair`, `upkeep`, `refresh`;
   `loadGateway` while `start()` fetches the gateway's metadata; a failure is then in
-  `lastOutcome`, and `setGateway(origin)` retries).
-- `lastOutcome`: the last failed operation of this tab (cleared by the next success).
+  `lastOutcome`, and `setGateway(state.deviceGateway)` retries).
+- `lastOutcome`: the last failed operation of this tab (cleared by the next success), the
+  outcome the operation returned with its name in `op`, as in the `log` line (`enable`,
+  `setCategories`, `setGateway`, …; `loadGateway` for the gateway load of `start()`), so a page
+  can tell a failed gateway load from another failure.
 - `gateway` (`GatewayInfo`: origin, advertised categories, `dmOffered`, …): the device's
   gateway once loaded. It is the truth about the gateway: after a failed load that a later
   upkeep or `setGateway(origin)` recovered, `gateway` is set while `lastOutcome` may still hold
   the old failure.
+- `deviceGateway`: the origin of the gateway this device has live registrations at (of any
+  account, also while signed out), loaded or not; `null` without registrations. While it is set
+  and `gateway` is `null`, the gateway's metadata did not load: offer "Retry" with
+  `setGateway(state.deviceGateway)` instead of asking the user for the URL again (`lastOutcome`
+  may already be cleared by another operation's success).
 - `signer`: `silent` / `interactive` / `none` / `unknown` from `presence`, and `pending` until
   `presence.whenReady()` resolved or 10 s passed. The wait starts only with `start()`,
   `setGateway` or an operation that signs, so call `start()` early (on app load), then disable
@@ -103,8 +111,10 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 - `setGateway(url, { verifyAccount })` is the "Load" button: `refused`/`gatewayInUse` while
   another gateway has live registrations (checked again right before it selects); it becomes
   `state.gateway` only when the whole call succeeds; the same origin again reloads its
-  metadata, also while registrations exist. `clearGateway()` forgets a loaded gateway no
-  account uses.
+  metadata, also while registrations exist. An origin that serves no nostr-push metadata (a
+  `404`, a web page, JSON without a `version`; a typo or a website) is `refused` with detail
+  `notAGateway` (action `none`: check the URL), never `needsRepair`; a network error or a `5xx`
+  is `retryLater`. `clearGateway()` forgets a loaded gateway no account uses.
 - `withClient(fn)` runs `fn` with the bound `NostrPushClient` under the lock; once the account
   changes, every request of that client is refused, bearer ones included. Do not call another
   manager operation inside it (it waits for the same lock).
@@ -218,7 +228,12 @@ push.onNotificationClick((click) => {
 - Only an `event` click of a public category is fetched; test, wake, activation, DM and other
   clicks are delivered as they are. It waits for its account (`tapTimeouts.account`, default
   10 s; else `failure: "otherAccount"`; while another known account is active, it ends after a
-  1 s grace instead, unless the account changes meanwhile), then fetches by id from the
+  1 s grace instead, unless the account changes meanwhile; while signed out, `null`, it waits
+  the whole time, since the app may still be restoring a session: an app whose `null` is final,
+  set only once its login state is known, passes a shorter `tapTimeouts.account`, such as
+  `3_000`; it is one bound from the click on, so it also limits how long the account may still
+  be unknown, `undefined`, while the login is restored: keep it longer than that takes, or a slow
+  cold start ends as `otherAccount`), then fetches by id from the
   **approved relays** only: `relays` when the app gives it (an array or
   `(account, { signal }) => relays`, where `signal` aborts once `tapTimeouts.relays` passed or
   on `dispose()`; authoritative, also when `[]`: then no attached relay is checked over NIP-11
@@ -707,6 +722,25 @@ listener in the first bundle, before `DOMContentLoaded`, and call `startMessages
 it: the browser queues the worker's messages only until `DOMContentLoaded` or
 `startMessages()`, so a listener added later loses those that came before.
 
+SvelteKit loads the app's code with a dynamic `import()` from an inline script, so its earliest
+app code, `src/hooks.client.ts`, may run after `DOMContentLoaded`: import `lazy.ts` there (not
+in a layout, which runs later still). A message the worker posts in the gap before it runs is
+lost; to close it, keep messages with an inline listener in `app.html` and, once `lazy.ts`
+listens, remove that listener (else a later message arrives twice) and pass what it kept to
+`receive` (the two blocks below). A notification tap that opens the page is not such a message:
+the fragment (`#nostr-push-tap=…`) is read whenever the code runs. `lazy.ts` touches browser
+globals only behind `typeof` checks, so a layout may import it (for `routerReady` and
+`followAccount`) also when its module is evaluated on the server.
+
+`start()` is called but not awaited before messages are forwarded: it resolves only after the
+upkeep, which takes the `nostr-push` lock (another tab may hold it, for example while a signer
+prompt is open) and may wait on the network. A click needs none of that: with the app's
+`relays` it needs no gateway at all, and the default relay source waits for the gateway load
+`start()` began (for up to half of `tapTimeouts.relays`, 4 s by default). Clicks reach the router only once it can navigate (`routerReady`): the
+manager keeps clicks that resolve before any handler exists (at most 32) and delivers them to
+the first one, so a test, wake or DM click, which needs no fetch and resolves at once, does not
+reach a router that is not ready yet.
+
 ```ts
 // file: lazy.ts
 import type { NostrPush } from "@nostr-push/sdk/manager";
@@ -716,6 +750,8 @@ import { isNostrPushMessage } from "@nostr-push/sw/messages";
 let account: string | null | undefined;
 let push: NostrPush | undefined;
 let loading: Promise<NostrPush> | undefined;
+// The router's navigate, once it can navigate.
+let go: ((path: string) => void) | undefined;
 
 // Until the manager runs, messages wait here; the first one loads it.
 const early: unknown[] = [];
@@ -723,12 +759,33 @@ let forward = (data: unknown): void => {
   early.push(data);
   void loadPush();
 };
-navigator.serviceWorker.addEventListener("message", (e) => {
-  if (isNostrPushMessage(e.data)) {
-    forward(e.data);
+/** A Service Worker message; also those an inline buffer in the page kept (see SvelteKit above). */
+export const receive = (data: unknown): void => {
+  if (isNostrPushMessage(data)) {
+    forward(data);
   }
-});
-navigator.serviceWorker.startMessages();
+};
+// Only in a browser with a Service Worker: the module may also be evaluated on the server.
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => receive(e.data));
+  navigator.serviceWorker.startMessages();
+}
+
+/** Clicks go to the router only once both exist; earlier ones wait in the manager. */
+const routeClicks = (): void => {
+  const navigate = go;
+  if (push && navigate) {
+    push.onNotificationClick((click) => {
+      navigate(click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications");
+    });
+  }
+};
+
+/** Once, when the router can navigate (SvelteKit: `routerReady(goto)` in the root layout's `onMount`). */
+export const routerReady = (navigate: (path: string) => void): void => {
+  go = navigate;
+  routeClicks();
+};
 
 /** One manager per page: every caller gets the same one. */
 export const loadPush = (): Promise<NostrPush> => {
@@ -738,12 +795,11 @@ export const loadPush = (): Promise<NostrPush> => {
       gateway: "https://push.example.com",
       listen: { serviceWorkerMessages: false },
     });
-    created.onNotificationClick((click) => {
-      location.assign(click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications");
-    });
     push = created;
+    routeClicks();
     void created.setAccount(account); // a tap waits for its account
-    await created.start(); // before handleMessage: a click needs the loaded gateway
+    // Not awaited (see above); called before handleMessage, so a click waits for its gateway load.
+    void created.start();
     forward = (data) => void created.handleMessage(data);
     for (const data of early.splice(0)) {
       forward(data);
@@ -766,14 +822,47 @@ export const followAccount = (pubkey: string | null | undefined): void => {
 };
 
 // The page was opened by a tap (`#nostr-push-tap=<id>`): load now, start() takes it.
-if (new URLSearchParams(location.hash.slice(1)).has("nostr-push-tap")) {
+if (
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.hash.slice(1)).has("nostr-push-tap")
+) {
   void loadPush();
 }
 ```
 
+SvelteKit, closing the gap before `hooks.client` runs:
+
+```html
+<!-- file: app.html -->
+<script>
+  // In <head>: keeps the worker's messages until lazy.ts listens.
+  window.pushEarly = [];
+  window.pushKeep = (e) => window.pushEarly.push(e.data);
+  navigator.serviceWorker?.addEventListener("message", window.pushKeep);
+</script>
+```
+
+```ts
+// file: hooks.client.ts
+import { receive } from "./lazy";
+
+// lazy.ts listens now (it ran above): stop the inline listener, then pass on what it kept.
+const page = window as unknown as {
+  pushKeep?: (e: MessageEvent) => void;
+  pushEarly?: unknown[];
+};
+if (page.pushKeep) {
+  navigator.serviceWorker?.removeEventListener("message", page.pushKeep);
+}
+for (const data of page.pushEarly?.splice(0) ?? []) {
+  receive(data);
+}
+```
+
 `@nostr-push/sw/messages` and `@nostr-push/sdk/nostr-login` import nothing else, so both fit in
-the app's first bundle. A router that must be ready before a cold tap is handled sets
-`listen: { coldTap: false }` too and calls `push.handleColdTap()` after `start()`.
+the app's first bundle. A router that must also handle the cold-tap fragment itself (its own
+URL clean-up) sets `listen: { coldTap: false }` too and calls `push.handleColdTap()` once it is
+ready, after `start()` was called.
 
 ### iOS
 
@@ -827,8 +916,10 @@ import { test } from "node:test";
 for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) test(c.name, c.run);
 ```
 
-- **Fakes**: `createFakeGateway({ metadata, maxSubscriptions })` (`failNext`, `hold`, `setGone`,
-  `expire`, the `seen` log), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
+- **Fakes**: `createFakeGateway({ metadata, maxSubscriptions })` (`failNext` for one request,
+  `down = true` for an outage: every request fails as a network error until set back, so the
+  retry of the upkeep right after a failed load at `start()` fails too; `hold`, `setGone`,
+  `expire`, the `seen` log, metadata reads included), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
   `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
   `fakePushManager()`, `fakeNotification(permission)`, `fakeServiceWorker()` (`postClick`,
   `postEndpointChanged`, `postSync`), `fakeLocks()`, `fakeBroadcastChannel()`, `FakeClock`.
@@ -985,6 +1076,8 @@ copy of the curve code. The SDK still recomputes the id and does every other che
   `Outcome`; build your own with `ok` and `fail`). `safeSummary(outcome)` is a log-safe line
   such as `refused gateway 429 limit` (a `detail` is printed only when it is one of the SDK's
   own codes, `OUTCOME_DETAILS`); do not log `cause`. A plain `TypeError` counts as a
-  network failure because `fetch` throws one.
+  network failure because `fetch` throws one. An `UnsupportedGatewayError` with a `version` is
+  `gatewayUnsupported`; without one (the answer was not gateway metadata) it is `refused`,
+  detail `notAGateway`.
 - `RecordStore.updateValue?(key, fn)` is an atomic read-modify-write of a stored value, with a
   synchronous `fn` (`undefined` writes nothing). The shipped stores implement it.

@@ -1,5 +1,6 @@
 /** The manager: state, persistence, account, gateway, listeners (design §3–§5). */
 import {
+  type GatewayMetadata,
   gatewayOrigin,
   isLowerHex,
   type Nip07Signer,
@@ -20,6 +21,7 @@ import {
   classifyError,
   type FailOutcome,
   fail,
+  notAGateway,
   type Outcome,
   ok,
   safeSummary,
@@ -152,6 +154,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   readonly defaultCategories: PublicCategory[] | undefined;
   readonly upkeepOptions: UpkeepOptions;
   readonly #opts: NostrPushOptions;
+  /** The origin of the `gateway` option. */
+  readonly #configured: string | undefined;
   readonly #presence: SignerPresence;
   readonly #signTimeoutMs: number;
   #store: RecordStore | undefined;
@@ -165,7 +169,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   #presenceSettled = false;
   #presenceReady: Promise<void> | undefined;
   #busy: Busy[] = [];
-  #lastOutcome: FailOutcome | null = null;
+  #lastOutcome: PushState["lastOutcome"] = null;
   #snapshot: PushState;
   readonly #listeners = new Set<(s: PushState) => void>();
   readonly #syncHandlers = new Set<(e: { account: string }) => void>();
@@ -213,9 +217,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (opts.defaultCategories !== undefined) {
       checkCategories(opts.defaultCategories);
     }
-    if (opts.gateway !== undefined) {
-      gatewayOrigin(opts.gateway); // throws for a URL that is not one
-    }
+    // Throws for a URL that is not one.
+    this.#configured = opts.gateway === undefined ? undefined : gatewayOrigin(opts.gateway);
     this.#opts = opts;
     this.#signTimeoutMs = ms;
     this.#presence = opts.presence ?? UNKNOWN_PRESENCE;
@@ -333,10 +336,15 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       signer: neverSigner(""),
       fetch: this.platform.fetch,
     });
+    let meta: GatewayMetadata | undefined;
     try {
-      return loadedGateway(loader.origin, await loader.metadata(true));
+      meta = await loader.metadata(true);
+      return loadedGateway(loader.origin, meta);
     } catch (e) {
-      return classifyError(e);
+      const o = classifyError(e);
+      // No metadata there (404), or metadata that cannot be read: not a nostr-push gateway
+      // (never `needsRepair`: no registration is wrong). Network errors and 5xx stay `retryLater`.
+      return meta || o.gateway?.status === 404 ? notAGateway(e) : o;
     }
   }
 
@@ -401,15 +409,15 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     });
   }
 
+  /** The origin of the device gateway while it has live registrations (`state.deviceGateway`). */
+  #deviceGateway(): string | undefined {
+    const d = this.#persisted?.device;
+    return liveRecords(this.#records, d?.api).length > 0 ? d?.gateway : undefined;
+  }
+
+  /** The device gateway while it has live registrations, else the configured one. */
   gatewayTarget(): string | undefined {
-    const configured =
-      this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
-    const s = this.#persisted;
-    const device = s?.device.gateway;
-    if (device && liveRecords(this.#records, s?.device.api).length > 0) {
-      return device;
-    }
-    return configured ?? device;
+    return this.#deviceGateway() ?? this.#configured ?? this.#persisted?.device.gateway;
   }
 
   pushManager(): Promise<PushManagerLike> {
@@ -471,30 +479,16 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   /** Every signer call bounded by `signTimeoutMs` (→ `signerUnavailable`). */
   #timed(signer: Nip07Signer): Nip07Signer {
-    const ms = this.#signTimeoutMs;
+    const timed = <T>(call: () => T | Promise<T>): Promise<T> =>
+      withTimeout(Promise.resolve().then(call), this.#signTimeoutMs, "signer");
     const nip44 = signer.nip44;
     return {
-      getPublicKey: () =>
-        withTimeout(
-          Promise.resolve().then(() => signer.getPublicKey()),
-          ms,
-          "signer",
-        ),
-      signEvent: (t) =>
-        withTimeout(
-          Promise.resolve().then(() => signer.signEvent(t)),
-          ms,
-          "signer",
-        ),
+      getPublicKey: () => timed(() => signer.getPublicKey()),
+      signEvent: (t) => timed(() => signer.signEvent(t)),
       ...(nip44
         ? {
             nip44: {
-              encrypt: (pubkey: string, text: string) =>
-                withTimeout(
-                  Promise.resolve().then(() => nip44.encrypt(pubkey, text)),
-                  ms,
-                  "signer",
-                ),
+              encrypt: (pubkey: string, text: string) => timed(() => nip44.encrypt(pubkey, text)),
             },
           }
         : {}),
@@ -607,6 +601,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
           ? this.presence(account)
           : "unknown",
       gateway: this.#gw ? structuredClone(this.#gw.info) : null,
+      deviceGateway: this.#deviceGateway() ?? null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,
       applied: a?.applied ? (applied as PushSettings) : null,
@@ -715,7 +710,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       // Its own entry (pushed above): the latest of its kind.
       this.#busy.splice(this.#busy.lastIndexOf(busy), 1);
     }
-    this.#lastOutcome = out.ok ? null : out;
+    // The outcome itself (also the caller's), named as in the log line.
+    this.#lastOutcome = out.ok ? null : Object.assign(out, { op: name });
     this.#log(name, out.ok ? "ok" : safeSummary(out));
     this.#emit();
     return out;
@@ -840,8 +836,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     });
     try {
       await this.read();
-      const configured =
-        this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
+      const configured = this.#configured;
       const target = this.gatewayTarget();
       if (target && (await this.#loadVisibly(target)).ok) {
         this.pushManager().catch(() => undefined);
@@ -849,7 +844,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       if (configured && target && configured !== target) {
         // The device gateway with live registrations wins over the configured one (a failed
         // load of it is reported first).
-        this.#lastOutcome ??= life.gatewayInUseOutcome();
+        this.#lastOutcome ??= { ...life.gatewayInUseOutcome(), op: "loadGateway" };
         this.#emit();
       }
     } catch {

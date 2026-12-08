@@ -43,6 +43,7 @@ const base = () => ({
   account: "${"a".repeat(64)}", otherAccounts: [], attention: null, lastOutcome: null,
   desired: { categories: ["reply"], dm: false }, applied: { categories: ["reply"], dm: false },
   gateway: { origin: "https://push.example.com", categories: ["reply", "mention"], dmOffered: true },
+  deviceGateway: "https://push.example.com",
 });
 let state = Object.freeze(base());
 const listeners = new Set();

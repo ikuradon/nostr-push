@@ -20,9 +20,13 @@ export class NostrPushError extends Error {
 
 /** Raised before talking to a gateway whose wire version this SDK does not implement. */
 export class UnsupportedGatewayError extends Error {
+  /** The `version` the metadata gave; `undefined` when the answer was not gateway metadata. */
+  readonly version: unknown;
+
   constructor(version: unknown) {
     super(`gateway wire version ${String(version)} is not supported`);
     this.name = "UnsupportedGatewayError";
+    this.version = version;
   }
 }
 

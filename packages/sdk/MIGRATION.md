@@ -116,6 +116,10 @@ widened union needs the new value):
 - A `RelaySource` function is called as `(account, { signal })`; `signal` aborts once
   `tapTimeouts.relays` passed or on `dispose()`. One-argument functions keep working.
 - `/manager` and `/manager/core` export `PUBLIC_CATEGORIES` and `isPublicCategory`.
+- `PushState.deviceGateway`: the origin of the gateway with live registrations on this device,
+  loaded or not (`setGateway(state.deviceGateway)` retries a failed load).
+- `PushState.lastOutcome.op`: the name of the operation that failed, as in the `log` line
+  (`loadGateway` for the gateway load of `start()`).
 
 Managed API behaviour an app can observe after upgrading from the preview:
 
@@ -132,10 +136,18 @@ Managed API behaviour an app can observe after upgrading from the preview:
   consented, so ask again.
 - `setGateway` selects the gateway only when the whole call succeeds; before, a failed account
   check or Service Worker wait left the new gateway selected.
+- An origin that serves no gateway metadata (`404`, a web page, JSON without a `version`) is
+  `refused` with detail `notAGateway` (action `none`) in `setGateway` and the load at `start()`;
+  before, a `404` was `needsRepair` (action `repair`) and a page `gatewayUnsupported`. The same
+  `classifyError` change applies to low-level code: an `UnsupportedGatewayError` without a
+  `version` is `notAGateway`.
 
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and
 `eventFetcherContract` (see the README's "Testing"). Nothing else imports it.
+Since the preview, `FakeGateway` has `down` (an outage: every request fails as a network error
+until it is set back) and records metadata reads (`GET /.well-known/nostr-push.json`) in
+`seen`: a test that counts `seen` entries filters them out by `path`.
 
 The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7`,
 `rx-nostr >= 3`). The new fetchers need newer versions; on older ones they find nothing, or a

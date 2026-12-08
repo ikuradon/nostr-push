@@ -72,6 +72,11 @@ export interface PushState {
   signer: SignerPresenceState | "pending";
   /** The device's gateway, once loaded. */
   gateway: GatewayInfo | null;
+  /**
+   * Origin of the gateway this device has live registrations at (of any account), loaded or
+   * not: after a failed load, `setGateway(deviceGateway)` retries without asking the user.
+   */
+  deviceGateway: string | null;
   /** For the active account: `loading` until the stored state is read and the account known. */
   status: "loading" | "noAccount" | "off" | "on";
   /** The user's choice (persisted). */
@@ -82,8 +87,11 @@ export interface PushState {
   attention: null | "repair" | "pending" | "permission";
   /** What runs in this tab; `loadGateway`: `start()` (or a reload) fetches the gateway's metadata. */
   busy: null | "enable" | "disable" | "update" | "repair" | "upkeep" | "refresh" | "loadGateway";
-  /** Last non-ok outcome of this tab (cleared by the next ok). */
-  lastOutcome: FailOutcome | null;
+  /**
+   * Last non-ok outcome of this tab (cleared by the next ok), with the operation's name `op`
+   * as in the `log` line (`loadGateway`: the gateway load of `start()` or a reload).
+   */
+  lastOutcome: (FailOutcome & { op: string }) | null;
   /** Other accounts with live registrations on this device. */
   otherAccounts: string[];
 }
@@ -234,7 +242,10 @@ export interface NotificationClick {
 export interface TapTimeouts {
   /**
    * Wait for the active account to be the notified one (ms, default 10000). While another known
-   * account is active the wait ends after 1 s (`otherAccount`) unless the account changes.
+   * account is active the wait ends after 1 s (`otherAccount`) unless the account changes; while
+   * signed out (`null`) it lasts the whole time: pass less if `null` is final in your app, but
+   * more than your login restore takes (the bound also covers the time the account is still
+   * `undefined`).
    */
   account?: number;
   /** Wait for the approved relays (ms, default 8000). */
@@ -320,8 +331,9 @@ export interface NostrPush {
   start(): Promise<void>;
   /**
    * Forward a Service Worker message (with `listen.serviceWorkerMessages: false`); `true` if it
-   * was nostr-push's. Call after `start()`: before it no gateway is loaded, and a click's
-   * default relay sources have no lookup relays (`noRelays`).
+   * was nostr-push's. Call after `start()` was called (it need not have resolved: a click waits
+   * for the gateway load it began): before it no gateway is loaded, and a click's default relay
+   * sources have no lookup relays (`noRelays`).
    */
   handleMessage(data: unknown): Promise<boolean>;
   /**

@@ -197,7 +197,8 @@ if (!result.ok) showError(result.reason, result.action);
   `signerNotReady` until it resolved.
 - **DM** is never a category: show `DM_CONSENT_STATEMENTS`, then pass
   `push.createDmConsent()` to `enable({ dm })` or `setDm`. A token from before an account
-  switch or a disable is refused (`cancelled`, `staleConsent`).
+  switch or a disable is refused (`cancelled`, `staleConsent`). A consent is for the gateway
+  it was given for: once another gateway is selected it is dropped and `desired.dm` is `false`.
 - **Storage and tabs**: one value in the `RecordStore` shared with the Service Worker
   (default `IndexedDbRecordStore`; a custom store must implement `updateValue`), changes under
   the `nostr-push` Web Lock, other tabs updated through `BroadcastChannel("nostr-push")`. An

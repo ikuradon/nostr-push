@@ -297,8 +297,9 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       // Never the first value under the key: bootstrap from the routing records first.
       await this.read();
     }
+    // `fn` gets a fresh copy (it may change it in place).
     const res = await update<ManagerState>(STATE_KEY, (cur) =>
-      fn(cur === undefined ? (this.#persisted ?? emptyState()) : normalize(cur)),
+      fn(normalize(cur ?? this.#persisted)),
     );
     this.#persisted = normalize(res.value);
     if (res.written) {
@@ -350,6 +351,21 @@ export class Manager implements NostrPush, Ctx, TapCtx {
    */
   #select(gw: LoadedGateway): void {
     this.#gw = gw;
+    // DM consent is for one gateway (design §5.2): with another one selected it is dropped,
+    // and the DM choice with it, so the state shows what `enable` would send.
+    void this.update((s) => {
+      let changed: ManagerState | undefined;
+      for (const a of Object.values(s.accounts)) {
+        if (a.dmConsent && a.dmConsent.gateway !== gw.origin) {
+          delete a.dmConsent;
+          if (a.desired) {
+            a.desired.dm = false;
+          }
+          changed = s;
+        }
+      }
+      return changed;
+    }).catch(() => undefined);
     if (!gw.attached) {
       const listed = gw.meta.attached_relays;
       gw.attached = confirmAttachedRelays(

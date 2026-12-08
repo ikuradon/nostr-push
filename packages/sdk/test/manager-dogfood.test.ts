@@ -1,7 +1,10 @@
 /** Fixes from the lumilumi dogfood (226 P2.5 findings B1, B2, F1-F13). */
-import { createTestPush, type TestPush } from "@nostr-push/sdk/testing";
+import { createTestPush, FakeGateway, idle, type TestPush } from "@nostr-push/sdk/testing";
 import { describe, expect, it } from "vitest";
 import type { NostrPushOptions, SignerPresence } from "../src/manager/index.ts";
+import { type ManagerState, STATE_KEY } from "../src/manager/state.ts";
+
+const CREATE = /^\/v1\/subscriptions$/;
 
 type Over = Parameters<typeof createTestPush>[0];
 
@@ -79,5 +82,71 @@ describe("B1: signing operations wait for the signer's start-up", () => {
     // setGateway waits for the presence: enable then goes through.
     expect((await late.push.setGateway(first.gateway.origin)).ok).toBe(true);
     expect((await late.push.enable()).ok).toBe(true);
+  });
+});
+
+/** A second gateway with its own origin and VAPID key; `fetch` reaches both. */
+const twoGateways = (t: TestPush) => {
+  const other = new FakeGateway("https://other.example.com");
+  const k = new Uint8Array(65).fill(7);
+  k[0] = 4;
+  other.meta.vapid_public_key = Buffer.from(k).toString("base64url");
+  const fetch: typeof globalThis.fetch = (input, init) =>
+    String(input).startsWith(other.origin)
+      ? other.fetch(input, init)
+      : t.gateway.fetch(input, init);
+  return { other, fetch };
+};
+
+const stored = async (t: TestPush, account: string) =>
+  ((await t.store.getValue(STATE_KEY)) as ManagerState).accounts[account];
+
+describe("B2: DM consent is bound to its gateway", () => {
+  it("consent while off for X, then Y loaded: desired.dm cleared, consent dropped, no dm sent", async () => {
+    const base = createTestPush();
+    const { other, fetch } = twoGateways(base);
+    const t = await ready({ gateway: base.gateway, options: { platform: { fetch } } });
+    const me = t.signer.pubkey;
+    expect((await t.push.setGateway(t.gateway.origin)).ok).toBe(true);
+    expect(await t.push.setDm(t.push.createDmConsent())).toEqual({ ok: true, value: null });
+    expect(t.push.state.desired?.dm).toBe(true);
+    expect((await stored(t, me))?.dmConsent).toEqual({ gateway: t.gateway.origin });
+    // The same gateway again keeps it.
+    expect((await t.push.setGateway(t.gateway.origin)).ok).toBe(true);
+    await idle(t.push);
+    expect(t.push.state.desired?.dm).toBe(true);
+
+    expect((await t.push.setGateway(other.origin)).ok).toBe(true);
+    await idle(t.push);
+    expect(t.push.state.gateway?.origin).toBe(other.origin);
+    expect(t.push.state.desired?.dm).toBe(false);
+    expect((await stored(t, me))?.dmConsent).toBeUndefined();
+    expect((await t.push.enable()).ok).toBe(true);
+    const body = other.bodies("POST", CREATE).at(-1) as { preferences: { categories: string[] } };
+    expect(body.preferences.categories).not.toContain("dm");
+    expect(t.push.state.desired?.dm).toBe(false);
+  });
+
+  it("a consent stored for another gateway is dropped when start() loads the configured one", async () => {
+    const t = await ready();
+    const me = t.signer.pubkey;
+    await t.store.updateValue?.(STATE_KEY, (s: ManagerState | undefined) => ({
+      ...(s as ManagerState),
+      accounts: {
+        [me]: {
+          enabled: false,
+          epoch: 0,
+          updatedAt: 0,
+          desired: { dm: true },
+          dmConsent: { gateway: "https://other.example.com" },
+        },
+      },
+    }));
+    const tab = tabOf(t);
+    await tab.push.setAccount(me);
+    await tab.push.start();
+    await idle(tab.push);
+    expect(tab.push.state.desired?.dm).toBe(false);
+    expect((await stored(tab, me))?.dmConsent).toBeUndefined();
   });
 });

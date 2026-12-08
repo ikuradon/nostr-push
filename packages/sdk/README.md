@@ -686,17 +686,26 @@ an app's own earlier preferences, see MIGRATION).
 ### Lazy loading
 
 An app that loads the push code only when needed keeps the Service Worker's messages from page
-load on and forwards them once the manager exists. Add the listener as early as possible and
-call `startMessages()` only after it: messages that arrive before are queued by the browser
-and delivered to it then, not lost.
+load on and loads the push code when one arrives or when a tap opened the page. Add the
+listener in the first bundle, before `DOMContentLoaded`, and call `startMessages()` only after
+it: the browser queues the worker's messages only until `DOMContentLoaded` or
+`startMessages()`, so a listener added later loses those that came before.
 
 ```ts
 // file: lazy.ts
+import type { NostrPush } from "@nostr-push/sdk/manager";
 import { isNostrPushMessage } from "@nostr-push/sw/messages";
 
+// The app's login state: hex pubkey, `null` when signed out, `undefined` while loading.
+let account: string | null | undefined;
+let push: NostrPush | undefined;
+let loading: Promise<NostrPush> | undefined;
+
+// Until the manager runs, messages wait here; the first one loads it.
 const early: unknown[] = [];
 let forward = (data: unknown): void => {
   early.push(data);
+  void loadPush();
 };
 navigator.serviceWorker.addEventListener("message", (e) => {
   if (isNostrPushMessage(e.data)) {
@@ -705,22 +714,39 @@ navigator.serviceWorker.addEventListener("message", (e) => {
 });
 navigator.serviceWorker.startMessages();
 
-export const loadPush = async () => {
-  const { createNostrPush } = await import("@nostr-push/sdk/manager");
-  const push = createNostrPush({
-    gateway: "https://push.example.com",
-    listen: { serviceWorkerMessages: false },
-  });
-  push.onNotificationClick((click) => {
-    location.assign(click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications");
-  });
-  await push.start(); // before handleMessage: a click needs the loaded gateway
-  forward = (data) => void push.handleMessage(data);
-  for (const data of early.splice(0)) {
-    forward(data);
-  }
-  return push;
+/** One manager per page: every caller gets the same one. */
+export const loadPush = (): Promise<NostrPush> => {
+  loading ??= (async () => {
+    const { createNostrPush } = await import("@nostr-push/sdk/manager");
+    const created = createNostrPush({
+      gateway: "https://push.example.com",
+      listen: { serviceWorkerMessages: false },
+    });
+    created.onNotificationClick((click) => {
+      location.assign(click.target && click.forActiveAccount ? `/e/${click.target.id}` : "/notifications");
+    });
+    push = created;
+    void created.setAccount(account); // a tap waits for its account
+    await created.start(); // before handleMessage: a click needs the loaded gateway
+    forward = (data) => void created.handleMessage(data);
+    for (const data of early.splice(0)) {
+      forward(data);
+    }
+    return created;
+  })();
+  return loading;
 };
+
+/** From the app's login state, also while the push code is not loaded. */
+export const followAccount = (pubkey: string | null | undefined): void => {
+  account = pubkey;
+  void push?.setAccount(pubkey);
+};
+
+// The page was opened by a tap (`#nostr-push-tap=<id>`): load now, start() takes it.
+if (new URLSearchParams(location.hash.slice(1)).has("nostr-push-tap")) {
+  void loadPush();
+}
 ```
 
 `@nostr-push/sw/messages` and `@nostr-push/sdk/nostr-login` import nothing else, so both fit in

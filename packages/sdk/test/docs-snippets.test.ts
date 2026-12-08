@@ -215,10 +215,21 @@ describe("README lazy.ts runs", () => {
   interface Env {
     created: FakeManager[];
     swListeners: ((e: { data: unknown }) => void)[];
-    lazy: { loadPush(): Promise<unknown>; routerReady(go: (path: string) => void): void };
+    lazy: {
+      loadPush(): Promise<unknown>;
+      routerReady(go: (path: string) => void): void;
+      receive(data: unknown): void;
+    };
   }
 
-  const load = async (href = "https://app.example/"): Promise<Env> => {
+  /**
+   * `href` is the page URL; `browser: "none"` evaluates the module with no `navigator` and no
+   * `location` (server render), `"noServiceWorker"` with a `navigator` that has no Service Worker.
+   */
+  const load = async (
+    href = "https://app.example/",
+    browser: "full" | "none" | "noServiceWorker" = "full",
+  ): Promise<Env> => {
     const { build } = await import("esbuild");
     const code = snippets("README.md").find((s) => s.file === "lazy.ts")?.code ?? "";
     const out = await build({
@@ -268,7 +279,10 @@ describe("README lazy.ts runs", () => {
       "location",
       `${out.outputFiles[0]?.text}; return lazy;`,
     );
-    env.lazy = run(env, navigator, new URL(href));
+    env.lazy =
+      browser === "none"
+        ? run(env, undefined, undefined)
+        : run(env, browser === "full" ? navigator : {}, new URL(href));
     return env;
   };
   const settle = () => new Promise((r) => setTimeout(r, 0));
@@ -294,6 +308,27 @@ describe("README lazy.ts runs", () => {
     m?.handlers[0]?.({ target: { id: "ab" }, forActiveAccount: true });
     m?.handlers[0]?.({ forActiveAccount: true });
     expect(paths).toEqual(["/e/ab", "/notifications"]);
+  });
+
+  it("evaluates without browser globals (server render) and without a Service Worker", async () => {
+    for (const browser of ["none", "noServiceWorker"] as const) {
+      const env = await load("https://app.example/#nostr-push-tap=abc", browser);
+      expect(env.swListeners).toHaveLength(0);
+      env.lazy.routerReady(() => {});
+      await settle();
+      // No tap fragment read without `location`; with it, the tap still loads the manager.
+      expect(env.created).toHaveLength(browser === "none" ? 0 : 1);
+    }
+  });
+
+  it("receive(data) takes messages an inline buffer kept: nostr-push ones only", async () => {
+    const env = await load();
+    env.lazy.receive({ type: "share-target" });
+    await settle();
+    expect(env.created).toHaveLength(0);
+    env.lazy.receive({ type: "nostr-push:click", notification: {} });
+    await settle();
+    expect(env.created[0]?.calls).toContain("handleMessage nostr-push:click");
   });
 
   it("a router ready before the load gets the clicks of the manager loaded later (cold tap)", async () => {

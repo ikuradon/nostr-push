@@ -723,15 +723,18 @@ it: the browser queues the worker's messages only until `DOMContentLoaded` or
 SvelteKit loads the app's code with a dynamic `import()` from an inline script, so its earliest
 app code, `src/hooks.client.ts`, may run after `DOMContentLoaded`: import `lazy.ts` there (not
 in a layout, which runs later still). A message the worker posts in the gap before it runs is
-lost; to close it, buffer messages in an inline `<script>` in `app.html` and hand them to
-`lazy.ts`. A notification tap that opens the page is not such a message: the fragment
-(`#nostr-push-tap=…`) is read whenever the code runs.
+lost; to close it, keep messages with an inline listener in `app.html` and, once `lazy.ts`
+listens, remove that listener (else a later message arrives twice) and pass what it kept to
+`receive` (the two blocks below). A notification tap that opens the page is not such a message:
+the fragment (`#nostr-push-tap=…`) is read whenever the code runs. `lazy.ts` touches browser
+globals only behind `typeof` checks, so a layout may import it (for `routerReady` and
+`followAccount`) also when its module is evaluated on the server.
 
 `start()` is called but not awaited before messages are forwarded: it resolves only after the
 upkeep, which takes the `nostr-push` lock (another tab may hold it, for example while a signer
 prompt is open) and may wait on the network. A click needs none of that: with the app's
 `relays` it needs no gateway at all, and the default relay source waits for the gateway load
-`start()` began. Clicks reach the router only once it can navigate (`routerReady`): the
+`start()` began (for up to half of `tapTimeouts.relays`, 4 s by default). Clicks reach the router only once it can navigate (`routerReady`): the
 manager keeps clicks that resolve before any handler exists (at most 32) and delivers them to
 the first one, so a test, wake or DM click, which needs no fetch and resolves at once, does not
 reach a router that is not ready yet.
@@ -754,12 +757,17 @@ let forward = (data: unknown): void => {
   early.push(data);
   void loadPush();
 };
-navigator.serviceWorker.addEventListener("message", (e) => {
-  if (isNostrPushMessage(e.data)) {
-    forward(e.data);
+/** A Service Worker message; also those an inline buffer in the page kept (see SvelteKit above). */
+export const receive = (data: unknown): void => {
+  if (isNostrPushMessage(data)) {
+    forward(data);
   }
-});
-navigator.serviceWorker.startMessages();
+};
+// Only in a browser with a Service Worker: the module may also be evaluated on the server.
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => receive(e.data));
+  navigator.serviceWorker.startMessages();
+}
 
 /** Clicks go to the router only once both exist; earlier ones wait in the manager. */
 const routeClicks = (): void => {
@@ -812,8 +820,40 @@ export const followAccount = (pubkey: string | null | undefined): void => {
 };
 
 // The page was opened by a tap (`#nostr-push-tap=<id>`): load now, start() takes it.
-if (new URLSearchParams(location.hash.slice(1)).has("nostr-push-tap")) {
+if (
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.hash.slice(1)).has("nostr-push-tap")
+) {
   void loadPush();
+}
+```
+
+SvelteKit, closing the gap before `hooks.client` runs:
+
+```html
+<!-- file: app.html -->
+<script>
+  // In <head>: keeps the worker's messages until lazy.ts listens.
+  window.pushEarly = [];
+  window.pushKeep = (e) => window.pushEarly.push(e.data);
+  navigator.serviceWorker?.addEventListener("message", window.pushKeep);
+</script>
+```
+
+```ts
+// file: hooks.client.ts
+import { receive } from "./lazy";
+
+// lazy.ts listens now (it ran above): stop the inline listener, then pass on what it kept.
+const page = window as unknown as {
+  pushKeep?: (e: MessageEvent) => void;
+  pushEarly?: unknown[];
+};
+if (page.pushKeep) {
+  navigator.serviceWorker?.removeEventListener("message", page.pushKeep);
+}
+for (const data of page.pushEarly?.splice(0) ?? []) {
+  receive(data);
 }
 ```
 

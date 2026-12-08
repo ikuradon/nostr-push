@@ -1,6 +1,16 @@
 /** Fixes from the lumilumi dogfood (226 P2.5 findings B1, B2, F1-F13). */
-import { createTestPush, FakeGateway, idle, type TestPush } from "@nostr-push/sdk/testing";
+import type { Category } from "@nostr-push/protocol";
+import {
+  createTestPush,
+  FakeGateway,
+  FakePushManager,
+  fakeSigner,
+  idle,
+  type TestPush,
+} from "@nostr-push/sdk/testing";
+import { MemoryRecordStore } from "@nostr-push/sw/store";
 import { describe, expect, it, vi } from "vitest";
+import { NostrPushClient, subscribeWithKey } from "../src/index.ts";
 import type { NostrPushOptions, SignerPresence } from "../src/manager/index.ts";
 import { type ManagerState, STATE_KEY } from "../src/manager/state.ts";
 
@@ -289,5 +299,79 @@ describe("F11: loading and failing to load the gateway are visible", () => {
       detail: "gatewayInUse",
     });
     expect(tab.push.state.gateway?.origin).toBe(t.gateway.origin);
+  });
+});
+
+describe("F12: a bootstrapped record with DM shows the missing consent", () => {
+  /** An app's own L1 code registered `categories` earlier (no manager state yet). */
+  const pilot = async (categories: Category[]) => {
+    const gateway = new FakeGateway();
+    const signer = fakeSigner();
+    const store = new MemoryRecordStore();
+    const pushManager = new FakePushManager();
+    const client = new NostrPushClient({
+      gateway: gateway.origin,
+      store,
+      signer,
+      fetch: gateway.fetch,
+    });
+    const meta = await client.metadata(true);
+    const { subscription } = await subscribeWithKey(pushManager, meta.vapid_public_key);
+    const { settings } = await client.create({ subscription, preferences: { categories } });
+    const t = await ready({ gateway, signer, store, pushManager });
+    await idle(t.push);
+    return { t, id: settings.id };
+  };
+  const held = (t: TestPush, id: string) => t.gateway.subs.get(id)?.settings.preferences.categories;
+
+  it("consent again keeps DM: nothing is turned off", async () => {
+    const { t, id } = await pilot(["reply", "dm"]);
+    expect(t.push.state).toMatchObject({
+      status: "on",
+      desired: { categories: ["reply"], dm: false },
+      applied: { id, dm: true },
+      attention: "pending",
+    });
+    expect(await t.push.setDm(t.push.createDmConsent())).toMatchObject({
+      ok: true,
+      value: { dm: true },
+    });
+    expect(held(t, id)).toEqual(["reply", "dm"]);
+    expect(t.push.state).toMatchObject({ desired: { dm: true }, attention: null });
+  });
+
+  it("the next edit turns DM off (it was shown as pending)", async () => {
+    const { t, id } = await pilot(["reply", "dm"]);
+    expect(await t.push.setCategories(["reply", "mention"])).toMatchObject({ ok: true });
+    expect(held(t, id)).toEqual(["reply", "mention"]);
+    expect(t.push.state).toMatchObject({
+      desired: { categories: ["reply", "mention"], dm: false },
+      applied: { dm: false },
+      attention: null,
+    });
+  });
+
+  it("repair's re-create sends no DM and ends with nothing pending", async () => {
+    const { t } = await pilot(["reply", "dm"]);
+    t.gateway.subs.clear();
+    expect(await t.push.repair()).toEqual({ ok: true, value: undefined });
+    const body = t.gateway.bodies("POST", CREATE).at(-1) as {
+      preferences: { categories: string[] };
+    };
+    expect(body.preferences.categories).toEqual(["reply"]);
+    expect(t.push.state).toMatchObject({
+      desired: { dm: false },
+      applied: { dm: false },
+      attention: null,
+    });
+  });
+
+  it("without DM on the record nothing is pending", async () => {
+    const { t } = await pilot(["reply"]);
+    expect(t.push.state).toMatchObject({
+      desired: { categories: ["reply"], dm: false },
+      applied: null,
+      attention: null,
+    });
   });
 });

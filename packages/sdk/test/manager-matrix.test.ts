@@ -90,12 +90,21 @@ describe("the DM rule: desired dm without consent for the device gateway", () =>
     const { subscription } = await subscribeWithKey(pushManager, meta.vapid_public_key);
     await client.create({ subscription, preferences: { categories: ["reply", "dm"] } });
     const t = await started({ gateway, signer, store, pushManager });
-    expect(t.push.state.desired).toEqual({ categories: ["reply"], dm: true });
+    // Visible before the re-create: DM off is pending against the record's DM (F12).
+    expect(t.push.state).toMatchObject({
+      desired: { categories: ["reply"], dm: false },
+      applied: { dm: true },
+      attention: "pending",
+    });
     const before = sent(t).length;
     gateway.subs.clear();
     expect(await t.push.repair()).toEqual({ ok: true, value: undefined });
     expect(sent(t).slice(before)).toEqual([["reply"]]);
-    expect(t.push.state.desired?.dm).toBe(false);
+    expect(t.push.state).toMatchObject({
+      desired: { categories: ["reply"], dm: false },
+      applied: { dm: false },
+      attention: null,
+    });
   });
 });
 

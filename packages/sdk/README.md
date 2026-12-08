@@ -213,7 +213,9 @@ if (!result.ok) showError(result.reason, result.action);
   (default `IndexedDbRecordStore`; a custom store must implement `updateValue`), changes under
   the `nostr-push` Web Lock, other tabs updated through `BroadcastChannel("nostr-push")`. An
   app upgrading from its own L1 code shows `on`: the state is derived from existing routing
-  records on first run.
+  records on first run. DM is never taken over as consented: a record with DM shows
+  `desired.dm: false`, `applied.dm: true` and `attention: "pending"`, so ask again
+  (`setDm(createDmConsent())` keeps DM; otherwise the next edit or `repair()` turns it off).
 - Apps that load the manager lazily set `listen: { serviceWorkerMessages: false }` and forward
   messages that pass `isNostrPushMessage` (from `@nostr-push/sw/messages`) to
   `push.handleMessage(data)`.

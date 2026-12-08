@@ -232,12 +232,22 @@ export const loadOrBootstrap = async (store: RecordStore, now: number): Promise<
       if (!best || derived.accounts[r.to]) {
         continue;
       }
+      // The record's last known preferences; the gateway's are adopted on the next refresh.
+      const known = best.preferences && managedOf(best.preferences.categories);
       derived.accounts[r.to] = {
         enabled: true,
         epoch: 0,
         sub: best.sub,
-        // The record's last known preferences; the gateway's are adopted on the next refresh.
-        ...(best.preferences ? { desired: managedOf(best.preferences.categories) } : {}),
+        // DM is never taken over as consented: with DM on the record, `desired.dm` is false
+        // and pending against `applied.dm` true, until the user agrees again (`setDm` with a
+        // token) or the next edit or `repair()` turns DM off.
+        ...(known && {
+          desired: { ...known, dm: false },
+          ...(known.dm && {
+            applied: { ...known, id: best.sub, status: "active", expiresAt: best.expiresAt ?? 0 },
+            pending: { kind: "edit", fields: ["dm"] },
+          }),
+        }),
         updatedAt: now,
       };
       if (best.endpoint && !derived.device.endpoint) {

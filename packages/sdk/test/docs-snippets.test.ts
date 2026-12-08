@@ -306,3 +306,25 @@ describe("README lazy.ts runs", () => {
     expect(env.created[0]?.calls).toContain("start");
   });
 });
+
+describe("the package ships what its docs link to (P5 D3)", () => {
+  it("every relative link of README.md and MIGRATION.md is a file in package.json `files`", () => {
+    const { files } = JSON.parse(readFileSync(join(sdk, "package.json"), "utf8")) as {
+      files: string[];
+    };
+    const links = ["README.md", "MIGRATION.md"].flatMap((doc) =>
+      [...readFileSync(join(sdk, doc), "utf8").matchAll(/\]\(([^)#\s]+)(?:#[^)]*)?\)/g)]
+        .map((m) => m[1] ?? "")
+        // Not URLs, and not the repository's files outside the package (the NIP).
+        .filter((href) => !/^[a-z]+:/.test(href) && !href.startsWith("../")),
+    );
+    expect(links).toEqual(expect.arrayContaining(["MIGRATION.md", "docs/ios-checklist.md"]));
+    for (const href of links) {
+      expect(readFileSync(join(sdk, href), "utf8").length, href).toBeGreaterThan(0);
+      // README and LICENSE are always packed; anything else must be listed.
+      const shipped =
+        href === "README.md" || files.some((f) => href === f || href.startsWith(`${f}/`));
+      expect(shipped, `${href} is not in files`).toBe(true);
+    }
+  });
+});

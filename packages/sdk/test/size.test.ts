@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,6 +66,62 @@ describe("bundle size", () => {
     expect(core.some((i) => i.includes("/src/manager/core.ts"))).toBe(true);
     expect(core.filter((i) => i.includes("/@noble/curves/"))).toEqual([]);
     expect(inputs("manager").some((i) => i.includes("/@noble/curves/"))).toBe(true);
+  });
+
+  const budgetFile = fileURLToPath(new URL("../../../size-budget.json", import.meta.url));
+  type Cap = { over: string; kib: number };
+  type Budgets = Record<string, number> & { caps: Record<string, Cap> };
+  const realBudgets = (): Budgets => JSON.parse(readFileSync(budgetFile, "utf8"));
+  /** Runs the check with a changed copy of size-budget.json. */
+  const runWith = (change: (b: Budgets) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), "size-"));
+    try {
+      const file = join(dir, "budget.json");
+      const budgets = realBudgets();
+      change(budgets);
+      writeFileSync(file, JSON.stringify(budgets));
+      return run(file);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  };
+
+  it("enforces the owner's caps over l1-minimal (design §17)", () => {
+    expect(realBudgets().caps).toEqual({
+      manager: { over: "l1-minimal", kib: 14.6 },
+      "manager-core": { over: "l1-minimal", kib: 12 },
+    });
+    const result = run();
+    expect(result.stdout).toMatch(/^manager\s+\d+\s+14950$/m);
+    expect(result.stdout).toMatch(/^manager-core\s+\d+\s+12288$/m);
+  });
+
+  it("fails when an entry is over its cap, even within its budget", () => {
+    const result = runWith((b) => {
+      b.caps = {
+        manager: { over: "l1-minimal", kib: 1 },
+        "manager-core": { over: "l1-minimal", kib: 1 },
+      };
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/^manager: \d+ B over l1-minimal is over its cap of 1 KiB$/m);
+    expect(result.stderr).toMatch(
+      /^manager-core: \d+ B over l1-minimal is over its cap of 1 KiB$/m,
+    );
+    expect(result.stderr).not.toMatch(/budget/);
+  });
+
+  it("fails when a capped entry has no cap, or a cap names no measured entry or an uncapped one", () => {
+    const result = runWith((b) => {
+      b.caps = {
+        "manager-core": { over: "nothing", kib: 12 },
+        "sw-iife": { over: "l1-minimal", kib: 1 },
+      };
+    });
+    expect(result.status).toBe(1);
+    for (const name of ["manager", "manager-core", "sw-iife"]) {
+      expect(result.stderr).toMatch(new RegExp(`^${name}: needs a cap over a measured entry`, "m"));
+    }
   });
 
   it("fails for an entry over budget, without one, or unknown", () => {

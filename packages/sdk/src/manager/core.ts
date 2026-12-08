@@ -1305,11 +1305,21 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   }
 }
 
-/** The methods of `NostrPush` the facade forwards (`state`, `getSnapshot`, `subscribe` aside). */
+type Words<S extends string> = S extends `${infer H} ${infer T}` ? H | Words<T> : S;
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+/** `S` if its words are exactly the members of `NostrPush` the facade forwards, else `never`. */
+type Complete<S extends string> =
+  Same<Words<S>, Exclude<keyof NostrPush, "state" | "getSnapshot" | "subscribe">> extends true
+    ? S
+    : never;
+type MethodNames =
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose";
+/**
+ * The methods of `NostrPush` the facade forwards (`state`, `getSnapshot`, `subscribe` aside);
+ * typecheck fails when one is missing or unknown.
+ */
 const METHODS = (
-  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable " +
-  "setCategories setDm createDmConsent updateLists refresh repair sendTest on " +
-  "onNotificationClick withClient dispose"
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose" satisfies Complete<MethodNames>
 ).split(" ");
 
 /** What `createNostrPush` returns: the `NostrPush` API only (the manager's internals stay unreachable). */

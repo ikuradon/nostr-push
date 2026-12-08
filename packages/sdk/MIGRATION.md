@@ -4,6 +4,9 @@ Changes that need attention when upgrading `@nostr-push/sdk` and `@nostr-push/sw
 packages from the same release: the page and the Service Worker share the routing records.
 No IndexedDB schema change; records of 0.1.0 keep working.
 
+Moving an app's own code on top of `NostrPushClient` to the managed API is a separate step:
+see [From your own low-level code to the managed API](#from-your-own-low-level-code-to-the-managed-api).
+
 ## Behaviour changes
 
 - **`record(id)` no longer filters by the active signer.** It returns the local record of that
@@ -114,6 +117,22 @@ widened union needs the new value):
   `tapTimeouts.relays` passed or on `dispose()`. One-argument functions keep working.
 - `/manager` and `/manager/core` export `PUBLIC_CATEGORIES` and `isPublicCategory`.
 
+Managed API behaviour an app can observe after upgrading from the preview:
+
+- Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`, `withClient`) first
+  wait (at most 10 s) for `presence.whenReady()`; before, they signed at once and ended
+  `signerUnavailable` while the signer library was still starting. An account change during
+  that wait refuses the operation (`accountMismatch`), and so does a disable of the account,
+  also when another tab turned it on again (`cancelled`); nothing is sent either way.
+- A DM consent is dropped when another gateway is selected (`desired.dm` becomes `false`).
+- A tap for another account ends as `otherAccount` after a 1 s grace while another known
+  account is active, instead of after the whole `tapTimeouts.account`.
+- Right after an upgrade from low-level code, a registration with DM shows
+  `attention: "pending"` (`desired.dm: false`, `applied.dm: true`): DM is not taken over as
+  consented, so ask again.
+- `setGateway` selects the gateway only when the whole call succeeds; before, a failed account
+  check or Service Worker wait left the new gateway selected.
+
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and
 `eventFetcherContract` (see the README's "Testing"). Nothing else imports it.
@@ -129,3 +148,90 @@ nothing while 3.3.1-3.3.4 may),
 NDK >= 2.10.1 (`NDKNip46Signer`: >= 2.11.1): older ones encrypt with NIP-04 whatever the
 scheme, and `nip44.encrypt` now rejects there instead of returning that. See the README's "Library versions". A fetcher skips an approved relay whose
 URL its library would rewrite into another endpoint (README "Relay URL forms").
+
+## From your own low-level code to the managed API
+
+An app that drives `NostrPushClient` itself (its own enable and disable flows, locks, upkeep,
+tap handling) can replace that layer with `createNostrPush()` (README "Managed API"). Users who
+already turned notifications on stay on: nothing has to be registered again.
+
+### What to delete
+
+- Enable, disable and edit flows, their lock (the manager uses the Web Lock `nostr-push`) and
+  any epoch or "operation in progress" bookkeeping. While old and new tabs overlap during the
+  update they take different locks, and the manager does not see what the old code does: a
+  turn-off in a still-open old tab leaves the manager `on`, and its `repair()` (or
+  `upkeep.autoRepair`) re-creates the subscription the user removed. Ask users to reload open
+  tabs after the update (for example when your Service Worker reports a new version), and
+  turn on `autoRepair` only in a release after the overlap.
+- Signer wrappers (`bindSigner`, `neverSigner`, signer readiness flags): use `signer`,
+  `presence` (`trackNostrLogin` for nostr-login) and `setAccount`.
+- Start-up and visibility upkeep (`reconcile`, `resumePendingActivations`,
+  `retryRetiredDeletes`, endpoint-change handling), and the error mapping to reasons: keep only
+  the texts, keyed by the outcome's `reason` / `action` / `detail`.
+- Your stored "enabled" flag and preferences, and the cross-tab refresh (storage events, your
+  own `BroadcastChannel`).
+- The Service Worker message filter (`isNostrPushMessage` from `@nostr-push/sw/messages`) and
+  the cold-tap code (`tapIdFromHash`, `takeNotificationTap`, fetching, `checkTappedEvent`).
+
+What stays: the click handler that maps a `NotificationClick` to a route, the texts, your relay
+settings (pass them as `relays`: authoritative, an array or `(account, { signal }) => relays`),
+the router's fragment clean-up (`clearTapFragment`), and the Service Worker's options
+(`clickUrl`, `texts`, `icon`).
+
+### Existing registrations (bootstrap)
+
+Keep the store: the manager reads what your code wrote in the shared `IndexedDbRecordStore`
+(routing records and the selected gateway). On its first run, with no manager state yet, every
+account with a live record at the selected gateway becomes `on` with that subscription, without
+a request or a prompt. Apps never write the manager's keys.
+
+- `desired` comes from the record's stored preferences (records written by `create`, `read`,
+  `change` or `modify` of 0.1.x since they kept preferences). A record without them shows
+  `status: "on"` with `desired: null` and `applied: null` until `refresh()` reads the gateway:
+  offer a "Load settings" button (it may ask the signer; `refresh({ interactive: false })` needs
+  a `silent` signer).
+- DM is never taken over as consented: a record with DM shows `desired.dm: false`,
+  `applied.dm: true` and `attention: "pending"`. Show the DM statements again (the token is
+  made when they are shown) and pass that token to `setDm` when the user agrees to keep DM;
+  otherwise the next edit or `repair()` turns it off (README "Recipes" show this prompt).
+- An edit your code had not got accepted by the gateway yet (your own "pending" flag) is not
+  carried over: for an account that is `on`, the record's preferences win.
+
+### One-time import of stored preferences
+
+For an account that is `off` on this device (the user chose categories, then never turned on,
+or turned off), import the categories your app stored once, locally (no request), then delete
+your key once the import succeeded: a refused import (for example `accountMismatch` after an
+account switch during the signer wait) keeps the key and runs again on the next load. Unknown
+values and `dm` are dropped: DM consent is never imported.
+
+```ts
+// file: legacy-import.ts
+import { isPublicCategory, type NostrPush } from "@nostr-push/sdk/manager";
+
+/** Call after `start()` and `setAccount(account)`; remove once your users have updated. */
+export async function importLegacyPrefs(push: NostrPush, account: string): Promise<void> {
+  const key = `myapp:pushPrefs:${account}`; // your app's earlier storage
+  const raw = localStorage.getItem(key);
+  const { state } = push;
+  if (raw === null || state.account !== account || state.status === "loading") {
+    return;
+  }
+  if (state.status === "off" && state.desired === null) {
+    let stored: unknown;
+    try {
+      stored = (JSON.parse(raw) as { categories?: unknown }).categories;
+    } catch {
+      stored = undefined;
+    }
+    if (Array.isArray(stored)) {
+      const r = await push.setCategories(stored.filter(isPublicCategory));
+      if (!r.ok) {
+        return; // keep the key: the next load tries again
+      }
+    }
+  }
+  localStorage.removeItem(key);
+}
+```

@@ -14,7 +14,8 @@
     "fix": "biome check --write .",
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
-    "size": "node scripts/size.mjs"
+    "size": "node scripts/size.mjs",
+    "smoke": "pnpm --filter @nostr-push/sw build && pnpm --filter @nostr-push/smoke smoke"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

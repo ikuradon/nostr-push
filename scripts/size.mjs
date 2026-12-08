@@ -1,7 +1,8 @@
 // Bundle-size check: each entry is bundled, minified and gzipped, and compared with its budget
-// in size-budget.json (KB = 1024 bytes). `node scripts/size.mjs [budget file]`; exits 1 when an
-// entry is over budget or has none, or bundles a module it must not (`forbid`). To add an entry,
-// add it here and in size-budget.json. `node scripts/size.mjs --inputs <entry>` lists the
+// in size-budget.json (KB = 1024 bytes), and with its cap (`caps`: at most KiB over another
+// entry measured in the same run; design §17). `node scripts/size.mjs [budget file]`; exits 1
+// when an entry is over budget or has none, over its cap, a capped entry has no cap, or an entry
+// bundles a module it must not (`forbid`). To add an entry, add it here and in size-budget.json. `node scripts/size.mjs --inputs <entry>` lists the
 // modules an entry bundles, one per line.
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -25,10 +26,11 @@ const ENTRIES = {
     "takeNotificationTap",
     "checkTappedEvent",
   ]),
-  // The managed API with the built-in verifier (design §17).
-  manager: app("./packages/sdk/src/manager/index.ts", ["createNostrPush"]),
-  // The managed API with an app-supplied verifier: no curve code (budget: l1-minimal + 12 KB).
+  // The managed API with the built-in verifier (design §17: cap l1-minimal + 14.6 KiB).
+  manager: { ...app("./packages/sdk/src/manager/index.ts", ["createNostrPush"]), capped: true },
+  // The managed API with an app-supplied verifier: no curve code (cap: l1-minimal + 12 KiB).
   "manager-core": {
+    capped: true,
     stdin: {
       contents: [
         `import { createNostrPush } from "./packages/sdk/src/manager/core-index.ts";`,
@@ -43,7 +45,7 @@ const ENTRIES = {
   "sw-iife": { entryPoints: ["packages/sw/src/iife.ts"], format: "iife" },
 };
 
-const bundle = async ({ forbid: _, ...entry }) => {
+const bundle = async ({ forbid: _, capped: __, ...entry }) => {
   const out = await build({
     ...entry,
     absWorkingDir: root,
@@ -77,33 +79,59 @@ if (process.argv[2] === "--inputs") {
 }
 
 const budgetFile = process.argv[2] ?? new URL("../size-budget.json", import.meta.url);
-const budgets = JSON.parse(await readFile(budgetFile, "utf8"));
+const { caps = {}, ...budgets } = JSON.parse(await readFile(budgetFile, "utf8"));
 const names = [...new Set([...Object.keys(ENTRIES), ...Object.keys(budgets)])];
 
 const row = (...cells) =>
   process.stdout.write(`${cells[0].padEnd(16)}${cells[1].padStart(10)}${cells[2].padStart(10)}\n`);
 const kb = (n) => `${n.toFixed(1)} KB`;
+const fail = (message) => {
+  console.error(message);
+  process.exitCode = 1;
+};
 
+/** Exact gzip bytes of every entry measured in this run. */
+const measured = {};
 row("entry", "min+gz", "budget");
 for (const name of names) {
   const entry = ENTRIES[name];
   const budget = budgets[name];
   if (!entry || typeof budget !== "number") {
-    console.error(`${name}: needs both an entry in scripts/size.mjs and a budget`);
-    process.exitCode = 1;
+    fail(`${name}: needs both an entry in scripts/size.mjs and a budget`);
     continue;
   }
   const { bytes, inputs } = await bundle(entry);
+  measured[name] = bytes;
   const size = bytes / 1024;
   row(name, kb(size), kb(budget));
   for (const banned of entry.forbid ?? []) {
     if (inputs.some((input) => input.includes(`/${banned}/`))) {
-      console.error(`${name}: bundles ${banned}`);
-      process.exitCode = 1;
+      fail(`${name}: bundles ${banned}`);
     }
   }
   if (size > budget) {
-    console.error(`${name}: ${kb(size)} is over its budget of ${kb(budget)}`);
-    process.exitCode = 1;
+    fail(`${name}: ${kb(size)} is over its budget of ${kb(budget)}`);
+  }
+}
+
+// Caps: `"entry": { "over": "other entry", "kib": n }`, i.e. at most n KiB more than the other
+// entry measured above (exact bytes; the table shows bytes over the other entry and the cap).
+row("cap (bytes)", "over", "cap");
+const capped = Object.keys(ENTRIES).filter((name) => ENTRIES[name].capped);
+for (const name of new Set([...capped, ...Object.keys(caps)])) {
+  const cap = caps[name];
+  const base = measured[cap?.over];
+  if (!ENTRIES[name]?.capped || typeof cap?.kib !== "number" || base === undefined) {
+    fail(`${name}: needs a cap over a measured entry, and only capped entries have one`);
+    continue;
+  }
+  if (measured[name] === undefined) {
+    continue; // Reported above.
+  }
+  const over = measured[name] - base;
+  const limit = cap.kib * 1024;
+  row(name, `${over}`, `${Math.floor(limit)}`);
+  if (over > limit) {
+    fail(`${name}: ${over} B over ${cap.over} is over its cap of ${cap.kib} KiB`);
   }
 }

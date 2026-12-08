@@ -116,6 +116,8 @@ widened union needs the new value):
 - A `RelaySource` function is called as `(account, { signal })`; `signal` aborts once
   `tapTimeouts.relays` passed or on `dispose()`. One-argument functions keep working.
 - `/manager` and `/manager/core` export `PUBLIC_CATEGORIES` and `isPublicCategory`.
+- `PushState.deviceGateway`: the origin of the gateway with live registrations on this device,
+  loaded or not (`setGateway(state.deviceGateway)` retries a failed load).
 
 Managed API behaviour an app can observe after upgrading from the preview:
 

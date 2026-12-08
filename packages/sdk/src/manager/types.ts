@@ -72,6 +72,11 @@ export interface PushState {
   signer: SignerPresenceState | "pending";
   /** The device's gateway, once loaded. */
   gateway: GatewayInfo | null;
+  /**
+   * Origin of the gateway this device has live registrations at (of any account), loaded or
+   * not: after a failed load, `setGateway(deviceGateway)` retries without asking the user.
+   */
+  deviceGateway: string | null;
   /** For the active account: `loading` until the stored state is read and the account known. */
   status: "loading" | "noAccount" | "off" | "on";
   /** The user's choice (persisted). */

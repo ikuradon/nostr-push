@@ -408,15 +408,19 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     });
   }
 
+  /** The origin of the device gateway while it has live registrations (`state.deviceGateway`). */
+  #deviceGateway(): string | undefined {
+    const d = this.#persisted?.device;
+    return liveRecords(this.#records, d?.api).length > 0 ? d?.gateway : undefined;
+  }
+
+  /** The device gateway while it has live registrations, else the configured one. */
   gatewayTarget(): string | undefined {
-    const configured =
-      this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
-    const s = this.#persisted;
-    const device = s?.device.gateway;
-    if (device && liveRecords(this.#records, s?.device.api).length > 0) {
-      return device;
-    }
-    return configured ?? device;
+    return (
+      this.#deviceGateway() ??
+      (this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway)) ??
+      this.#persisted?.device.gateway
+    );
   }
 
   pushManager(): Promise<PushManagerLike> {
@@ -614,6 +618,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
           ? this.presence(account)
           : "unknown",
       gateway: this.#gw ? structuredClone(this.#gw.info) : null,
+      deviceGateway: this.#deviceGateway() ?? null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,
       applied: a?.applied ? (applied as PushSettings) : null,

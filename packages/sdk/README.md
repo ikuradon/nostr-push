@@ -71,12 +71,17 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
   accepted yet; the next edit or `repair()` applies it), `permission` (notifications blocked).
 - `busy`: what runs in this tab (`enable`, `disable`, `update`, `repair`, `upkeep`, `refresh`;
   `loadGateway` while `start()` fetches the gateway's metadata; a failure is then in
-  `lastOutcome`, and `setGateway(origin)` retries).
+  `lastOutcome`, and `setGateway(state.deviceGateway)` retries).
 - `lastOutcome`: the last failed operation of this tab (cleared by the next success).
 - `gateway` (`GatewayInfo`: origin, advertised categories, `dmOffered`, …): the device's
   gateway once loaded. It is the truth about the gateway: after a failed load that a later
   upkeep or `setGateway(origin)` recovered, `gateway` is set while `lastOutcome` may still hold
   the old failure.
+- `deviceGateway`: the origin of the gateway this device has live registrations at (of any
+  account, also while signed out), loaded or not; `null` without registrations. While it is set
+  and `gateway` is `null`, the gateway's metadata did not load: offer "Retry" with
+  `setGateway(state.deviceGateway)` instead of asking the user for the URL again (`lastOutcome`
+  may already be cleared by another operation's success).
 - `signer`: `silent` / `interactive` / `none` / `unknown` from `presence`, and `pending` until
   `presence.whenReady()` resolved or 10 s passed. The wait starts only with `start()`,
   `setGateway` or an operation that signs, so call `start()` early (on app load), then disable

@@ -191,7 +191,10 @@ if (!result.ok) showError(result.reason, result.action);
   (`start`, visibility and online triggers, Service Worker messages) never calls the signer: a
   step that needs it sets `attention: "repair"`. `presence` tells whether the signer can sign
   without UI; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it
-  is `silent`.
+  is `silent`. Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`,
+  `withClient`, and `setGateway`) first wait for `presence.whenReady()` (at most 10 s); `enable`
+  does not wait (its prompt must follow the tap) and answers `needsUserGesture` with detail
+  `signerNotReady` until it resolved.
 - **DM** is never a category: show `DM_CONSENT_STATEMENTS`, then pass
   `push.createDmConsent()` to `enable({ dm })` or `setDm`. A token from before an account
   switch or a disable is refused (`cancelled`, `staleConsent`).

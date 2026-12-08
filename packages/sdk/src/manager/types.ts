@@ -49,7 +49,10 @@ export type SignerPresenceState = "silent" | "interactive" | "none" | "unknown";
 export interface SignerPresence {
   /** `silent`: signs with no UI at all; `interactive`: may show UI; `none`: no or read-only signer. */
   state(account: string): SignerPresenceState;
-  /** Resolves once the signer library finished its start-up (awaited with a bound). */
+  /**
+   * Resolves once the signer library finished its start-up. Operations that may sign wait for
+   * it (at most 10 s) before they start; `enable` does not (`signerNotReady` until then).
+   */
   whenReady?(): Promise<void>;
   /** Called when `state` may have changed; returns the unsubscribe. */
   onChange?(cb: () => void): () => void;

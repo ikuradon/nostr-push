@@ -658,12 +658,25 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     }
   }
 
-  async #op<T>(name: string, busy: Busy, fn: () => Promise<Outcome<T>>): Promise<Outcome<T>> {
+  /**
+   * Runs an operation: busy flag, outcome, log. `sign`: it may sign, so it first waits
+   * (bounded) for the signer library to finish its start-up (design §4); `enable` does not
+   * (its permission prompt must follow the tap).
+   */
+  async #op<T>(
+    name: string,
+    busy: Busy,
+    fn: () => Promise<Outcome<T>>,
+    sign?: boolean,
+  ): Promise<Outcome<T>> {
     this.#alive();
     this.#busy.push(busy);
     this.#emit();
     let out: Outcome<T>;
     try {
+      if (sign) {
+        await this.#settlePresence();
+      }
       out = await fn();
     } catch (e) {
       out = classifyError(e);
@@ -1167,7 +1180,12 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   setCategories(categories: PublicCategory[]): Promise<Outcome<PushSettings | null>> {
     this.#alive();
     const checked = checkCategories(categories);
-    return this.#op("setCategories", "update", () => life.edit(this, { categories: checked }));
+    return this.#op(
+      "setCategories",
+      "update",
+      () => life.edit(this, { categories: checked }),
+      true,
+    );
   }
 
   setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>> {
@@ -1175,7 +1193,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (dm !== false && (typeof dm !== "object" || dm === null)) {
       throw new TypeError("setDm takes false or a token from createDmConsent()");
     }
-    return this.#op("setDm", "update", () => life.edit(this, { dm }));
+    return this.#op("setDm", "update", () => life.edit(this, { dm }), true);
   }
 
   createDmConsent(): DmConsent {
@@ -1199,12 +1217,12 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   refresh(opts: { interactive?: boolean } = {}): Promise<Outcome<PushSettings>> {
     this.#alive();
-    return this.#op("refresh", "refresh", () => life.refresh(this, opts.interactive ?? true));
+    return this.#op("refresh", "refresh", () => life.refresh(this, opts.interactive ?? true), true);
   }
 
   repair(): Promise<Outcome> {
     this.#alive();
-    return this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: true }));
+    return this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: true }), true);
   }
 
   sendTest(): Promise<Outcome> {
@@ -1219,7 +1237,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (typeof fn !== "function") {
       throw new TypeError("withClient takes a function");
     }
-    return this.#op("withClient", "update", () => life.withClient(this, fn));
+    return this.#op("withClient", "update", () => life.withClient(this, fn), true);
   }
 
   dispose(): void {

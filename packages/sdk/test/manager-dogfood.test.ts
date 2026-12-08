@@ -482,7 +482,16 @@ describe("review r1 m2: setGateway re-checks the device's gateway before it sele
     const base = createTestPush();
     const { other, fetch } = twoGateways(base);
     // Nothing loaded, and a signer library still starting: setGateway passes its first
-    // gatewayInUse check, then waits.
+    // gatewayInUse check, then waits until the test opens the gate (no timers). Only
+    // setGateway asks this tab's presence, so `asked` means it is past that check.
+    let open = () => {};
+    const gate = new Promise<void>((r) => {
+      open = r;
+    });
+    let ask = () => {};
+    const asked = new Promise<void>((r) => {
+      ask = r;
+    });
     const slow = createTestPush({
       gateway: base.gateway,
       configuredGateway: null,
@@ -490,7 +499,10 @@ describe("review r1 m2: setGateway re-checks the device's gateway before it sele
         platform: { fetch },
         presence: {
           state: () => "silent",
-          whenReady: () => new Promise<void>((r) => setTimeout(r, 100)),
+          whenReady: () => {
+            ask();
+            return gate;
+          },
         },
       },
     });
@@ -498,7 +510,7 @@ describe("review r1 m2: setGateway re-checks the device's gateway before it sele
     const me = slow.signer.pubkey;
     await slow.push.setAccount(me);
     const pending = slow.push.setGateway(other.origin);
-    await new Promise((r) => setTimeout(r, 20));
+    await asked;
     await tab.push.start();
     await tab.push.setAccount(me);
     expect(
@@ -509,6 +521,7 @@ describe("review r1 m2: setGateway re-checks the device's gateway before it sele
     expect(before?.dmConsent).toBeDefined();
     expect(before?.desired?.dm).toBe(true);
 
+    open();
     expect(await pending).toMatchObject({ ok: false, reason: "refused", detail: "gatewayInUse" });
     await idle(slow.push);
     await idle(tab.push);

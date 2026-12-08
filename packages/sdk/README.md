@@ -140,12 +140,15 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 - `presence` (`SignerPresence`) tells whether the signer can sign without UI, without calling
   it; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it is
   `silent`. Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`,
-  `withClient`) first wait for `presence.whenReady()` (at most 10 s; an account change
-  meanwhile refuses them with `accountMismatch`, a disable of the account meanwhile, also when
-  another tab turned it on again, with `cancelled`; nothing sent). `setGateway` waits too; with
-  `verifyAccount` it checks the account active after the wait. `enable` does not wait (its
-  prompt must follow the tap) and answers `needsUserGesture` with detail `signerNotReady`
-  until it resolved.
+  `withClient`) first wait for `presence.whenReady()` (at most 10 s). An account change
+  meanwhile refuses them with `accountMismatch`; a disable of the account meanwhile (in this
+  tab, including a `disable()` called in the same tick, or one this tab saw from another tab,
+  also when that tab turned it on again) with `cancelled`; nothing is sent either way. A tab
+  that has not loaded the stored state yet (no `start()` or earlier operation) has nothing to
+  compare with: its `repair` and `withClient` then run on a registration another tab re-created
+  meanwhile. `setGateway` waits too; with `verifyAccount` it checks the account active after
+  the wait. `enable` does not wait (its prompt must follow the tap) and answers
+  `needsUserGesture` with detail `signerNotReady` until it resolved.
 - **nostr-login**: `presence: trackNostrLogin()` from `@nostr-push/sdk/nostr-login` (imports
   nothing; install it before nostr-login's `init` so no `nlAuth` event is missed). Its
   `whenReady()` resolves at the first `nlAuth`, on `ready()` (call it when `init` finished) or
@@ -178,8 +181,9 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 - An app upgrading from its own low-level code shows `on`: on first run the state is derived
   from the existing routing records (see [MIGRATION.md](MIGRATION.md)). DM is never taken
   over as consented: a record with DM shows `desired.dm: false`, `applied.dm: true` and
-  `attention: "pending"`, so ask again (`setDm(createDmConsent())` keeps DM; otherwise the
-  next edit or `repair()` turns it off).
+  `attention: "pending"`, so ask again: show the statements (the token is made then) and pass
+  that token to `setDm` when the user agrees to keep DM; otherwise the next edit or `repair()`
+  turns it off. The recipes show this as "Direct messages need your consent again".
 - By default the manager listens to the Service Worker's messages (and calls
   `navigator.serviceWorker.startMessages()`). Apps that load the manager lazily set
   `listen: { serviceWorkerMessages: false }` and forward messages that pass

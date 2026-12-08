@@ -159,8 +159,11 @@ already turned notifications on stay on: nothing has to be registered again.
 
 - Enable, disable and edit flows, their lock (the manager uses the Web Lock `nostr-push`) and
   any epoch or "operation in progress" bookkeeping. While old and new tabs overlap during the
-  update they take different locks; the manager's commits are compare-and-set on the account's
-  state, so they stay correct.
+  update they take different locks, and the manager does not see what the old code does: a
+  turn-off in a still-open old tab leaves the manager `on`, and its `repair()` (or
+  `upkeep.autoRepair`) re-creates the subscription the user removed. Ask users to reload open
+  tabs after the update (for example when your Service Worker reports a new version), and
+  turn on `autoRepair` only in a release after the overlap.
 - Signer wrappers (`bindSigner`, `neverSigner`, signer readiness flags): use `signer`,
   `presence` (`trackNostrLogin` for nostr-login) and `setAccount`.
 - Start-up and visibility upkeep (`reconcile`, `resumePendingActivations`,
@@ -189,8 +192,9 @@ a request or a prompt. Apps never write the manager's keys.
   offer a "Load settings" button (it may ask the signer; `refresh({ interactive: false })` needs
   a `silent` signer).
 - DM is never taken over as consented: a record with DM shows `desired.dm: false`,
-  `applied.dm: true` and `attention: "pending"`. Show the DM statements again:
-  `setDm(createDmConsent())` keeps DM; otherwise the next edit or `repair()` turns it off.
+  `applied.dm: true` and `attention: "pending"`. Show the DM statements again (the token is
+  made when they are shown) and pass that token to `setDm` when the user agrees to keep DM;
+  otherwise the next edit or `repair()` turns it off (README "Recipes" show this prompt).
 - An edit your code had not got accepted by the gateway yet (your own "pending" flag) is not
   carried over: for an account that is `on`, the record's preferences win.
 
@@ -198,7 +202,9 @@ a request or a prompt. Apps never write the manager's keys.
 
 For an account that is `off` on this device (the user chose categories, then never turned on,
 or turned off), import the categories your app stored once, locally (no request), then delete
-your key. Unknown values and `dm` are dropped: DM consent is never imported.
+your key once the import succeeded: a refused import (for example `accountMismatch` after an
+account switch during the signer wait) keeps the key and runs again on the next load. Unknown
+values and `dm` are dropped: DM consent is never imported.
 
 ```ts
 // file: legacy-import.ts
@@ -220,7 +226,10 @@ export async function importLegacyPrefs(push: NostrPush, account: string): Promi
       stored = undefined;
     }
     if (Array.isArray(stored)) {
-      await push.setCategories(stored.filter(isPublicCategory));
+      const r = await push.setCategories(stored.filter(isPublicCategory));
+      if (!r.ok) {
+        return; // keep the key: the next load tries again
+      }
     }
   }
   localStorage.removeItem(key);

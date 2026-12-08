@@ -189,9 +189,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   constructor(opts: NostrPushCoreOptions) {
     if (typeof opts.verifier !== "function") {
-      throw new TypeError(
-        "the manager needs a verifier (e.g. verifyEvent from @nostr-push/sdk/verify)",
-      );
+      throw new TypeError("the manager needs a verifier (@nostr-push/sdk/verify)");
     }
     this.verifier = opts.verifier;
     if (opts.store && typeof opts.store.updateValue !== "function") {
@@ -667,7 +665,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   #alive(): void {
     if (this.#disposed) {
-      throw new Error("this nostr-push manager was disposed");
+      throw new Error("the manager was disposed");
     }
   }
 
@@ -695,10 +693,14 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     this.#emit();
     let out: Outcome<T>;
     try {
-      if (sign) {
+      // The operation is for the account active when it was called (design §4): after a wait
+      // for the signer's start-up, another account (or a dispose) refuses it. Without a wait
+      // `fn` starts synchronously and captures the account itself.
+      const account = this.#account;
+      if (sign && !this.#presenceSettled) {
         await this.#settlePresence();
       }
-      out = await fn();
+      out = account !== this.#account || this.#disposed ? fail("accountMismatch") : await fn();
     } catch (e) {
       out = classifyError(e);
     } finally {
@@ -750,7 +752,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   setGateway(url: string, opts: { verifyAccount?: boolean } = {}): Promise<Outcome<GatewayInfo>> {
     this.#alive();
     if (typeof url !== "string") {
-      throw new TypeError("gateway must be a URL string");
+      throw new TypeError("gateway must be a string");
     }
     return this.#op("setGateway", "update", async () => {
       let origin: string;
@@ -1221,7 +1223,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>> {
     this.#alive();
     if (dm !== false && (typeof dm !== "object" || dm === null)) {
-      throw new TypeError("setDm takes false or a token from createDmConsent()");
+      throw new TypeError("setDm takes false or createDmConsent()");
     }
     return this.#op("setDm", "update", () => life.edit(this, { dm }), true);
   }
@@ -1240,7 +1242,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   updateLists(lists: NostrEvent[]): Promise<Outcome> {
     this.#alive();
     if (!Array.isArray(lists)) {
-      throw new TypeError("lists must be an array of events");
+      throw new TypeError("lists must be an array");
     }
     return this.#op("updateLists", "update", () => life.updateLists(this, lists));
   }

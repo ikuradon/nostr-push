@@ -391,3 +391,78 @@ describe("F6: the public categories are exported", () => {
     }
   });
 });
+
+describe("review r1 M1: a signing operation stays with the account it was called for", () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  /** A and B both on (one device), each with its own signer. */
+  const twoAccounts = async () => {
+    const a = fakeSigner();
+    const b = fakeSigner();
+    const signer = (acc: string) => (acc === a.pubkey ? a : b);
+    const first = createTestPush({ signer: a, options: { signer } });
+    await first.push.start();
+    for (const s of [b, a]) {
+      await first.push.setAccount(s.pubkey);
+      expect((await first.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    }
+    await idle(first.push);
+    return { first, a, b, signer };
+  };
+  const saved = async (t: TestPush, acc: string) =>
+    ((await t.store.getValue(STATE_KEY)) as ManagerState).accounts[acc];
+
+  it.each([
+    ["setCategories", (t: TestPush) => t.push.setCategories(["mention"])],
+    ["setDm", (t: TestPush) => t.push.setDm(false)],
+    ["refresh", (t: TestPush) => t.push.refresh()],
+    ["repair", (t: TestPush) => t.push.repair()],
+    ["withClient", (t: TestPush) => t.push.withClient(async (_c, ctx) => ctx.account)],
+  ] as const)(
+    "%s: an account switch during the start-up wait → accountMismatch, nothing sent",
+    async (_n, op) => {
+      const { first, a, b, signer } = await twoAccounts();
+      const presence: SignerPresence = {
+        state: () => "silent",
+        whenReady: () => sleep(50).then(() => {}),
+      };
+      const tab = tabOf(first, { signer, presence });
+      await tab.push.setAccount(a.pubkey);
+      const before = { a: await saved(first, a.pubkey), b: await saved(first, b.pubkey) };
+      const requests = first.gateway.seen.length;
+      const pending = op(tab);
+      await sleep(5);
+      await tab.push.setAccount(b.pubkey);
+      expect(await pending).toMatchObject({ ok: false, reason: "accountMismatch" });
+      expect(first.gateway.seen.length).toBe(requests);
+      expect(await saved(first, a.pubkey)).toEqual(before.a);
+      expect(await saved(first, b.pubkey)).toEqual(before.b);
+    },
+  );
+
+  it("dispose() during the wait: refused, nothing sent", async () => {
+    const { first, a, signer } = await twoAccounts();
+    const tab = tabOf(first, {
+      signer,
+      presence: { state: () => "silent", whenReady: () => sleep(50).then(() => {}) },
+    });
+    await tab.push.setAccount(a.pubkey);
+    const requests = first.gateway.seen.length;
+    const pending = tab.push.setCategories(["mention"]);
+    tab.push.dispose();
+    expect((await pending).ok).toBe(false);
+    expect(first.gateway.seen.length).toBe(requests);
+  });
+
+  it("no wait (presence settled): a switch in the same tick leaves the edit with A, as before", async () => {
+    const { first, a, b } = await twoAccounts();
+    await first.push.setAccount(a.pubkey);
+    await idle(first.push);
+    const pending = first.push.setCategories(["mention"]);
+    void first.push.setAccount(b.pubkey);
+    expect((await pending).ok).toBe(false);
+    await idle(first.push);
+    expect((await saved(first, a.pubkey))?.desired?.categories).toEqual(["mention"]);
+    expect((await saved(first, b.pubkey))?.desired?.categories).toEqual(["reply"]);
+  });
+});

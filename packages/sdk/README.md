@@ -202,7 +202,8 @@ if (!result.ok) showError(result.reason, result.action);
   step that needs it sets `attention: "repair"`. `presence` tells whether the signer can sign
   without UI; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it
   is `silent`. Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`,
-  `withClient`, and `setGateway`) first wait for `presence.whenReady()` (at most 10 s); `enable`
+  `withClient`, and `setGateway`) first wait for `presence.whenReady()` (at most 10 s; an account
+  change meanwhile refuses them with `accountMismatch`, nothing sent); `enable`
   does not wait (its prompt must follow the tap) and answers `needsUserGesture` with detail
   `signerNotReady` until it resolved.
 - **Categories**: `PUBLIC_CATEGORIES` lists every category `setCategories` and `enable`

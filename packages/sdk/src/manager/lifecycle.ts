@@ -38,7 +38,7 @@ import type {
   PushSettings,
 } from "./types.ts";
 
-const isFail = (v: unknown): v is FailOutcome =>
+export const isFail = (v: unknown): v is FailOutcome =>
   typeof v === "object" && v !== null && (v as { ok?: unknown }).ok === false;
 
 export const gatewayInUseOutcome = (): FailOutcome =>
@@ -74,7 +74,7 @@ export const ensureGateway = async (ctx: Ctx): Promise<LoadedGateway | FailOutco
 };
 
 /** A push service error from `subscribe` (design §3.2: the push service's AbortError is `failed`). */
-const subscribeFailure = (e: unknown): FailOutcome => {
+export const subscribeFailure = (e: unknown): FailOutcome => {
   const name = (e as { name?: unknown } | null)?.name;
   return name === "NotAllowedError"
     ? fail("needsUserGesture", { cause: e })
@@ -293,20 +293,11 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
   };
   const undoLocked = () => ctx.lock(undo);
   const signer = ctx.opSigner(account);
-  const bound = ctx.boundSigner(account);
-  if (!signer || !bound) {
+  // Any login UI happens here, never under the lock.
+  const refused = signer ? await ctx.verifyAccount(account) : fail("signerUnavailable");
+  if (!signer || refused) {
     await undoLocked();
-    return fail("signerUnavailable");
-  }
-  if (!ctx.verified(account)) {
-    // Any login UI happens here, never under the lock.
-    try {
-      await bound.getPublicKey();
-      ctx.markVerified(account);
-    } catch (e) {
-      await undoLocked();
-      return classifyError(e);
-    }
+    return refused as FailOutcome;
   }
   const loaded = gw;
   return ctx.lock(async () => {

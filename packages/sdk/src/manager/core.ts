@@ -57,6 +57,7 @@ import {
 import { coldTap, runTap, type TapCtx } from "./taps.ts";
 import type {
   EnableInput,
+  EventTargetLike,
   GatewayInfo,
   LowLevelContext,
   ManagedSettings,
@@ -518,21 +519,27 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return this.#presenceSettled;
   }
 
-  verified(account: string): boolean {
+  async verifyAccount(
+    account: string,
+    origin = this.#gw?.origin,
+  ): Promise<FailOutcome | undefined> {
     const v = this.#verified;
-    return (
-      v !== undefined &&
-      v.account === account &&
-      v.origin === this.#gw?.origin &&
-      v.presence === this.presence(account)
-    );
-  }
-
-  markVerified(account: string): void {
-    const origin = this.#gw?.origin;
+    if (v?.account === account && v.origin === origin && v.presence === this.presence(account)) {
+      return undefined;
+    }
+    const bound = this.boundSigner(account);
+    if (!bound) {
+      return fail("signerUnavailable");
+    }
+    try {
+      await bound.getPublicKey();
+    } catch (e) {
+      return classifyError(e);
+    }
     if (origin) {
       this.#verified = { account, origin, presence: this.presence(account) };
     }
+    return undefined;
   }
 
   touch(): void {
@@ -741,15 +748,10 @@ export class Manager implements NostrPush, Ctx, TapCtx {
         if (this.presence(account) === "none") {
           return fail("signerUnavailable", { detail: "readOnlySigner" });
         }
-        const bound = this.boundSigner(account);
-        if (!bound) {
-          return fail("signerUnavailable");
-        }
-        try {
-          await bound.getPublicKey();
-          this.markVerified(account);
-        } catch (e) {
-          return classifyError(e);
+        this.#verified = undefined;
+        const refused = await this.verifyAccount(account);
+        if (refused) {
+          return refused;
         }
       }
       try {
@@ -906,42 +908,29 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   #listen(): void {
     const p = this.platform;
-    const on = (
-      target:
-        | {
-            addEventListener(t: string, l: () => void): void;
-            removeEventListener(t: string, l: () => void): void;
-          }
-        | undefined,
-      type: string,
-      l: () => void,
-    ) => {
-      if (!target) {
+    /** Listens on `target` (any of the platform's event targets) until `dispose()`. */
+    const on = (target: unknown, type: string, l: (e: { data: unknown }) => void) => {
+      const t = target as EventTargetLike | undefined;
+      if (!t) {
         return;
       }
-      target.addEventListener(type, l);
-      this.#cleanups.push(() => target.removeEventListener(type, l));
+      t.addEventListener(type, l as () => void);
+      this.#cleanups.push(() => t.removeEventListener(type, l as () => void));
     };
-    if (this.#opts.listen?.serviceWorkerMessages !== false && p.serviceWorker) {
-      const sw = p.serviceWorker;
-      const l = (e: { data: unknown }) => {
+    const sw = p.serviceWorker;
+    if (this.#opts.listen?.serviceWorkerMessages !== false && sw) {
+      on(sw, "message", (e) => {
         void this.handleMessage(e.data).catch(() => false);
-      };
-      sw.addEventListener("message", l);
-      this.#cleanups.push(() => sw.removeEventListener("message", l));
+      });
       // Messages queued before this listener existed are delivered now.
       sw.startMessages?.();
     }
     const channel = this.#openChannel();
-    if (channel) {
-      const l = (e: { data: unknown }) => {
-        if ((e.data as { type?: unknown } | null)?.type === "state") {
-          this.#reloadQuietly();
-        }
-      };
-      channel.addEventListener("message", l);
-      this.#cleanups.push(() => channel.removeEventListener("message", l));
-    }
+    on(channel, "message", (e) => {
+      if ((e.data as { type?: unknown } | null)?.type === "state") {
+        this.#reloadQuietly();
+      }
+    });
     const doc = p.document;
     const onVisible = () => {
       if (doc?.visibilityState !== "visible") {
@@ -1262,33 +1251,25 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   }
 }
 
+/** The methods of `NostrPush` the facade forwards (`state`, `getSnapshot`, `subscribe` aside). */
+const METHODS = (
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable " +
+  "setCategories setDm createDmConsent updateLists refresh repair sendTest on " +
+  "onNotificationClick withClient dispose"
+).split(" ");
+
 /** What `createNostrPush` returns: the `NostrPush` API only (the manager's internals stay unreachable). */
 export const facade = (m: Manager): NostrPush => {
-  const api: NostrPush = {
+  const api: Record<string, unknown> = {
     get state() {
       return m.state;
     },
     getSnapshot: m.getSnapshot,
     subscribe: m.subscribe,
-    setAccount: (pubkey) => m.setAccount(pubkey),
-    setGateway: (url, opts) => m.setGateway(url, opts),
-    clearGateway: () => m.clearGateway(),
-    start: () => m.start(),
-    handleMessage: (data) => m.handleMessage(data),
-    enable: (input) => m.enable(input),
-    disable: (opts) => m.disable(opts),
-    setCategories: (categories) => m.setCategories(categories),
-    setDm: (dm) => m.setDm(dm),
-    createDmConsent: () => m.createDmConsent(),
-    updateLists: (lists) => m.updateLists(lists),
-    refresh: (opts) => m.refresh(opts),
-    repair: () => m.repair(),
-    sendTest: () => m.sendTest(),
-    on: (event, handler) => m.on(event, handler),
-    onNotificationClick: (handler) => m.onNotificationClick(handler),
-    handleColdTap: () => m.handleColdTap(),
-    withClient: (fn) => m.withClient(fn),
-    dispose: () => m.dispose(),
   };
-  return Object.freeze(api);
+  const methods = m as unknown as Record<string, (...a: unknown[]) => unknown>;
+  for (const k of METHODS) {
+    api[k] = (...args: unknown[]) => methods[k]?.(...args);
+  }
+  return Object.freeze(api) as unknown as NostrPush;
 };

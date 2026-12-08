@@ -1,4 +1,4 @@
-/** Fixes from the lumilumi dogfood (226 P2.5 findings B1, B2, F1-F13). */
+/** Fixes found by moving an app onto the managed API (P2.5 B1, B2, F1-F13). */
 import { CATEGORIES, type Category } from "@nostr-push/protocol";
 import {
   createTestPush,

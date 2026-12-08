@@ -275,6 +275,8 @@ push.onNotificationClick((click) => {
   `tapTimeouts.relays`; it is cached for 24 h, and the cached list (even an expired one) is
   used when a lookup finds nothing newer. Never the payload's relay hint; fallback relays are
   never approved.
+- Each click is logged through `log` as one line, `tap <source> <type> <failure | target |
+  none>` (for example `tap warm event notFound`): no ids, accounts, relays or content.
 - `click.verified` (`{ event, relay }`) and `click.target` are set only after every check and
   `checkTappedEvent`. On `noRelays`, `notFound` or `invalid` the manager also emits `sync`
   for the account (refresh its notifications). `fetcher` replaces the built-in WebSocket

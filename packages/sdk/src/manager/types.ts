@@ -283,7 +283,10 @@ export interface NostrPushOptions {
    * verifier on a signed NIP-98 event (`signerUnavailable`, detail `verifierTimeout`).
    */
   signTimeoutMs?: number;
-  /** Operation name and a log-safe outcome summary only. */
+  /**
+   * Operation name and a log-safe outcome summary only; also one line per notification click
+   * (`"tap"`, `"warm event target"`: source, type, failure or `target` / `none`).
+   */
   log?: (op: string, summary: string) => void;
   platform?: Partial<PlatformSeams>;
 }

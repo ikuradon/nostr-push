@@ -209,7 +209,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       !Array.isArray(opts.relays) &&
       typeof opts.relays !== "function"
     ) {
-      throw new TypeError("relays must be an array of relay URLs or a function");
+      throw new TypeError("relays must be an array or a function");
     }
     this.relaySource = opts.relays;
     if (opts.defaultCategories !== undefined) {
@@ -1090,6 +1090,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (this.#disposed) {
       return;
     }
+    // Log-safe: no ids, accounts, relays or content.
+    this.#log(
+      "tap",
+      `${click.source} ${click.type} ${click.failure ?? (click.target ? "target" : "none")}`,
+    );
     this.#clicks.push(click);
     if (this.#clicks.length > MAX_CLICKS) {
       this.#clicks.shift();

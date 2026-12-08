@@ -1211,3 +1211,25 @@ describe("F8: a RelaySource function gets a signal", () => {
     expect(signal?.aborted).toBe(true);
   });
 });
+
+describe("F4: one log-safe line per delivered click", () => {
+  it("source, type and the failure or target/none; no ids, accounts or relays", async () => {
+    const lines: string[] = [];
+    const log = (op: string, summary: string) => lines.push(`${op} ${summary}`);
+    const w = await ready(world(standard(), { options: { log } }));
+    await warm(w);
+    await warm(w, routing({ type: "test", category: undefined }));
+    await w.t.push.setAccount(TEST_PUBKEYS.bob);
+    await warm(w);
+    const taps = lines.filter((l) => l.startsWith("tap "));
+    expect(taps).toEqual([
+      "tap warm event target",
+      "tap warm test none",
+      "tap warm event otherAccount",
+    ]);
+    for (const l of lines) {
+      expect(l).not.toMatch(/[0-9a-f]{16}|wss?:|https?:/);
+    }
+    w.t.push.dispose();
+  });
+});

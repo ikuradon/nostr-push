@@ -65,8 +65,11 @@ export interface PushState {
   permission: "default" | "granted" | "denied" | "unsupported";
   /** `undefined`: not told yet (unknown); `null`: signed out. */
   account: string | null | undefined;
-  /** Signer presence for the active account. */
-  signer: SignerPresenceState;
+  /**
+   * Signer presence for the active account; `pending` until `presence.whenReady()` resolved
+   * (or its 10 s bound passed). The wait starts with `start()`, `setGateway` or an operation.
+   */
+  signer: SignerPresenceState | "pending";
   /** The device's gateway, once loaded. */
   gateway: GatewayInfo | null;
   /** For the active account: `loading` until the stored state is read and the account known. */

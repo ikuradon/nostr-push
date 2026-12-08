@@ -161,7 +161,9 @@ if (!result.ok) showError(result.reason, result.action);
 - **State** (`push.state`, immutable, a new object only on change): `status`
   (`loading` / `noAccount` / `off` / `on`), `desired` and `applied` (categories and `dm`),
   `attention` (`repair`: call `repair()` from the UI; `pending`: a change the gateway has not
-  accepted yet; `permission`), `busy`, `lastOutcome`, `gateway`, `permission`, `signer`,
+  accepted yet; `permission`), `busy`, `lastOutcome`, `gateway`, `permission`, `signer`
+  (`silent` / `interactive` / `none` / `unknown` from `presence`, and `pending` until
+  `presence.whenReady()` resolved or 10 s passed: disable the "Turn on" button meanwhile),
   `otherAccounts`.
 - **Operations** resolve to an `Outcome` (`{ ok: true, value }` or `{ ok: false, reason,
   action, detail?, gateway?, retryAfter? }`); only programmer errors throw (bad arguments,

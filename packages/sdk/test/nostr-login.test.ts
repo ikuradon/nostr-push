@@ -164,8 +164,11 @@ describe("trackNostrLogin", () => {
     await t.push.start();
     await t.push.setAccount(t.signer.pubkey);
     await idle(t.push);
-    expect(t.push.state.signer).toBe("unknown");
+    // nostr-login has not reported yet: its start-up is still pending.
+    expect(t.push.state.signer).toBe("pending");
     d.auth({ type: "login", pubkey: t.signer.pubkey, method: "local" });
+    await idle(t.push);
+    await new Promise((r) => setTimeout(r, 0));
     expect(t.push.state.signer).toBe("silent");
     d.auth({ type: "login", pubkey: t.signer.pubkey, method: "readOnly" });
     expect(t.push.state.signer).toBe("none");

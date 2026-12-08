@@ -590,7 +590,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       support: this.platform.support(),
       permission,
       account,
-      signer: typeof account === "string" ? this.presence(account) : "unknown",
+      signer: !this.#presenceSettled
+        ? "pending"
+        : typeof account === "string"
+          ? this.presence(account)
+          : "unknown",
       gateway: this.#gw ? structuredClone(this.#gw.info) : null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,

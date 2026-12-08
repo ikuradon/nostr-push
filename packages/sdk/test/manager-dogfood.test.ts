@@ -1,6 +1,6 @@
 /** Fixes from the lumilumi dogfood (226 P2.5 findings B1, B2, F1-F13). */
 import { createTestPush, FakeGateway, idle, type TestPush } from "@nostr-push/sdk/testing";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { NostrPushOptions, SignerPresence } from "../src/manager/index.ts";
 import { type ManagerState, STATE_KEY } from "../src/manager/state.ts";
 
@@ -175,5 +175,43 @@ describe("F13: setGateway selects only when the whole call succeeds", () => {
     await t.push.setAccount("ab".repeat(32));
     expect((await t.push.setGateway(t.gateway.origin, { verifyAccount: true })).ok).toBe(false);
     expect(t.push.state.gateway).toBeNull();
+  });
+});
+
+describe('F1: state.signer is "pending" until the presence settled', () => {
+  it("pending, then the presence's state once whenReady resolved", async () => {
+    const base = createTestPush();
+    const t = createTestPush({ gateway: base.gateway, options: lateSigner(base, 30) });
+    expect(t.push.state.signer).toBe("pending");
+    await t.push.setAccount(base.signer.pubkey);
+    expect(t.push.state.signer).toBe("pending");
+    await t.push.start();
+    expect(t.push.state.signer).toBe("pending");
+    await new Promise((r) => setTimeout(r, 60));
+    expect(t.push.state.signer).toBe("silent");
+  });
+
+  it("without whenReady: never pending", () => {
+    const t = createTestPush({ options: { presence: { state: () => "interactive" } } });
+    expect(t.push.state.signer).toBe("unknown");
+  });
+
+  it("a whenReady that never resolves: settled once its 10 s bound passed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const t = createTestPush({
+        options: {
+          presence: { state: () => "interactive", whenReady: () => new Promise(() => {}) },
+        },
+      });
+      await t.push.setAccount(t.signer.pubkey);
+      void t.push.refresh();
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(t.push.state.signer).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(t.push.state.signer).toBe("interactive");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

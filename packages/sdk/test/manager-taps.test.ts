@@ -1105,3 +1105,46 @@ describe("F2: setAccount(undefined) makes the account unknown again", () => {
     w.t.push.dispose();
   });
 });
+
+describe("F10: a tap for another account than the known active one ends early", () => {
+  const OTHER = TEST_PUBKEYS.bob;
+  const slow = { tapTimeouts: { account: 5000, relays: 1500, fetch: 1500 } };
+
+  it("the other account stays: otherAccount after about the 1 s grace, not tapTimeouts.account", async () => {
+    const w = await ready(world(standard(), { options: slow }));
+    await w.t.push.setAccount(OTHER);
+    const at = Date.now();
+    const click = await warm(w);
+    const took = Date.now() - at;
+    expect(click.failure).toBe("otherAccount");
+    expect(took).toBeGreaterThanOrEqual(900);
+    expect(took).toBeLessThan(3000);
+    w.t.push.dispose();
+  });
+
+  it("switched to the tap's account within the grace: delivered for it", async () => {
+    const w = await ready(world(standard(), { options: slow }));
+    await w.t.push.setAccount(OTHER);
+    const n = w.clicks.length;
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(300);
+    await w.t.push.setAccount(ME);
+    await until(() => w.clicks.length > n);
+    expect(w.clicks[n]).toMatchObject({ verified: { relay: READ }, forActiveAccount: true });
+    expect(w.clicks[n]?.failure).toBeUndefined();
+    w.t.push.dispose();
+  });
+
+  it("signed out (null) is not another account: the tap waits for tapTimeouts.account", async () => {
+    const w = await ready(world(standard(), { options: { tapTimeouts: { account: 2500 } } }));
+    await w.t.push.setAccount(null);
+    const n = w.clicks.length;
+    w.t.serviceWorker.post({ type: MESSAGE_CLICK, notification: routing() });
+    await settle(1500);
+    expect(w.clicks.length).toBe(n);
+    await w.t.push.setAccount(ME);
+    await until(() => w.clicks.length > n);
+    expect(w.clicks[n]?.verified?.relay).toBe(READ);
+    w.t.push.dispose();
+  });
+});

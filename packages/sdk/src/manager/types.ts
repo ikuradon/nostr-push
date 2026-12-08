@@ -229,7 +229,10 @@ export interface NotificationClick {
 }
 
 export interface TapTimeouts {
-  /** Wait for the active account to be the notified one (ms, default 10000). */
+  /**
+   * Wait for the active account to be the notified one (ms, default 10000). While another known
+   * account is active the wait ends after 1 s (`otherAccount`) unless the account changes.
+   */
   account?: number;
   /** Wait for the approved relays (ms, default 8000). */
   relays?: number;

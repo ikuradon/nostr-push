@@ -257,7 +257,8 @@ push.onNotificationClick((click) => {
   navigates.
 - Only an `event` click of a public category is fetched; test, wake, activation, DM and other
   clicks are delivered as they are. It waits for its account (`tapTimeouts.account`, default
-  10 s; else `failure: "otherAccount"`), then fetches by id from the **approved relays** only:
+  10 s; else `failure: "otherAccount"`; while another known account is active, it ends after a
+  1 s grace instead, unless the account changes meanwhile), then fetches by id from the **approved relays** only:
   `relays` when the app gives it (an array or `(account) => relays`; authoritative, also when
   `[]`: then no attached relay is checked over NIP-11 and `gateway.attachedRelays` stays
   `[]`), otherwise the account's NIP-65 read relays, its `extra` relays at the gateway and,

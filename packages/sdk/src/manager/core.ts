@@ -83,6 +83,8 @@ const CHANNEL = "nostr-push";
 /** Clicks kept until the first handler (oldest dropped first). */
 const MAX_CLICKS = 32;
 const NIP11_TIMEOUT_MS = 5_000;
+/** A tap for one account while another known one is active ends after this (ms). */
+const OTHER_ACCOUNT_GRACE_MS = 1_000;
 
 const UNKNOWN_PRESENCE: SignerPresence = { state: () => "unknown" };
 
@@ -1054,15 +1056,23 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   whenAccount(account: string, ms: number): Promise<void> {
     return new Promise((resolve) => {
+      let grace: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
         clearTimeout(timer);
+        clearTimeout(grace);
         this.#accountWaiters.delete(check);
         resolve();
       };
       const check = () => {
-        if (this.#account === account || this.#disposed) {
+        const now = this.#account;
+        if (now === account || this.#disposed) {
           done();
+          return;
         }
+        // Another known account: done after a short grace (a switch in progress), unless the
+        // account changes again meanwhile. Unknown (`undefined`) or signed out: keep waiting.
+        clearTimeout(grace);
+        grace = typeof now === "string" ? setTimeout(done, OTHER_ACCOUNT_GRACE_MS) : undefined;
       };
       const timer = setTimeout(done, ms);
       this.#accountWaiters.add(check);

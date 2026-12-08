@@ -154,6 +154,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   readonly defaultCategories: PublicCategory[] | undefined;
   readonly upkeepOptions: UpkeepOptions;
   readonly #opts: NostrPushOptions;
+  /** The origin of the `gateway` option. */
+  readonly #configured: string | undefined;
   readonly #presence: SignerPresence;
   readonly #signTimeoutMs: number;
   #store: RecordStore | undefined;
@@ -215,9 +217,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (opts.defaultCategories !== undefined) {
       checkCategories(opts.defaultCategories);
     }
-    if (opts.gateway !== undefined) {
-      gatewayOrigin(opts.gateway); // throws for a URL that is not one
-    }
+    // Throws for a URL that is not one.
+    this.#configured = opts.gateway === undefined ? undefined : gatewayOrigin(opts.gateway);
     this.#opts = opts;
     this.#signTimeoutMs = ms;
     this.#presence = opts.presence ?? UNKNOWN_PRESENCE;
@@ -416,11 +417,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   /** The device gateway while it has live registrations, else the configured one. */
   gatewayTarget(): string | undefined {
-    return (
-      this.#deviceGateway() ??
-      (this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway)) ??
-      this.#persisted?.device.gateway
-    );
+    return this.#deviceGateway() ?? this.#configured ?? this.#persisted?.device.gateway;
   }
 
   pushManager(): Promise<PushManagerLike> {
@@ -482,30 +479,16 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   /** Every signer call bounded by `signTimeoutMs` (→ `signerUnavailable`). */
   #timed(signer: Nip07Signer): Nip07Signer {
-    const ms = this.#signTimeoutMs;
+    const timed = <T>(call: () => T | Promise<T>): Promise<T> =>
+      withTimeout(Promise.resolve().then(call), this.#signTimeoutMs, "signer");
     const nip44 = signer.nip44;
     return {
-      getPublicKey: () =>
-        withTimeout(
-          Promise.resolve().then(() => signer.getPublicKey()),
-          ms,
-          "signer",
-        ),
-      signEvent: (t) =>
-        withTimeout(
-          Promise.resolve().then(() => signer.signEvent(t)),
-          ms,
-          "signer",
-        ),
+      getPublicKey: () => timed(() => signer.getPublicKey()),
+      signEvent: (t) => timed(() => signer.signEvent(t)),
       ...(nip44
         ? {
             nip44: {
-              encrypt: (pubkey: string, text: string) =>
-                withTimeout(
-                  Promise.resolve().then(() => nip44.encrypt(pubkey, text)),
-                  ms,
-                  "signer",
-                ),
+              encrypt: (pubkey: string, text: string) => timed(() => nip44.encrypt(pubkey, text)),
             },
           }
         : {}),
@@ -852,8 +835,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     });
     try {
       await this.read();
-      const configured =
-        this.#opts.gateway === undefined ? undefined : gatewayOrigin(this.#opts.gateway);
+      const configured = this.#configured;
       const target = this.gatewayTarget();
       if (target && (await this.#loadVisibly(target)).ok) {
         this.pushManager().catch(() => undefined);

@@ -11,6 +11,7 @@ export type { FailOutcome, FailReason, Outcome, OutcomeAction } from "../outcome
 export { classifyError, safeSummary } from "../outcome.ts";
 export type { Verifier } from "../verifier.ts";
 export { DM_CONSENT_STATEMENTS, type DmConsent } from "./consent.ts";
+export { isPublicCategory, PUBLIC_CATEGORIES } from "./state.ts";
 export type * from "./types.ts";
 
 /**

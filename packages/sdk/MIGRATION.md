@@ -112,6 +112,7 @@ widened union needs the new value):
   device) fetches the gateway's metadata; a failure is in `lastOutcome`.
 - A `RelaySource` function is called as `(account, { signal })`; `signal` aborts once
   `tapTimeouts.relays` passed or on `dispose()`. One-argument functions keep working.
+- `/manager` and `/manager/core` export `PUBLIC_CATEGORIES` and `isPublicCategory`.
 
 `@nostr-push/sdk/testing` (new, only for tests): fakes of the gateway, signer, relays and browser
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and

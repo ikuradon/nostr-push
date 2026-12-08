@@ -205,6 +205,9 @@ if (!result.ok) showError(result.reason, result.action);
   `withClient`, and `setGateway`) first wait for `presence.whenReady()` (at most 10 s); `enable`
   does not wait (its prompt must follow the tap) and answers `needsUserGesture` with detail
   `signerNotReady` until it resolved.
+- **Categories**: `PUBLIC_CATEGORIES` lists every category `setCategories` and `enable`
+  accept (all but `dm`); `isPublicCategory(value)` checks one (for example when importing
+  stored settings: anything else throws `TypeError` there).
 - **DM** is never a category: show `DM_CONSENT_STATEMENTS`, then pass
   `push.createDmConsent()` to `enable({ dm })` or `setDm`. A token from before an account
   switch or a disable is refused (`cancelled`, `staleConsent`). A consent is for the gateway

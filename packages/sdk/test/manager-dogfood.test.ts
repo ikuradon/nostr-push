@@ -1,5 +1,5 @@
 /** Fixes from the lumilumi dogfood (226 P2.5 findings B1, B2, F1-F13). */
-import type { Category } from "@nostr-push/protocol";
+import { CATEGORIES, type Category } from "@nostr-push/protocol";
 import {
   createTestPush,
   FakeGateway,
@@ -373,5 +373,21 @@ describe("F12: a bootstrapped record with DM shows the missing consent", () => {
       applied: null,
       attention: null,
     });
+  });
+});
+
+describe("F6: the public categories are exported", () => {
+  it("from /manager and /manager/core: every category but dm, frozen", async () => {
+    const full = await import("../src/manager/index.ts");
+    const core = await import("../src/manager/core-index.ts");
+    const expected = CATEGORIES.filter((c) => c !== "dm");
+    for (const m of [full, core]) {
+      expect(m.PUBLIC_CATEGORIES).toEqual(expected);
+      expect(Object.isFrozen(m.PUBLIC_CATEGORIES)).toBe(true);
+      expect(m.isPublicCategory("reply")).toBe(true);
+      expect(m.isPublicCategory("dm")).toBe(false);
+      expect(m.isPublicCategory("nope")).toBe(false);
+      expect(m.isPublicCategory(1)).toBe(false);
+    }
   });
 });

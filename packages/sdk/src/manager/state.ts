@@ -57,9 +57,13 @@ export const emptyState = (): ManagerState => ({ device: {}, accounts: {} });
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
-const PUBLIC: readonly string[] = CATEGORIES.filter((c) => c !== "dm");
+/** Every category but `dm`, in the protocol's order (DM changes only with a consent token). */
+export const PUBLIC_CATEGORIES: readonly PublicCategory[] = Object.freeze(
+  CATEGORIES.filter((c): c is PublicCategory => c !== "dm"),
+);
+/** Whether `c` is a category `setCategories` / `enable` accept (any but `dm`). */
 export const isPublicCategory = (c: unknown): c is PublicCategory =>
-  typeof c === "string" && PUBLIC.includes(c);
+  (PUBLIC_CATEGORIES as readonly unknown[]).includes(c);
 
 const settings = (v: unknown): ManagedSettings | undefined =>
   isObject(v) && Array.isArray(v.categories)

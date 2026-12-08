@@ -72,7 +72,10 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
 - `busy`: what runs in this tab (`enable`, `disable`, `update`, `repair`, `upkeep`, `refresh`;
   `loadGateway` while `start()` fetches the gateway's metadata; a failure is then in
   `lastOutcome`, and `setGateway(state.deviceGateway)` retries).
-- `lastOutcome`: the last failed operation of this tab (cleared by the next success).
+- `lastOutcome`: the last failed operation of this tab (cleared by the next success), the
+  outcome the operation returned with its name in `op`, as in the `log` line (`enable`,
+  `setCategories`, `setGateway`, …; `loadGateway` for the gateway load of `start()`), so a page
+  can tell a failed gateway load from another failure.
 - `gateway` (`GatewayInfo`: origin, advertised categories, `dmOffered`, …): the device's
   gateway once loaded. It is the truth about the gateway: after a failed load that a later
   upkeep or `setGateway(origin)` recovered, `gateway` is set while `lastOutcome` may still hold

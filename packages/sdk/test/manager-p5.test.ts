@@ -147,3 +147,55 @@ describe("state.deviceGateway (F1)", () => {
     expect(t.push.state.deviceGateway).toBeNull();
   });
 });
+
+describe("lastOutcome.op (F3)", () => {
+  it("names the operation, as the log line does", async () => {
+    const lines: string[] = [];
+    const site = withSite(() => new Response(null, { status: 404 }));
+    const t = await started({
+      ...site,
+      options: { ...site.options, log: (op, summary) => lines.push(`${op} ${summary}`) },
+    });
+    const r = await t.push.setGateway(SITE);
+    expect(t.push.state.lastOutcome).toBe(r);
+    expect(t.push.state.lastOutcome).toMatchObject({ op: "setGateway", detail: "notAGateway" });
+    expect(lines).toContain("setGateway refused notAGateway");
+
+    await t.push.setAccount(null);
+    expect(await t.push.enable()).toMatchObject({ ok: false });
+    expect(t.push.state.lastOutcome?.op).toBe("enable");
+  });
+
+  it("tells a failed gateway load at start() from another failure", async () => {
+    const t = await started();
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    t.gateway.failNext("network", { method: "GET", path: "/.well-known/nostr-push.json" });
+    const tab = createTestPush({
+      gateway: t.gateway,
+      store: t.store,
+      signer: t.signer,
+      pushManager: t.pushManager,
+      locks: t.locks,
+      channels: t.channels,
+    });
+    await tab.push.start();
+    expect(tab.push.state.lastOutcome).toMatchObject({ op: "loadGateway", reason: "retryLater" });
+  });
+
+  it("the configured gateway losing to the device's at start() is a loadGateway outcome", async () => {
+    const t = await started();
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    const tab = createTestPush({
+      gateway: t.gateway,
+      store: t.store,
+      signer: t.signer,
+      pushManager: t.pushManager,
+      configuredGateway: "https://elsewhere.example.com",
+    });
+    await tab.push.start();
+    expect(tab.push.state.lastOutcome).toMatchObject({
+      op: "loadGateway",
+      detail: "gatewayInUse",
+    });
+  });
+});

@@ -87,8 +87,11 @@ export interface PushState {
   attention: null | "repair" | "pending" | "permission";
   /** What runs in this tab; `loadGateway`: `start()` (or a reload) fetches the gateway's metadata. */
   busy: null | "enable" | "disable" | "update" | "repair" | "upkeep" | "refresh" | "loadGateway";
-  /** Last non-ok outcome of this tab (cleared by the next ok). */
-  lastOutcome: FailOutcome | null;
+  /**
+   * Last non-ok outcome of this tab (cleared by the next ok), with the operation's name `op`
+   * as in the `log` line (`loadGateway`: the gateway load of `start()` or a reload).
+   */
+  lastOutcome: (FailOutcome & { op: string }) | null;
   /** Other accounts with live registrations on this device. */
   otherAccounts: string[];
 }

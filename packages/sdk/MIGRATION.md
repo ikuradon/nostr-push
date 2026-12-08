@@ -118,6 +118,8 @@ widened union needs the new value):
 - `/manager` and `/manager/core` export `PUBLIC_CATEGORIES` and `isPublicCategory`.
 - `PushState.deviceGateway`: the origin of the gateway with live registrations on this device,
   loaded or not (`setGateway(state.deviceGateway)` retries a failed load).
+- `PushState.lastOutcome.op`: the name of the operation that failed, as in the `log` line
+  (`loadGateway` for the gateway load of `start()`).
 
 Managed API behaviour an app can observe after upgrading from the preview:
 

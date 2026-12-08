@@ -169,7 +169,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   #presenceSettled = false;
   #presenceReady: Promise<void> | undefined;
   #busy: Busy[] = [];
-  #lastOutcome: FailOutcome | null = null;
+  #lastOutcome: PushState["lastOutcome"] = null;
   #snapshot: PushState;
   readonly #listeners = new Set<(s: PushState) => void>();
   readonly #syncHandlers = new Set<(e: { account: string }) => void>();
@@ -710,7 +710,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       // Its own entry (pushed above): the latest of its kind.
       this.#busy.splice(this.#busy.lastIndexOf(busy), 1);
     }
-    this.#lastOutcome = out.ok ? null : out;
+    // The outcome itself (also the caller's), named as in the log line.
+    this.#lastOutcome = out.ok ? null : Object.assign(out, { op: name });
     this.#log(name, out.ok ? "ok" : safeSummary(out));
     this.#emit();
     return out;
@@ -843,7 +844,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       if (configured && target && configured !== target) {
         // The device gateway with live registrations wins over the configured one (a failed
         // load of it is reported first).
-        this.#lastOutcome ??= life.gatewayInUseOutcome();
+        this.#lastOutcome ??= { ...life.gatewayInUseOutcome(), op: "loadGateway" };
         this.#emit();
       }
     } catch {

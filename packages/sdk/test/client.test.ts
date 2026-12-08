@@ -63,7 +63,8 @@ describe("create", () => {
     const r = await client.create(input());
     expect(r.created).toBe(false);
     expect(r.patched).toBe(false);
-    expect((gw.seen[1]?.body as { create_id?: string } | undefined)?.create_id).toBe(sent);
+    // The retry (the second POST) sends the same create_id.
+    expect((gw.bodies("POST")[1] as { create_id?: string } | undefined)?.create_id).toBe(sent);
     expect(
       await store.getValue(pendingCreateKey(API, TEST_PUBKEYS.alice, endpoint)),
     ).toBeUndefined();

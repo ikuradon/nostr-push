@@ -374,6 +374,16 @@ describe("F12: a bootstrapped record with DM shows the missing consent", () => {
       attention: null,
     });
   });
+
+  it("enable() while on reads the record's settings (review r1 n3)", async () => {
+    const { t, id } = await pilot(["reply", "dm"]);
+    expect((await stored(t, t.signer.pubkey))?.applied?.relays).toBeUndefined();
+    const reads = () => t.gateway.seen.filter((r) => r.method === "GET" && r.path.endsWith(id));
+    expect(reads()).toHaveLength(0);
+    expect(await t.push.enable()).toMatchObject({ ok: true, value: { id, dm: true } });
+    expect(reads()).toHaveLength(1);
+    expect((await stored(t, t.signer.pubkey))?.applied?.relays).toBeDefined();
+  });
 });
 
 describe("F6: the public categories are exported", () => {

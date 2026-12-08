@@ -540,7 +540,7 @@ const alreadyOn = async (
   if (edited?.ok) {
     return edited.value === null ? notEnabled() : ok(edited.value);
   }
-  if (a.applied && a.applied.id === record.sub) {
+  if (a.applied?.relays && a.applied.id === record.sub) {
     const { relays: _r, ...applied } = a.applied;
     return ok(applied);
   }

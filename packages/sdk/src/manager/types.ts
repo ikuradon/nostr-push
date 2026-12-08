@@ -39,6 +39,7 @@ export interface GatewayInfo {
   /**
    * Attached relays whose NIP-11 back-link was confirmed (`push_gateway` has this origin and the
    * gateway lists the relay). Empty until the check finished; failures mean not confirmed.
+   * Always empty with the app's `relays` (no check runs).
    */
   attachedRelays: string[];
 }
@@ -250,7 +251,8 @@ export interface NostrPushOptions {
   /** Public categories preselected on the first enable (filtered to the advertised ones). */
   defaultCategories?: PublicCategory[];
   /**
-   * Relays approved for tapped events. When given it is authoritative, even when it yields `[]`.
+   * Relays approved for tapped events. When given it is authoritative, even when it yields `[]`
+   * (the gateway's attached relays are then never checked or used).
    * Default: the account's NIP-65 read relays, its `extra` relays at the gateway and, when its
    * `attached` source is on, the gateway's confirmed attached relays.
    */

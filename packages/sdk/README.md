@@ -249,6 +249,7 @@ push.onNotificationClick((click) => {
   clicks are delivered as they are. It waits for its account (`tapTimeouts.account`, default
   10 s; else `failure: "otherAccount"`), then fetches by id from the **approved relays** only:
   `relays` when the app gives it (an array or `(account) => relays`; authoritative, also when
+  `[]`: then no attached relay is checked over NIP-11 and `gateway.attachedRelays` stays
   `[]`), otherwise the account's NIP-65 read relays, its `extra` relays at the gateway and,
   when its `attached` source is on, the gateway's attached relays whose NIP-11 document names
   this gateway as `push_gateway` (served at the relay's own URL: a redirect, or a body over

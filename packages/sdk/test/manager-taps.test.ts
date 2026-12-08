@@ -1028,3 +1028,52 @@ describe("review r2 fixes", () => {
     w.t.push.dispose();
   });
 });
+
+describe("F3: the app's relays are authoritative, so no NIP-11 check runs", () => {
+  const ATT2 = "wss://attached-two.example/";
+  /** The event at both attached relays and at READ; only ATT names this gateway back. */
+  const both = () =>
+    new FakeRelays()
+      .set(FB, { events: [] })
+      .set(READ, { events: [reply] })
+      .set(ATT, { events: [reply], nip11: { push_gateway: ORIGIN } })
+      .set(ATT2, { events: [reply], nip11: { push_gateway: "https://evil.example" } });
+  const withTwoAttached = (w: World): World => {
+    w.t.gateway.meta.attached_relays = [ATT, ATT2];
+    return w;
+  };
+
+  it("with relays: no NIP-11 request, attachedRelays stays [], the app's relays are approved as given", async () => {
+    const w = await ready(withTwoAttached(world(both(), { options: { relays: [READ] } })), true);
+    const click = await warm(w);
+    expect(click.verified?.relay).toBe(READ);
+    await w.t.push.setGateway(ORIGIN);
+    await settle(20);
+    expect(w.net.nip11Requests).toEqual([]);
+    expect(w.t.push.state.gateway?.attachedRelays).toEqual([]);
+    // Attached relays are not asked either, confirmed or not.
+    expect([...w.filters(ATT), ...w.filters(ATT2)]).toEqual([]);
+    w.t.push.dispose();
+  });
+
+  it("with relays: []: still nothing approved (no attached relay instead)", async () => {
+    const w = await ready(withTwoAttached(world(both(), { options: { relays: [] } })), true);
+    expect((await warm(w)).failure).toBe("noRelays");
+    expect(w.net.nip11Requests).toEqual([]);
+    w.t.push.dispose();
+  });
+
+  it("without relays: the back-link check runs and an unconfirmed attached relay is never approved", async () => {
+    const net = both().set(READ, { events: [] });
+    const w = await ready(withTwoAttached(world(net)), true);
+    await until(() => (w.t.push.state.gateway?.attachedRelays.length ?? 0) > 0);
+    expect(w.net.nip11Requests.map((r) => r.url).sort()).toEqual([
+      "https://attached-two.example/",
+      "https://attached.example/",
+    ]);
+    expect(w.t.push.state.gateway?.attachedRelays).toEqual([ATT]);
+    expect((await warm(w)).verified?.relay).toBe(ATT);
+    expect(w.filters(ATT2).filter((f) => f.ids !== undefined)).toEqual([]);
+    w.t.push.dispose();
+  });
+});

@@ -347,7 +347,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   /**
    * Selects `gw`; the first time, starts the NIP-11 back-link check of its attached relays
-   * (`info.attachedRelays` lists the confirmed ones once it ends).
+   * (`info.attachedRelays` lists the confirmed ones once it ends). Not with the app's `relays`:
+   * they are authoritative, so attached relays are never used (and never asked).
    */
   #select(gw: LoadedGateway): void {
     this.#gw = gw;
@@ -366,7 +367,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       }
       return changed;
     }).catch(() => undefined);
-    if (!gw.attached) {
+    if (!gw.attached && !this.relaySource) {
       const listed = gw.meta.attached_relays;
       gw.attached = confirmAttachedRelays(
         gw.origin,

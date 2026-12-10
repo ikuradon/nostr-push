@@ -185,8 +185,8 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   gateway without a read policy): show no DM option there. A consent is then ignored (`enable`
   and `setDm` succeed with `dm: false`) and `dm` is never sent. A `dm` the gateway stored
   before it stopped offering DM shows as `applied.dm: true` but is not delivered (the
-  gateway's diagnostics report `readiness.dm: "none"`); the next edit or `repair()` removes
-  it. The recipes show "still on at the push server" only where `dmOffered` is `true`.
+  gateway's diagnostics report `readiness.dm: "none"`); the next edit removes it. The recipes
+  do not show "still on at the push server" where `dmOffered` is `false`.
 
 ### Storage, tabs and the Service Worker
 
@@ -394,9 +394,9 @@ The manager is a Svelte store: `$push` is the current state.
   const notLoaded = $derived($push.status === "on" && $push.desired === null);
   // The push server still sends DM, the choice is off: taken over from earlier code, or a
   // turn-off of DM that failed (every turn-off passes through this, so not while busy). Only
-  // where the gateway offers DM: elsewhere it delivers none, and Repair removes it.
+  // where the gateway may offer DM: elsewhere it delivers none, and Repair removes it.
   const dmStillOn = $derived(
-    $push.gateway?.dmOffered === true &&
+    $push.gateway?.dmOffered !== false &&
       $push.applied?.dm === true &&
       $push.desired?.dm === false &&
       $push.busy === null,
@@ -511,9 +511,9 @@ export function PushSettings() {
   const notLoaded = state.status === "on" && state.desired === null;
   // The push server still sends DM, the choice is off: taken over from earlier code, or a
   // turn-off of DM that failed (every turn-off passes through this, so not while busy). Only
-  // where the gateway offers DM: elsewhere it delivers none, and Repair removes it.
+  // where the gateway may offer DM: elsewhere it delivers none, and Repair removes it.
   const dmStillOn =
-    state.gateway?.dmOffered === true &&
+    state.gateway?.dmOffered !== false &&
     state.applied?.dm === true &&
     state.desired?.dm === false &&
     state.busy === null;
@@ -638,10 +638,10 @@ watch(
 const notLoaded = computed(() => state.value.status === "on" && state.value.desired === null);
 // The push server still sends DM, the choice is off: taken over from earlier code, or a
 // turn-off of DM that failed (every turn-off passes through this, so not while busy). Only
-// where the gateway offers DM: elsewhere it delivers none, and Repair removes it.
+// where the gateway may offer DM: elsewhere it delivers none, and Repair removes it.
 const dmStillOn = computed(
   () =>
-    state.value.gateway?.dmOffered === true &&
+    state.value.gateway?.dmOffered !== false &&
     state.value.applied?.dm === true &&
     state.value.desired?.dm === false &&
     state.value.busy === null,

@@ -60,6 +60,8 @@ export const pushSettingsOf = (s: Settings): PushSettings => ({
 export const appliedOf = (s: Settings): NonNullable<AccountState["applied"]> => ({
   ...pushSettingsOf(s),
   relays: s.relays,
+  publicMuteList: s.preferences.public_mute_list !== false,
+  lists: Array.isArray(s.lists) ? s.lists : [],
 });
 
 /** Public categories the gateway advertises, in the order given. */

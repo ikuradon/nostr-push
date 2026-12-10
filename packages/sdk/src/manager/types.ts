@@ -68,6 +68,40 @@ export interface SignerPresence {
   onChange?(cb: () => void): () => void;
 }
 
+/** A list the gateway holds: its kind, event id and `created_at`. */
+export interface ListRef {
+  kind: number;
+  id: string;
+  createdAt: number;
+}
+
+/** One upload of lists (design 259 §5). */
+export interface ListUpload {
+  /** When it ended (ms, platform clock). */
+  at: number;
+  /**
+   * `ok`: every needed list given is held by the gateway; `partial`: one is too large for the
+   * gateway (`detail: "tooLarge"`); otherwise the failure's reason (`retryLater`, `needsRepair`, …).
+   */
+  outcome: "ok" | "partial" | FailOutcome["reason"];
+  detail?: string;
+  /** Kinds sent in it. */
+  sent: number[];
+}
+
+/** The active account's lists at the gateway (`state.lists`). */
+export interface ListsState {
+  /** Per kind, what the gateway holds for this subscription, as far as known. */
+  held: ListRef[];
+  /**
+   * Kinds the preferences need with nothing held: that filter or those mutes are not in effect
+   * (3: `follows`; 10000: public mutes; 10002 / 10050 / 0: relay sources and zaps).
+   */
+  missing: number[];
+  /** The last upload for this subscription (any tab); `null`: none yet. */
+  last: ListUpload | null;
+}
+
 export interface PushState {
   /** `installRequired`: iOS Safari outside the Home Screen. */
   support: "supported" | "unsupported" | "installRequired";
@@ -103,6 +137,8 @@ export interface PushState {
   lastOutcome: (FailOutcome & { op: string }) | null;
   /** Other accounts with live registrations on this device. */
   otherAccounts: string[];
+  /** The active account's lists at the gateway; `null` unless `status` is `on`. */
+  lists: ListsState | null;
 }
 
 export interface EnableInput {
@@ -369,8 +405,16 @@ export interface NostrPush {
   setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>>;
   /** After the app showed `DM_CONSENT_STATEMENTS` and the user accepted. */
   createDmConsent(): DmConsent;
-  /** Bearer `POST /lists`. */
-  updateLists(lists: NostrEvent[]): Promise<Outcome>;
+  /**
+   * Gives the SDK signed lists of one account (kinds 3, 10000, 10002, 10050, 0), e.g. every
+   * list event the app's relay subscription delivers and every list it publishes. Rejects with
+   * `TypeError` (nothing kept or sent) for a bad shape, id or signature, another kind, or mixed
+   * authors. The newest per kind is kept in memory for this page; the kinds the gateway uses
+   * and lacks are sent now with bearer `POST /lists` (never the signer) to that account's
+   * registration, also another account's on this device, and again after a create or an edit
+   * that needs them. `value: null`: nothing had to be sent. Sets no `busy` and no `lastOutcome`.
+   */
+  updateLists(lists: NostrEvent[]): Promise<Outcome<ListUpload | null>>;
   /** Read the gateway's settings; `interactive: false` only with a `silent` signer. */
   refresh(opts?: { interactive?: boolean }): Promise<Outcome<PushSettings>>;
   /** Foreground upkeep with the signer. */

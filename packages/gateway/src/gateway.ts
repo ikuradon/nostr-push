@@ -108,7 +108,18 @@ export class Gateway {
       maxBodyBytes: config.limits.max_body_bytes,
       logger: this.logger,
       trustProxy: config.trustProxy,
+      rateLimitPerMinute: config.rateLimitPerMinute,
+      onResponse: (route, method, status) =>
+        this.metrics.inc("nostr_push_http_requests_total", {
+          route,
+          method,
+          status: String(status),
+        }),
     });
+    this.metrics.describe(
+      "nostr_push_http_requests_total",
+      "HTTP requests by registered route, method and status (429: rate limited or a limit)",
+    );
   }
 
   #forEachWatcher(fn: (w: RelayWatcher) => void): void {

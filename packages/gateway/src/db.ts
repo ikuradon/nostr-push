@@ -172,7 +172,10 @@ export class Store {
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+    // busy_timeout first: another connection (the admin CLI, a backup) may hold a lock briefly.
+    this.db.exec(
+      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
+    );
     this.db.exec(SCHEMA);
     this.#migrate();
   }
@@ -361,6 +364,26 @@ export class Store {
       .prepare("SELECT COUNT(*) AS n FROM subscriptions WHERE pubkey = ? AND status != 'gone'")
       .get(pubkey) as { n: number };
     return r.n;
+  }
+
+  /**
+   * Stored subscriptions and their distinct pubkeys, every status included (a `gone` one can
+   * be revived without a new row), for the gateway-wide caps.
+   */
+  totals(): { subscriptions: number; pubkeys: number } {
+    return this.db
+      .prepare(
+        "SELECT COUNT(*) AS subscriptions, COUNT(DISTINCT pubkey) AS pubkeys FROM subscriptions",
+      )
+      .get() as { subscriptions: number; pubkeys: number };
+  }
+
+  /** Whether `pubkey` has any stored subscription (any status). */
+  hasPubkey(pubkey: string): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM subscriptions WHERE pubkey = ? LIMIT 1").get(pubkey) !==
+      undefined
+    );
   }
 
   countByStatus(): Record<string, number> {

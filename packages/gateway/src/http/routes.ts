@@ -350,6 +350,19 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (store.countCounted(pubkey) >= config.limits.max_subscriptions_per_pubkey) {
       throw new ApiError(429, "limit", "max_subscriptions_per_pubkey reached");
     }
+    // Gateway-wide capacity (operator caps, not advertised): only a new row counts.
+    const { maxSubscriptions, maxPubkeys } = config.capacity;
+    if (maxSubscriptions > 0 || maxPubkeys > 0) {
+      const totals = store.totals();
+      if (maxSubscriptions > 0 && totals.subscriptions >= maxSubscriptions) {
+        ctx.logger.warn("subscription capacity reached", { count: totals.subscriptions });
+        throw new ApiError(429, "limit", "gateway subscription capacity reached");
+      }
+      if (maxPubkeys > 0 && totals.pubkeys >= maxPubkeys && !store.hasPubkey(pubkey)) {
+        ctx.logger.warn("pubkey capacity reached", { count: totals.pubkeys });
+        throw new ApiError(429, "limit", "gateway pubkey capacity reached");
+      }
+    }
     const meta = ctx.metadata();
     const unsupported = unsupportedSources(body.relays, meta);
     const sub: SubscriptionRow = {

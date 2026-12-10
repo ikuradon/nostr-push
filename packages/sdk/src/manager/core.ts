@@ -46,6 +46,7 @@ import {
   type AccountState,
   type CommitMode,
   casAccount,
+  checkFrom,
   type DeviceState,
   emptyState,
   epochOf,
@@ -55,6 +56,7 @@ import {
   type ManagerState,
   normalize,
   STATE_KEY,
+  withFrom,
 } from "./state.ts";
 import { coldTap, runTap, type TapCtx } from "./taps.ts";
 import type {
@@ -73,6 +75,7 @@ import type {
   PushSettings,
   PushState,
   RelaySource,
+  SenderFilter,
   SignerPresence,
   SignerPresenceState,
   UpkeepOptions,
@@ -624,6 +627,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
           (gw ? advertisedOnly(fallback, gw) : fallback)),
       ],
       dm: d.dm,
+      ...withFrom(d.from ?? a.applied?.from),
     };
   }
 
@@ -1199,6 +1203,9 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     if (input.categories !== undefined) {
       checkCategories(input.categories);
     }
+    if (input.from !== undefined) {
+      checkFrom(input.from);
+    }
     // Without start() or setGateway() nothing else starts the wait for the signer extension.
     void this.#settlePresence();
     return this.#op("enable", "enable", () => life.enable(this, input));
@@ -1225,6 +1232,12 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       () => life.edit(this, { categories: checked }),
       true,
     );
+  }
+
+  setFrom(from: SenderFilter): Promise<Outcome<PushSettings | null>> {
+    this.#alive();
+    const checked = checkFrom(from);
+    return this.#op("setFrom", "update", () => life.edit(this, { from: checked }), true);
   }
 
   setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>> {
@@ -1316,13 +1329,13 @@ type Complete<S extends string> =
     ? S
     : never;
 type MethodNames =
-  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose";
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setFrom setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose";
 /**
  * The methods of `NostrPush` the facade forwards (`state`, `getSnapshot`, `subscribe` aside);
  * typecheck fails when one is missing or unknown.
  */
 const METHODS = (
-  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose" satisfies Complete<MethodNames>
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setFrom setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose" satisfies Complete<MethodNames>
 ).split(" ");
 
 /** What `createNostrPush` returns: the `NostrPush` API only (the manager's internals stay unreachable). */

@@ -2,7 +2,7 @@
  * Prompt-free upkeep (`start`, triggers) and its foreground counterpart `repair` (design §5.1,
  * §5.4). Upkeep never signs, never prompts and never re-creates.
  */
-import type { Preferences, Settings } from "@nostr-push/protocol";
+import type { Preferences, PreferencesInput, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -23,11 +23,12 @@ import {
 import { withTimeout } from "./platform.ts";
 import {
   appliedOf,
-  categoryChange,
   consentFor,
+  createPreferences,
   enabledAccounts,
   type LoadedGateway,
   mergeFields,
+  preferencesChange,
   wireOf,
 } from "./settings.ts";
 import {
@@ -39,6 +40,7 @@ import {
   managedOf,
   needsMove,
   otherKey,
+  withFrom,
 } from "./state.ts";
 import type { ManagedSettings, PushManagerLike } from "./types.ts";
 
@@ -279,16 +281,23 @@ const recreate = async (
       a.applied?.categories ??
       gw.info.categories,
     dm: a.desired?.dm ?? false,
+    ...withFrom(a.desired?.from),
   };
   // Applied `dm` counts only for the gateway it was applied at (the device gateway).
   const heldDm = a.applied?.dm === true && s.device.gateway === gw.origin;
   const wire = wireOf(wanted, gw, consent, heldDm);
-  const create = (preferences: Preferences | { categories: Preferences["categories"] }) =>
+  const create = (preferences: PreferencesInput) =>
     client.create({ subscription, vapidPublicKey: gw.key, preferences });
   let result: Awaited<ReturnType<NostrPushClient["create"]>>;
   try {
     result = await create(
-      carry ? { ...carry, categories: wire.categories } : { categories: wire.categories },
+      carry
+        ? {
+            ...carry,
+            categories: wire.categories,
+            ...(wire.from ? { from: Object.keys(wire.from).length > 0 ? wire.from : "all" } : {}),
+          }
+        : createPreferences(wire),
     );
   } catch (e) {
     const refusal =
@@ -298,7 +307,7 @@ const recreate = async (
     if (!(carry && refusal)) {
       throw e;
     }
-    result = await create({ categories: wire.categories });
+    result = await create(createPreferences(wire));
   }
   return adoptCreate(client, result, wire.desired, [], gw, consent);
 };
@@ -468,12 +477,15 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
             ? {
                 settings: re.settings,
                 desired: {
-                  ...managedOf(re.settings.preferences.categories),
+                  ...managedOf(re.settings.preferences),
                   ...a.desired,
                 },
-                pending: { kind: "followUp", fields: ["categories", "dm"] },
+                pending: {
+                  kind: "followUp",
+                  fields: ["categories", "dm", ...(a.desired?.from ? (["from"] as const) : [])],
+                },
               }
-            : { settings: re.settings, desired: managedOf(re.settings.preferences.categories) };
+            : { settings: re.settings, desired: managedOf(re.settings.preferences) };
       }
       const failure = res.failures.find((f) => f.id === from && f.code !== "endpoint_exists");
       const existsFailure = res.failures.find((f) => f.id === from && f.code === "endpoint_exists");
@@ -534,17 +546,17 @@ export const repair = async (ctx: Ctx, opts: RepairOptions): Promise<Outcome> =>
       const consent = consentFor(a, gw.origin);
       try {
         applied = await client.modify(record.sub, (cur) =>
-          categoryChange(
+          preferencesChange(
             cur,
             wireOf(
               mergeFields(cur, wanted, fields),
               gw,
               consent,
               cur.preferences.categories.includes("dm"),
-            ).categories,
+            ),
           ),
         );
-        desired = managedOf(applied.preferences.categories);
+        desired = managedOf(applied.preferences);
         stillPending = undefined;
       } catch (e) {
         applyError = e;

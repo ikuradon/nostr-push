@@ -12,25 +12,29 @@ import type { Ctx } from "./context.ts";
 import {
   advertisedOnly,
   appliedOf,
-  categoryChange,
   consentFor,
+  createPreferences,
   gatewayInUse,
   type LoadedGateway,
   mergeFields,
+  preferencesChange,
   pushSettingsOf,
   wireOf,
 } from "./settings.ts";
 import {
   type AccountState,
+  checkFrom,
   epochOf,
   liveRecordOf,
   type ManagerState,
   managedOf,
   needsMove,
   type StoredDesired,
+  withFrom,
 } from "./state.ts";
 import type {
   EnableInput,
+  FromMap,
   LowLevelContext,
   ManagedSettings,
   PublicCategory,
@@ -145,36 +149,40 @@ export const adoptCreate = async (
     return {
       settings,
       desired: wanted,
-      pending: { kind: "followUp", fields: ["categories", "dm"] },
+      pending: {
+        kind: "followUp",
+        fields: ["categories", "dm", ...(wanted.from ? (["from"] as const) : [])],
+      },
     };
   }
   const adopted = !result.created && !result.patched;
   if (adopted && explicit.length > 0) {
     try {
       settings = await client.modify(settings.id, (cur) =>
-        categoryChange(
+        preferencesChange(
           cur,
           wireOf(
             mergeFields(cur, wanted, explicit),
             gw,
             consent,
             cur.preferences.categories.includes("dm"),
-          ).categories,
+          ),
         ),
       );
     } catch {
-      const now = managedOf(settings.preferences.categories);
+      const now = managedOf(settings.preferences);
       return {
         settings,
         desired: {
           categories: explicit.includes("categories") ? wanted.categories : now.categories,
           dm: explicit.includes("dm") ? wanted.dm : now.dm,
+          ...withFrom(explicit.includes("from") ? wanted.from : now.from),
         },
         pending: { kind: "edit", fields: [...explicit] },
       };
     }
   }
-  return { settings, desired: managedOf(settings.preferences.categories) };
+  return { settings, desired: managedOf(settings.preferences) };
 };
 
 /** Undo a create that lost the epoch CAS: delete it with its new token (else retire it). */
@@ -197,9 +205,14 @@ export const dropCreated = async (ctx: Ctx, client: NostrPushClient, id: string)
 };
 
 /** The fields an edit touches. */
-const fieldsOf = (change: { categories?: unknown; dm?: unknown }): (keyof ManagedSettings)[] => [
+const fieldsOf = (change: {
+  categories?: unknown;
+  dm?: unknown;
+  from?: unknown;
+}): (keyof ManagedSettings)[] => [
   ...(change.categories !== undefined ? (["categories"] as const) : []),
   ...(change.dm !== undefined ? (["dm"] as const) : []),
+  ...(change.from !== undefined ? (["from"] as const) : []),
 ];
 
 /** `enable` (GUIDE §4 order): nothing but the permission prompt and subscribe before the lock. */
@@ -342,6 +355,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
         loaded,
       ),
       dm: input.dm === undefined ? (a?.desired?.dm ?? false) : input.dm !== false,
+      ...withFrom(input.from === undefined ? a?.desired?.from : checkFrom(input.from)),
     };
     const wire = wireOf(wanted, loaded, consent, false);
     const client = ctx.client(signer, loaded, account);
@@ -350,7 +364,7 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
       result = await client.create({
         subscription,
         vapidPublicKey: loaded.key,
-        preferences: { categories: wire.categories },
+        preferences: createPreferences(wire),
       });
     } catch (e) {
       const out = classifyError(e);
@@ -410,10 +424,17 @@ export const applyEdit = async (
   account: string,
   epoch: number,
   s: ManagerState,
-  change: { categories?: PublicCategory[]; dm?: false | DmConsent },
+  change: { categories?: PublicCategory[]; dm?: false | DmConsent; from?: FromMap },
 ): Promise<Outcome<PushSettings | null>> => {
   const a = s.accounts[account];
   const gw = ctx.gateway();
+  if (
+    gw &&
+    change.from &&
+    Object.values(change.from).some((v) => !gw.info.fromValues.includes(v))
+  ) {
+    return fail("refused", { detail: "notOffered" });
+  }
   const deviceGateway = gw?.origin ?? s.device.gateway;
   let consentGateway: string | undefined;
   if (change.dm) {
@@ -433,6 +454,7 @@ export const applyEdit = async (
         ? { categories: [...known] }
         : {}),
     dm: change.dm === undefined ? (a?.desired?.dm ?? a?.applied?.dm ?? false) : change.dm !== false,
+    ...(change.from ? { from: change.from } : a?.desired?.from ? { from: a.desired.from } : {}),
   };
   const withConsent = (cur: AccountState): AccountState => {
     if (consentGateway !== undefined) {
@@ -480,8 +502,10 @@ export const applyEdit = async (
   try {
     settings = await ctx.client(signer, loaded, account).modify(live.sub, (cur) => {
       const merged = mergeFields(cur, wanted, pendingFields);
-      const wire = wireOf(merged, loaded, consent, cur.preferences.categories.includes("dm"));
-      return categoryChange(cur, wire.categories);
+      return preferencesChange(
+        cur,
+        wireOf(merged, loaded, consent, cur.preferences.categories.includes("dm")),
+      );
     });
   } catch (e) {
     return flagRepair(ctx, account, epoch, e);
@@ -491,7 +515,7 @@ export const applyEdit = async (
     return {
       ...rest,
       sub: settings.id,
-      desired: managedOf(settings.preferences.categories),
+      desired: managedOf(settings.preferences),
       applied: appliedOf(settings),
     };
   });
@@ -519,7 +543,11 @@ const alreadyOn = async (
   // Explicit input first: it is recorded (desired + pending (a)) before anything can fail.
   let edited: Outcome<PushSettings | null> | undefined;
   if (fieldsOf(input).length > 0) {
-    edited = await applyEdit(ctx, account, epoch, s, input);
+    const { from, ...rest } = input;
+    edited = await applyEdit(ctx, account, epoch, s, {
+      ...rest,
+      ...(from !== undefined ? { from: checkFrom(from) } : {}),
+    });
     if (!edited.ok) {
       return edited;
     }
@@ -555,7 +583,7 @@ const alreadyOn = async (
     ...cur,
     sub: settings.id,
     applied: appliedOf(settings),
-    ...(cur.desired ? {} : { desired: managedOf(settings.preferences.categories) }),
+    ...(cur.desired ? {} : { desired: managedOf(settings.preferences) }),
   }));
   return ok(pushSettingsOf(settings));
 };
@@ -563,7 +591,7 @@ const alreadyOn = async (
 /** `setCategories` / `setDm`: under the lock, as an explicit edit. */
 export const edit = (
   ctx: Ctx,
-  change: { categories?: PublicCategory[]; dm?: false | DmConsent },
+  change: { categories?: PublicCategory[]; dm?: false | DmConsent; from?: FromMap },
 ): Promise<Outcome<PushSettings | null>> => {
   const account = ctx.account();
   if (typeof account !== "string") {
@@ -702,7 +730,7 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
       return flagRepair(ctx, account, epoch, e);
     }
     const done = await ctx.commit(account, epoch, "enabled", (cur) => {
-      const gateway = managedOf(settings.preferences.categories);
+      const gateway = managedOf(settings.preferences);
       const keep = new Set(cur.pending?.fields ?? []);
       const desired: ManagedSettings = {
         categories:
@@ -710,6 +738,7 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
             ? cur.desired.categories
             : gateway.categories,
         dm: keep.has("dm") && cur.desired ? cur.desired.dm : gateway.dm,
+        ...withFrom(keep.has("from") && cur.desired ? cur.desired.from : gateway.from),
       };
       return {
         ...cur,
@@ -764,6 +793,10 @@ export const withClient = async <T>(
                     id: a.id,
                     status: a.status,
                     expiresAt: a.expiresAt,
+                    // Kept for the same subscription when not given, as the relay sources.
+                    ...withFrom(
+                      a.from ?? (cur.applied?.id === a.id ? cur.applied?.from : undefined),
+                    ),
                     // A copy, as for categories (the app's object may be a reactive proxy).
                     ...(relays ? { relays: JSON.parse(JSON.stringify(relays)) as Relays } : {}),
                   },

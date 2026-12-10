@@ -13,10 +13,19 @@ import type { DmConsent } from "./consent.ts";
 /** A category other than `dm` (DM is changed only with a consent token). */
 export type PublicCategory = Exclude<Category, "dm">;
 
-/** The preferences the manager manages (v1: categories and DM). */
+/** A sender filter value: anyone not muted, only accounts the user follows, nobody. */
+export type FromValue = "all" | "follows" | "none";
+/** The sender filter per public category; a category not in it uses `all`. */
+export type FromMap = Partial<Record<PublicCategory, FromValue>>;
+/** One value for every public category, or one per category (`dm` takes none). */
+export type SenderFilter = FromValue | FromMap;
+
+/** The preferences the manager manages: categories, DM and the sender filter. */
 export interface ManagedSettings {
   categories: PublicCategory[];
   dm: boolean;
+  /** Categories with a sender filter other than `all`; absent: `all` everywhere. */
+  from?: FromMap;
 }
 
 /** What the gateway holds for the account's subscription, as far as known. */
@@ -101,6 +110,8 @@ export interface EnableInput {
   categories?: PublicCategory[];
   /** DM only with a fresh consent token from `createDmConsent()`. */
   dm?: false | DmConsent;
+  /** Sender filter (values the gateway does not offer are dropped). Default: the stored choice. */
+  from?: SenderFilter;
 }
 
 /** The low-level context of `withClient`: the active account, its bound signer and a restricted commit. */
@@ -349,6 +360,11 @@ export interface NostrPush {
   disable(opts?: { account?: string }): Promise<Outcome<{ pendingDeletes: number }>>;
   /** While off: stored locally only (`value` is `null`). */
   setCategories(categories: PublicCategory[]): Promise<Outcome<PushSettings | null>>;
+  /**
+   * The sender filter; a value not in `gateway.fromValues` is `refused` (`notOffered`). While
+   * off: stored locally only (`value` is `null`).
+   */
+  setFrom(from: SenderFilter): Promise<Outcome<PushSettings | null>>;
   /** While off: stored locally only (`value` is `null`). */
   setDm(dm: false | DmConsent): Promise<Outcome<PushSettings | null>>;
   /** After the app showed `DM_CONSENT_STATEMENTS` and the user accepted. */

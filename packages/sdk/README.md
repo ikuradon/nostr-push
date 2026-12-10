@@ -106,8 +106,8 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 `retryLater`, `refused`, …) and `action` a UI hint (`retry`, `tap`, `repair`, `login`,
 `openSettings`, `deleteStale`, `none`): the app owns the words.
 
-- `enable(input?)` (from a click), `disable()`, `setCategories`, `setDm`, `refresh`, `repair`,
-  `sendTest`, `updateLists`.
+- `enable(input?)` (from a click), `disable()`, `setCategories`, `setFrom`, `setDm`, `refresh`,
+  `repair`, `sendTest`, `updateLists`.
 - `setGateway(url, { verifyAccount })` is the "Load" button: `refused`/`gatewayInUse` while
   another gateway has live registrations (checked again right before it selects); it becomes
   `state.gateway` only when the whole call succeeds; the same origin again reloads its
@@ -187,6 +187,21 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   before it stopped offering DM shows as `applied.dm: true` but is not delivered (the
   gateway's diagnostics report `readiness.dm: "none"`); the next edit removes it. The recipes
   do not show "still on at the push server" where `dmOffered` is `false`.
+
+### Sender filter
+
+- `setFrom(from)` sets who may notify: `"all"` (anyone not muted), `"follows"` (only accounts
+  in the user's follow list), `"none"` (nobody), as one value for every public category or per
+  category (`{ reaction: "follows" }`; a category left out uses `"all"`). `dm` takes none.
+  Anything else throws `TypeError`. A value not in `state.gateway.fromValues` is `refused`
+  with detail `notOffered`.
+- It is an edit like `setCategories`: sent with a PATCH that keeps the other preferences,
+  `pending` until the gateway accepted it, stored locally while off (`value: null`) and sent by
+  `enable`, which also takes `from`. `desired.from` and `applied.from` list the categories with a
+  filter other than `"all"` (absent: `"all"` everywhere); a filter set by another client is read
+  into that form by `refresh()`.
+- `"follows"` matches nobody until the gateway holds the user's follow list (`kind:3`):
+  pass it to `updateLists`.
 
 ### Storage, tabs and the Service Worker
 

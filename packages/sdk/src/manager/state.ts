@@ -2,14 +2,14 @@
  * The manager's persisted state: one value in the `RecordStore` shared with the Service
  * Worker, so every read-modify-write is one `updateValue` transaction (design §5.2).
  */
-import { CATEGORIES, canonicalBase64url, type Relays } from "@nostr-push/protocol";
+import { CATEGORIES, canonicalBase64url, FROM_VALUES, type Relays } from "@nostr-push/protocol";
 import {
   type RecordStore,
   type RoutingRecord,
   SELECTED_KEY,
   type SelectedGateway,
 } from "@nostr-push/sw/store";
-import type { ManagedSettings, PublicCategory, PushSettings } from "./types.ts";
+import type { FromMap, ManagedSettings, PublicCategory, PushSettings } from "./types.ts";
 
 export const STATE_KEY = "manager\nstate";
 
@@ -31,6 +31,8 @@ export type PendingKind = "edit" | "followUp";
 export interface StoredDesired {
   categories?: PublicCategory[];
   dm: boolean;
+  /** Absent until the user chose a sender filter. */
+  from?: FromMap;
 }
 
 export interface AccountState {
@@ -65,9 +67,44 @@ export const PUBLIC_CATEGORIES: readonly PublicCategory[] = Object.freeze(
 export const isPublicCategory = (c: unknown): c is PublicCategory =>
   (PUBLIC_CATEGORIES as readonly unknown[]).includes(c);
 
+/**
+ * A sender filter as the gateway or the store holds it, as the managed per-category map (`all`
+ * and anything unknown omitted; a single value applies to every public category).
+ */
+export const fromMapOf = (v: unknown): FromMap => {
+  const map: FromMap = {};
+  for (const c of PUBLIC_CATEGORIES) {
+    const value = typeof v === "string" ? v : isObject(v) ? v[c] : undefined;
+    if (value === "follows" || value === "none") {
+      map[c] = value;
+    }
+  }
+  return map;
+};
+
+/** `from` checked as an app gives it (`SenderFilter`); anything else throws `TypeError`. */
+export const checkFrom = (from: unknown): FromMap => {
+  const values = typeof from === "string" ? [from] : isObject(from) ? Object.values(from) : [0];
+  if (
+    values.some((v) => !(FROM_VALUES as readonly unknown[]).includes(v)) ||
+    (isObject(from) && !Object.keys(from).every(isPublicCategory))
+  ) {
+    throw new TypeError("from takes all, follows or none, per public category");
+  }
+  return fromMapOf(from);
+};
+
+/** `{ from }` when the map is not empty (absent means `all`). */
+export const withFrom = (from: FromMap | undefined): { from?: FromMap } =>
+  from && Object.keys(from).length > 0 ? { from } : {};
+
 const settings = (v: unknown): ManagedSettings | undefined =>
   isObject(v) && Array.isArray(v.categories)
-    ? { categories: v.categories.filter(isPublicCategory), dm: v.dm === true }
+    ? {
+        categories: v.categories.filter(isPublicCategory),
+        dm: v.dm === true,
+        ...withFrom(fromMapOf(v.from)),
+      }
     : undefined;
 
 const account = (v: unknown): AccountState | undefined => {
@@ -89,6 +126,7 @@ const account = (v: unknown): AccountState | undefined => {
     a.desired = {
       ...(Array.isArray(d.categories) ? { categories: d.categories.filter(isPublicCategory) } : {}),
       dm: d.dm === true,
+      ...(isObject(d.from) ? { from: fromMapOf(d.from) } : {}),
     };
   }
   const applied = settings(v.applied);
@@ -104,7 +142,9 @@ const account = (v: unknown): AccountState | undefined => {
   }
   if (isObject(v.pending) && (v.pending.kind === "edit" || v.pending.kind === "followUp")) {
     const fields = Array.isArray(v.pending.fields)
-      ? v.pending.fields.filter((f): f is keyof ManagedSettings => f === "categories" || f === "dm")
+      ? v.pending.fields.filter(
+          (f): f is keyof ManagedSettings => f === "categories" || f === "dm" || f === "from",
+        )
       : [];
     a.pending = { kind: v.pending.kind, fields };
   }
@@ -206,10 +246,14 @@ export const needsMove = (r: RoutingRecord, endpoint: string, key: string): bool
 export const otherKey = (r: RoutingRecord, key: string): boolean =>
   keyOf(r) !== undefined && keyOf(r) !== key;
 
-/** Splits gateway categories into the managed form. */
-export const managedOf = (categories: readonly string[]): ManagedSettings => ({
-  categories: categories.filter(isPublicCategory),
-  dm: categories.includes("dm"),
+/** Gateway preferences in the managed form. */
+export const managedOf = (prefs: {
+  categories: readonly string[];
+  from?: unknown;
+}): ManagedSettings => ({
+  categories: prefs.categories.filter(isPublicCategory),
+  dm: prefs.categories.includes("dm"),
+  ...withFrom(fromMapOf(prefs.from)),
 });
 
 /**
@@ -237,7 +281,7 @@ export const loadOrBootstrap = async (store: RecordStore, now: number): Promise<
         continue;
       }
       // The record's last known preferences; the gateway's are adopted on the next refresh.
-      const known = best.preferences && managedOf(best.preferences.categories);
+      const known = best.preferences && managedOf(best.preferences);
       derived.accounts[r.to] = {
         enabled: true,
         epoch: 0,

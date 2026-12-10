@@ -110,16 +110,12 @@ describe("edits", () => {
     expect(subOf(t).settings.preferences.categories).toEqual(["reply", "mention"]);
   });
 
-  it("refused while off: refresh, repair, sendTest, updateLists → notEnabled", async () => {
+  it("refused while off: refresh, repair, sendTest → notEnabled; updateLists keeps lists (ok null)", async () => {
     const t = await ready();
-    for (const r of [
-      await t.push.refresh(),
-      await t.push.repair(),
-      await t.push.sendTest(),
-      await t.push.updateLists([]),
-    ]) {
+    for (const r of [await t.push.refresh(), await t.push.repair(), await t.push.sendTest()]) {
       expect(r).toMatchObject({ ok: false, reason: "refused", detail: "notEnabled" });
     }
+    expect(await t.push.updateLists([])).toEqual({ ok: true, value: null });
   });
 });
 
@@ -182,11 +178,14 @@ describe("bearer calls", () => {
     const prompts = t.signer.prompts;
     expect(await t.push.sendTest()).toEqual({ ok: true, value: undefined });
     expect(t.signer.prompts).toBe(prompts);
-    // The gateway keeps only the subscriber's own lists.
-    const { kind, created_at, tags, content } = sampleContactList();
-    const list = await t.signer.signEvent({ kind, created_at, tags, content });
+    // A public mute list (needed: the gateway applies it by default) of the account.
+    const { created_at, content } = sampleContactList();
+    const list = await t.signer.signEvent({ kind: 10000, created_at, tags: [], content });
     const prompted = t.signer.prompts;
-    expect(await t.push.updateLists([list])).toEqual({ ok: true, value: undefined });
+    expect(await t.push.updateLists([list])).toMatchObject({
+      ok: true,
+      value: { outcome: "ok", sent: [10000] },
+    });
     expect(t.gateway.lists(subOf(t).settings.id).map((l) => l.id)).toEqual([list.id]);
     expect(t.signer.prompts).toBe(prompted);
     expect(t.gateway.seen.slice(-2).map((s) => [s.method, s.auth])).toEqual([

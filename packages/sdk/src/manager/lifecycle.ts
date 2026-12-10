@@ -1,5 +1,5 @@
 /** Foreground operations: enable, disable, edits, refresh, bearer calls, withClient (design §5.1). */
-import type { Nip07Signer, NostrEvent, Relays, Settings } from "@nostr-push/protocol";
+import type { Nip07Signer, Relays, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -18,6 +18,7 @@ import {
   type LoadedGateway,
   mergeFields,
   preferencesChange,
+  publicApplied,
   pushSettingsOf,
   wireOf,
 } from "./settings.ts";
@@ -570,8 +571,7 @@ const alreadyOn = async (
     return edited.value === null ? notEnabled() : ok(edited.value);
   }
   if (a.applied?.relays && a.applied.id === record.sub) {
-    const { relays: _r, ...applied } = a.applied;
-    return ok(applied);
+    return ok(publicApplied(a.applied));
   }
   // Nothing known about it yet (a bootstrapped record): read it.
   let settings: Settings;
@@ -692,9 +692,6 @@ export const bearer = async (
   }
 };
 
-export const updateLists = (ctx: Ctx, lists: NostrEvent[]): Promise<Outcome> =>
-  bearer(ctx, (client, sub) => client.updateLists(sub, lists));
-
 export const sendTest = (ctx: Ctx): Promise<Outcome> =>
   bearer(ctx, (client, sub) => client.test(sub));
 
@@ -785,7 +782,8 @@ export const withClient = async <T>(
           const a = next.applied;
           // The relay sources approve tapped events: the given ones (a `Settings` from the
           // gateway), else the stored ones while the subscription is the same.
-          const relays = a?.relays ?? (cur.applied?.id === a?.id ? cur.applied?.relays : undefined);
+          const same = cur.applied?.id === a?.id ? cur.applied : undefined;
+          const relays = a?.relays ?? same?.relays;
           return {
             ...cur,
             ...(next.sub !== undefined ? { sub: next.sub } : {}),
@@ -798,9 +796,12 @@ export const withClient = async <T>(
                     status: a.status,
                     expiresAt: a.expiresAt,
                     // Kept for the same subscription when not given, as the relay sources.
-                    ...withFrom(
-                      a.from ?? (cur.applied?.id === a.id ? cur.applied?.from : undefined),
-                    ),
+                    ...withFrom(a.from ?? same?.from),
+                    // What the gateway holds, as known, for the same subscription.
+                    ...(same?.lists ? { lists: same.lists } : {}),
+                    ...(same?.publicMuteList !== undefined
+                      ? { publicMuteList: same.publicMuteList }
+                      : {}),
                     // A copy, as for categories (the app's object may be a reactive proxy).
                     ...(relays ? { relays: JSON.parse(JSON.stringify(relays)) as Relays } : {}),
                   },

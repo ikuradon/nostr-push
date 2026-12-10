@@ -2,14 +2,26 @@
  * The manager's persisted state: one value in the `RecordStore` shared with the Service
  * Worker, so every read-modify-write is one `updateValue` transaction (design §5.2).
  */
-import { CATEGORIES, canonicalBase64url, FROM_VALUES, type Relays } from "@nostr-push/protocol";
+import {
+  CATEGORIES,
+  canonicalBase64url,
+  FROM_VALUES,
+  type Relays,
+  type StoredListRef,
+} from "@nostr-push/protocol";
 import {
   type RecordStore,
   type RoutingRecord,
   SELECTED_KEY,
   type SelectedGateway,
 } from "@nostr-push/sw/store";
-import type { FromMap, ManagedSettings, PublicCategory, PushSettings } from "./types.ts";
+import type {
+  FromMap,
+  ListUpload,
+  ManagedSettings,
+  PublicCategory,
+  PushSettings,
+} from "./types.ts";
 
 export const STATE_KEY = "manager\nstate";
 
@@ -41,7 +53,16 @@ export interface AccountState {
   epoch: number;
   sub?: string;
   desired?: StoredDesired;
-  applied?: PushSettings & { relays?: Relays };
+  /**
+   * Last known at the gateway; `lists` (what it holds) and `publicMuteList` come with every
+   * `Settings` read and belong to `applied.id`.
+   */
+  applied?: PushSettings & { relays?: Relays; publicMuteList?: boolean; lists?: StoredListRef[] };
+  /**
+   * The last list upload attempt for the subscription `sub`, and what the gateway holds after it
+   * while `applied` belongs to another subscription (`held`; a Settings read replaces it).
+   */
+  lists?: { sub: string; last: ListUpload; held?: StoredListRef[] };
   pending?: { kind: PendingKind; fields: (keyof ManagedSettings)[] };
   /** The device gateway the user consented to DM notifications for. */
   dmConsent?: { gateway: string };
@@ -138,6 +159,10 @@ const account = (v: unknown): AccountState | undefined => {
       status: (str(ap.status) ?? "active") as PushSettings["status"],
       expiresAt: typeof ap.expiresAt === "number" ? ap.expiresAt : 0,
       ...(isObject(ap.relays) ? { relays: ap.relays as unknown as Relays } : {}),
+      ...(typeof ap.publicMuteList === "boolean" ? { publicMuteList: ap.publicMuteList } : {}),
+      ...(Array.isArray(ap.lists)
+        ? { lists: ap.lists.filter((r) => isObject(r) && str(r.id)) as StoredListRef[] }
+        : {}),
     };
   }
   if (isObject(v.pending) && (v.pending.kind === "edit" || v.pending.kind === "followUp")) {
@@ -147,6 +172,10 @@ const account = (v: unknown): AccountState | undefined => {
         )
       : [];
     a.pending = { kind: v.pending.kind, fields };
+  }
+  // Written only by the manager; shown as stored (a copy).
+  if (isObject(v.lists) && str(v.lists.sub) && isObject(v.lists.last)) {
+    a.lists = structuredClone(v.lists) as NonNullable<AccountState["lists"]>;
   }
   if (isObject(v.dmConsent) && str(v.dmConsent.gateway)) {
     a.dmConsent = { gateway: v.dmConsent.gateway as string };

@@ -103,6 +103,33 @@ declare module "nostr-login" {
 declare module "nostr-tools/pure" {
   export function verifyEvent(event: unknown): boolean;
 }
+declare module "@nostr-dev-kit/ndk" {
+  type Event = import("@nostr-push/protocol").NostrEvent;
+  export interface NDKEvent {
+    rawEvent(): Event;
+  }
+  export interface NDKSubscription {
+    on(type: "event", cb: (e: NDKEvent) => void): void;
+    stop(): void;
+  }
+  export default class NDK {
+    subscribe(
+      filter: { kinds?: number[]; authors?: string[] },
+      opts?: { closeOnEose?: boolean },
+    ): NDKSubscription;
+  }
+}
+declare module "rx-nostr" {
+  type Event = import("@nostr-push/protocol").NostrEvent;
+  export interface RxReq {
+    emit(filter: { kinds?: number[]; authors?: string[] }): void;
+    over(): void;
+  }
+  export function createRxBackwardReq(): RxReq;
+  export interface RxNostr {
+    use(req: RxReq): { subscribe(cb: (packet: { event: Event }) => void): unknown };
+  }
+}
 `;
 
 const TSCONFIG = {

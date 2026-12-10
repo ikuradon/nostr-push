@@ -33,6 +33,7 @@ import { builtinFetcher, type WebSocketLike } from "../ws-fetcher.ts";
 import { type DmConsent, makeConsent } from "./consent.ts";
 import type { Ctx } from "./context.ts";
 import * as life from "./lifecycle.ts";
+import { checkLists, type Kept, keep as keepLists, listsState, sendKept } from "./lists.ts";
 import { withLock } from "./lock.ts";
 import { resolvePlatform, withTimeout } from "./platform.ts";
 import {
@@ -41,6 +42,7 @@ import {
   type LoadedGateway,
   loadedGateway,
   otherAccountsOf,
+  publicApplied,
 } from "./settings.ts";
 import {
   type AccountState,
@@ -63,6 +65,7 @@ import type {
   EnableInput,
   EventTargetLike,
   GatewayInfo,
+  ListUpload,
   LowLevelContext,
   ManagedSettings,
   NostrPush,
@@ -191,6 +194,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   #cleanups: (() => void)[] = [];
   #channel: ReturnType<NonNullable<PlatformSeams["broadcastChannel"]>> | undefined;
   #upkeepRun: Promise<string[]> | undefined;
+  /** Lists the app gave in this page (design 259 §6), and ids the gateway found too large. */
+  readonly #kept: Kept = new Map();
+  readonly #tooLarge = new Set<string>();
+  /** One list upload at a time per account. */
+  readonly #listRuns = new Map<string, Promise<unknown>>();
   #upkeepAgain = false;
   #lastUpkeepAt: number | undefined;
 
@@ -592,8 +600,6 @@ export class Manager implements NostrPush, Ctx, TapCtx {
               ? "pending"
               : null;
     }
-    // A copy without the relay sources (they stay internal).
-    const { relays: _r, ...applied } = structuredClone(a?.applied) ?? {};
     return {
       support: this.platform.support(),
       permission,
@@ -607,11 +613,12 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       deviceGateway: this.#deviceGateway() ?? null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,
-      applied: a?.applied ? (applied as PushSettings) : null,
+      applied: a?.applied ? publicApplied(a.applied) : null,
       attention,
       busy: this.#busy.at(-1) ?? null,
       lastOutcome: this.#lastOutcome,
       otherAccounts: otherAccountsOf(this.#records, s?.device.api ?? this.#gw?.api, account),
+      lists: status === "on" && a ? listsState(a, this.#gw) : null,
     };
   }
 
@@ -708,6 +715,12 @@ export class Manager implements NostrPush, Ctx, TapCtx {
           : was && epochOf(was, account) !== epochOf(this.#persisted as ManagerState, account)
             ? fail("cancelled")
             : await fn();
+      // After an operation that may create, re-create or change what the gateway needs, the
+      // kept lists it lacks are sent (design 259 §7), also after a committed re-create followed by
+      // a failed change; a failure there is only in `state.lists`.
+      if (sign || name === "enable") {
+        await this.#sendLists(account).catch(() => null);
+      }
     } catch (e) {
       out = classifyError(e);
     } finally {
@@ -889,6 +902,10 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       this.#busy.splice(this.#busy.lastIndexOf("upkeep"), 1);
       this.#upkeepRun = undefined;
       this.#emit();
+    }
+    // Kept lists the gateway lacks (a subscription another tab re-created, an upload that failed).
+    for (const account of this.#kept.keys()) {
+      void this.#sendLists(account).catch(() => null);
     }
     this.#autoRepair(flagged);
     return flagged;
@@ -1259,12 +1276,35 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     });
   }
 
-  updateLists(lists: NostrEvent[]): Promise<Outcome> {
+  async updateLists(lists: NostrEvent[]): Promise<Outcome<ListUpload | null>> {
     this.#alive();
     if (!Array.isArray(lists)) {
       throw new TypeError("lists must be an array");
     }
-    return this.#op("updateLists", "update", () => life.updateLists(this, lists));
+    // A feed, not a user operation: no busy flag, no lastOutcome; logged only when it sent.
+    const checked = await checkLists(this.verifier, lists);
+    const account = checked[0]?.pubkey;
+    if (account === undefined || this.#disposed) {
+      return ok(null);
+    }
+    keepLists(this.#kept, checked);
+    const out = (await this.#sendLists(account).catch(classifyError)) ?? ok(null);
+    if (!out.ok || out.value) {
+      this.#log("updateLists", out.ok ? (out.value as ListUpload).outcome : safeSummary(out));
+    }
+    return out;
+  }
+
+  /**
+   * Sends `account`'s kept lists the gateway needs and lacks (design 259 §5 step 3), one run
+   * at a time per account. Never signs.
+   */
+  #sendLists(account: string): Promise<Outcome<ListUpload> | null> {
+    const run = (this.#listRuns.get(account) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => (this.#disposed ? null : sendKept(this, this.#kept, this.#tooLarge, account)));
+    this.#listRuns.set(account, run);
+    return run;
   }
 
   refresh(opts: { interactive?: boolean } = {}): Promise<Outcome<PushSettings>> {

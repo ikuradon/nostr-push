@@ -60,7 +60,15 @@ export const pushSettingsOf = (s: Settings): PushSettings => ({
 export const appliedOf = (s: Settings): NonNullable<AccountState["applied"]> => ({
   ...pushSettingsOf(s),
   relays: s.relays,
+  publicMuteList: s.preferences.public_mute_list !== false,
+  lists: Array.isArray(s.lists) ? s.lists : [],
 });
+
+/** `applied` as the app sees it: without the relay sources and lists (they stay internal). */
+export const publicApplied = (a: NonNullable<AccountState["applied"]>): PushSettings => {
+  const { relays: _r, lists: _l, publicMuteList: _m, ...rest } = structuredClone(a);
+  return rest;
+};
 
 /** Public categories the gateway advertises, in the order given. */
 export const advertisedOnly = (

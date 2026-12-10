@@ -378,3 +378,45 @@ describe("factories and the manager on fakes", () => {
     t.push.dispose();
   });
 });
+
+describe("FakeGateway lists", () => {
+  const list = (sk: Uint8Array, kind: number, createdAt: number) =>
+    finalizeEvent({ kind, created_at: createdAt, tags: [], content: "" }, sk);
+
+  it("keeps the newest per kind from create, POST /lists and PATCH, as Settings.lists", async () => {
+    const gateway = new FakeGateway();
+    const sk = TEST_SECRET_KEYS.alice;
+    const c = client(gateway, fakeSigner({ secretKey: sk }));
+    const k3 = list(sk, 3, 100);
+    const { settings } = await c.create({ subscription: subscription("l"), lists: [k3] });
+    expect(settings.lists).toEqual([{ kind: 3, id: k3.id, created_at: 100 }]);
+    const older = list(sk, 3, 50);
+    const mute = list(sk, 10000, 70);
+    await c.updateLists(settings.id, [older, mute]);
+    expect(gateway.lists(settings.id).map((e) => e.id)).toEqual([k3.id, mute.id]);
+    const newer = list(sk, 3, 200);
+    await c.change(settings.id, { lists: [newer] }, 2);
+    expect((await c.read(settings.id)).lists).toEqual([
+      { kind: 3, id: newer.id, created_at: 200 },
+      { kind: 10000, id: mute.id, created_at: 70 },
+    ]);
+  });
+
+  it("refuses another author's, a non-list kind and a bad signature (400); a 200 re-create ignores lists", async () => {
+    const gateway = new FakeGateway();
+    const sk = TEST_SECRET_KEYS.alice;
+    const c = client(gateway, fakeSigner({ secretKey: sk }));
+    const { settings } = await c.create({ subscription: subscription("r") });
+    for (const bad of [
+      list(TEST_SECRET_KEYS.bob, 3, 1),
+      list(sk, 1, 1),
+      tamperedEvent(list(sk, 3, 1)),
+    ]) {
+      await expect(c.updateLists(settings.id, [bad])).rejects.toMatchObject({ status: 400 });
+    }
+    expect(gateway.lists(settings.id)).toEqual([]);
+    const again = await c.create({ subscription: subscription("r"), lists: [list(sk, 3, 5)] });
+    expect(again.created).toBe(false);
+    expect(gateway.lists(settings.id)).toEqual([]);
+  });
+});

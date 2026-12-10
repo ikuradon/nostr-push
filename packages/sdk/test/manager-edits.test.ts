@@ -181,8 +181,14 @@ describe("bearer calls", () => {
     const t = await on();
     const prompts = t.signer.prompts;
     expect(await t.push.sendTest()).toEqual({ ok: true, value: undefined });
-    expect(await t.push.updateLists([sampleContactList()])).toEqual({ ok: true, value: undefined });
     expect(t.signer.prompts).toBe(prompts);
+    // The gateway keeps only the subscriber's own lists.
+    const { kind, created_at, tags, content } = sampleContactList();
+    const list = await t.signer.signEvent({ kind, created_at, tags, content });
+    const prompted = t.signer.prompts;
+    expect(await t.push.updateLists([list])).toEqual({ ok: true, value: undefined });
+    expect(t.gateway.lists(subOf(t).settings.id).map((l) => l.id)).toEqual([list.id]);
+    expect(t.signer.prompts).toBe(prompted);
     expect(t.gateway.seen.slice(-2).map((s) => [s.method, s.auth])).toEqual([
       ["POST", "bearer"],
       ["POST", "bearer"],

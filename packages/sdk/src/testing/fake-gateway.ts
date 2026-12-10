@@ -7,6 +7,8 @@ import {
   fillPreferences,
   fillRelays,
   type GatewayMetadata,
+  LIST_KINDS,
+  type NostrEvent,
   offeredRelays,
   randomId,
   type Settings,
@@ -14,12 +16,15 @@ import {
   verifyNip98,
 } from "@nostr-push/protocol";
 import { sampleMetadata } from "@nostr-push/protocol/fixtures";
+import { verifyEvent } from "../verify.ts";
 
 interface Sub {
   pubkey: string;
   endpoint: string;
   token: string;
   settings: Settings;
+  /** The newest list per kind, as the gateway keeps them. */
+  lists?: Map<number, NostrEvent>;
 }
 
 export interface Seen {
@@ -173,6 +178,45 @@ export class FakeGateway {
       },
     });
     return { id, token };
+  }
+
+  /** The lists the gateway keeps for a subscription (newest per kind), by kind. */
+  lists(id: string): NostrEvent[] {
+    return [...(this.subs.get(id)?.lists?.values() ?? [])].sort((a, b) => a.kind - b.kind);
+  }
+
+  /**
+   * Keeps `lists` as the gateway does (newest per kind: `created_at`, then the lower id), after
+   * the same checks (list kind, the subscriber's own, valid signature). `false`: refused.
+   */
+  #putLists(sub: Sub, lists: unknown): boolean {
+    if (lists === undefined) {
+      return true;
+    }
+    if (
+      !Array.isArray(lists) ||
+      lists.some(
+        (e: NostrEvent) =>
+          !LIST_KINDS.includes(e?.kind) || e.pubkey !== sub.pubkey || !verifyEvent(e),
+      )
+    ) {
+      return false;
+    }
+    sub.lists ??= new Map();
+    for (const e of lists as NostrEvent[]) {
+      const cur = sub.lists.get(e.kind);
+      if (
+        !cur ||
+        e.created_at > cur.created_at ||
+        (e.created_at === cur.created_at && e.id < cur.id)
+      ) {
+        sub.lists.set(e.kind, e);
+      }
+    }
+    sub.settings.lists = [...sub.lists.values()]
+      .sort((a, b) => a.kind - b.kind)
+      .map((l) => ({ kind: l.kind, id: l.id, created_at: l.created_at }));
+    return true;
   }
 
   /** The push service reported the endpoint gone (of one subscription, or of all). */
@@ -342,6 +386,9 @@ export class FakeGateway {
         if (parsed.generation !== sub.settings.generation + 1) {
           return this.#json(409, { error: "generation", generation: sub.settings.generation });
         }
+        if (!this.#putLists(sub, parsed.lists)) {
+          return this.#json(400, { error: "bad_request" });
+        }
         if (parsed.preferences) {
           sub.settings.preferences = fillPreferences(parsed.preferences, this.meta.preferences);
         }
@@ -361,6 +408,9 @@ export class FakeGateway {
         this.subs.delete(id);
         return new Response(null, { status: 204 });
       case "POST lists":
+        return this.#putLists(sub, parsed?.lists ?? null)
+          ? new Response(null, { status: 204 })
+          : this.#json(400, { error: "bad_request" });
       case "POST activate":
       case "POST suppress":
         return new Response(null, { status: 204 });
@@ -408,6 +458,7 @@ export class FakeGateway {
       (s) => s.pubkey === pubkey && s.endpoint === b.endpoint,
     );
     if (existing) {
+      // A re-create changes only keys and VAPID key: `lists` in the body are ignored.
       existing.token = randomId(256);
       existing.settings.status = "active";
       return this.#json(200, { ...existing.settings, token: existing.token });
@@ -434,10 +485,14 @@ export class FakeGateway {
       callbacks: {},
       unsupported,
       has_private_mutes: false,
-      lists: (b.lists ?? []).map((l) => ({ kind: l.kind, id: l.id, created_at: l.created_at })),
+      lists: [],
     };
     const token = randomId(256);
-    this.subs.set(settings.id, { pubkey, endpoint: b.endpoint, token, settings });
+    const sub: Sub = { pubkey, endpoint: b.endpoint, token, settings };
+    if (!this.#putLists(sub, b.lists)) {
+      return this.#json(400, { error: "bad_request" });
+    }
+    this.subs.set(settings.id, sub);
     return this.#json(201, { ...settings, token });
   }
 }

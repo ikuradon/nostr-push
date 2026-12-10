@@ -83,6 +83,8 @@ Report missing lists in `missing_lists`. Without a verified `kind:3`, `follows` 
 
 A crash after a push service accepted a push but before the gateway recorded it can deliver twice; clients tag notifications by event id.
 
+**Restoring an older copy** (non-normative). Back up all of the state above as one consistent snapshot. After restoring a copy taken at time *B*, the gateway catches up from the restored checkpoints, so it notifies again events it already notified after about *B* − *M* (wraps: *B* − 2 days − *M*) that are still within *R*, because their seen ids are not in the copy; pushes queued at *B* are sent again; an expiring push may repeat. Subscriptions created after *B* are unknown: their clients get `404` and re-create them in the foreground (the NIP's rule). Subscriptions deleted after *B* come back until the push service reports their endpoint gone or they expire. Settings changed after *B* revert; clients then meet `409 generation` or `401 invalid_token` and re-read.
+
 ### 1.5 NIP-9A ingest
 
 - Callback URL: one per subscription per relay, at least 128 bits of entropy; it alone identifies both. Form: `https://<gateway>/<path with the secret>`, no query, no fragment (`isCallbackUrl`, which also refuses userinfo as local policy).

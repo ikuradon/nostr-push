@@ -167,6 +167,16 @@ describe("classifyError", () => {
     expect(safeSummary(outcome)).toBe(summary);
   });
 
+  it("a full gateway (reference gateway: 503 capacity) is try later, not deleteStale", () => {
+    const outcome = classifyError(gatewayError(503, "capacity", 3600));
+    expect(outcome).toMatchObject({
+      reason: "retryLater",
+      action: "retry",
+      retryAfter: 3600,
+      gateway: { status: 503 },
+    });
+  });
+
   it("never passes on a code outside the NIP's, nor the gateway's text", () => {
     const secret = "token abc at https://push.example.com/e/1";
     const outcome = classifyError(

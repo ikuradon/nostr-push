@@ -350,17 +350,19 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (store.countCounted(pubkey) >= config.limits.max_subscriptions_per_pubkey) {
       throw new ApiError(429, "limit", "max_subscriptions_per_pubkey reached");
     }
-    // Gateway-wide capacity (operator caps, not advertised): only a new row counts.
+    // Gateway-wide capacity (operator caps, not advertised): only a new row counts. Not
+    // `429 limit`, which tells a client to delete its own subscriptions: a full service is
+    // `503` with `Retry-After`, which clients treat as try later.
     const { maxSubscriptions, maxPubkeys } = config.capacity;
     if (maxSubscriptions > 0 || maxPubkeys > 0) {
       const totals = store.totals();
       if (maxSubscriptions > 0 && totals.subscriptions >= maxSubscriptions) {
         ctx.logger.warn("subscription capacity reached", { count: totals.subscriptions });
-        throw new ApiError(429, "limit", "gateway subscription capacity reached");
+        throw new ApiError(503, "capacity", "gateway subscription capacity reached", {}, 3600);
       }
       if (maxPubkeys > 0 && totals.pubkeys >= maxPubkeys && !store.hasPubkey(pubkey)) {
         ctx.logger.warn("pubkey capacity reached", { count: totals.pubkeys });
-        throw new ApiError(429, "limit", "gateway pubkey capacity reached");
+        throw new ApiError(503, "capacity", "gateway pubkey capacity reached", {}, 3600);
       }
     }
     const meta = ctx.metadata();

@@ -2,6 +2,7 @@
  * Public-service operations: gateway-wide capacity caps, the configurable per-client rate
  * limit, and HTTP metrics by route and status.
  */
+import { connect } from "node:net";
 import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -85,9 +86,13 @@ describe("ops", () => {
     expect(a1.status).toBe(201);
     expect((await create(bob, "b1")).status).toBe(201);
     const refused = await create(carol, "c1");
-    expect(refused.status).toBe(429);
-    expect(refused.body).toMatchObject({ error: "limit" });
-    expect(refused.headers.get("retry-after")).toBeNull();
+    // A full service is "try later" (503), not `429 limit` ("delete your own subscriptions").
+    expect(refused.status).toBe(503);
+    expect(refused.body).toMatchObject({
+      error: "capacity",
+      message: "gateway subscription capacity reached",
+    });
+    expect(refused.headers.get("retry-after")).toBe("3600");
     // Same endpoint again: a re-create, not a new row.
     const again = await h.nip98(alice, "POST", "/subscriptions", {
       endpoint: a1.dev.endpoint,
@@ -97,7 +102,7 @@ describe("ops", () => {
     expect(again.status).toBe(200);
     // A gone subscription still counts (it can be revived without a new row).
     h.gateway.store.updateSubscription(a1.body?.id as string, { status: "gone" });
-    expect((await create(carol, "c2")).status).toBe(429);
+    expect((await create(carol, "c2")).status).toBe(503);
     const revived = await h.nip98(alice, "POST", "/subscriptions", {
       endpoint: a1.dev.endpoint,
       keys: a1.dev.keys,
@@ -120,11 +125,29 @@ describe("ops", () => {
     expect((await create(alice, "a1")).status).toBe(201);
     expect((await create(alice, "a2")).status).toBe(201);
     const refused = await create(bob, "b1");
-    expect(refused.status).toBe(429);
+    expect(refused.status).toBe(503);
     expect(refused.body).toMatchObject({
-      error: "limit",
+      error: "capacity",
       message: "gateway pubkey capacity reached",
     });
+  });
+
+  it("a client that goes away mid-body is not counted as a 500", async () => {
+    await h.start();
+    await new Promise<void>((resolve) => {
+      const c = connect(h.gateway.port, "127.0.0.1", () => {
+        c.write("POST /v1/subscriptions HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nab");
+        setTimeout(() => {
+          c.destroy();
+          setTimeout(resolve, 200);
+        }, 100);
+      });
+    });
+    const text = h.gateway.metricsText();
+    expect(text).not.toContain('status="500"');
+    expect(text).not.toContain('route="/v1/subscriptions"');
+    expect(h.logs.some((l) => l.includes("request failed"))).toBe(false);
+    expect(h.logs.some((l) => l.includes("request aborted by the client"))).toBe(true);
   });
 
   it("rate limit per client is configurable; HTTP metrics by route, method and status", async () => {

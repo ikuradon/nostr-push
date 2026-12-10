@@ -259,6 +259,13 @@ export const createServer = (opts: ServerOptions): http.Server => {
           answer(errorResponse(e));
           return;
         }
+        if (!req.complete || res.destroyed) {
+          // The client went away (mid-body or before the answer): nothing to answer and no
+          // server error, so it is neither logged as one nor counted as a 500.
+          opts.logger.debug("request aborted by the client");
+          res.destroy();
+          return;
+        }
         opts.logger.error("request failed", { error: e });
         answer({ status: 500, body: { error: "internal", message: "internal error" } });
       });

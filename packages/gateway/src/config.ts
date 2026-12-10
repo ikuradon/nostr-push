@@ -69,7 +69,8 @@ export interface GatewayConfig {
 
 /**
  * Gateway-wide caps on stored subscriptions (every status: a `gone` one can be revived) and on
- * their distinct pubkeys. A create that would pass one gets `429 limit`; re-creates of a stored
+ * their distinct pubkeys. A create that would pass one gets `503 capacity` with `Retry-After`
+ * (try later; not `429 limit`, which asks the client to delete its own); re-creates of a stored
  * endpoint and revivals are not new rows and always pass. 0 means no cap.
  */
 export interface Capacity {

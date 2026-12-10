@@ -155,10 +155,13 @@ available in CI.
 - **Capacity.** `MAX_SUBSCRIPTIONS_TOTAL` and `MAX_PUBKEYS_TOTAL` cap the stored
   subscriptions and their distinct pubkeys gateway-wide (0, the default: no cap). Every status
   counts (a `gone` subscription can be revived without a new row). A create past a cap gets
-  `429 limit`, the NIP's code for a reached count, logged with the count only; re-creating a
+  `503 capacity` with `Retry-After: 3600`, logged with the count only. It is not `429 limit`,
+  which tells a client that its own account is full and to delete stale subscriptions; clients
+  treat a `503` as try later (the SDK: `retryLater`). Re-creating a
   stored endpoint and reviving a `gone` subscription always pass, and a pubkey that already has a
   subscription may add more up to `MAX_SUBSCRIPTIONS_PER_PUBKEY`. The caps are not advertised.
-- **Rate limit.** `RATE_LIMIT_PER_MINUTE` (default 600) per client address, every route;
+- **Rate limit.** `RATE_LIMIT_PER_MINUTE` (default 600) per client address on every route (CORS
+  preflights, unknown routes and wrong methods are not counted);
   over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
   every client shares the proxy's address.
 - **HTTP metrics.** `nostr_push_http_requests_total{route,method,status}`: the route is the
@@ -185,13 +188,15 @@ available in CI.
   baked in: keys and `LOG_SALT` come from the environment at run time, and `.dockerignore`
   keeps `.env` files and databases out of the build context. The health check calls `/healthz`.
 - **Backup.** `sqlite3 gateway.sqlite "VACUUM INTO '/backup/gateway-<date>.sqlite'"` from a
-  separate connection is safe on the live database: it reads one consistent snapshot in a
+  separate connection is safe on the live database (the image has no `sqlite3`; there, use
+  Node's: `docker exec <container> node -e 'new (require("node:sqlite").DatabaseSync)("/data/gateway.sqlite").exec("VACUUM INTO \x27/data/backup.sqlite\x27")'`): it reads one consistent snapshot in a
   read transaction (WAL: the gateway keeps writing; the WAL only grows until the backup ends)
   and writes a compact copy with no `-wal` file. Write to a new file on the same machine, then
   check it (`PRAGMA integrity_check`) and sync it before moving it off the host. Restoring an
   older copy repeats some notifications and loses later changes: see GUIDE §1.4 ("Restoring an
-  older copy"); restore with the gateway stopped, and remove the old `-wal` and `-shm` files
-  next to the restored database.
+  older copy"); restore with the gateway stopped, remove the old `-wal` and `-shm` files next
+  to the restored database, and in the image make the restored file writable by its `node`
+  user (uid 1000).
 
 ## Not in stage 1
 

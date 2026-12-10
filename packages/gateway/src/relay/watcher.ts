@@ -237,12 +237,15 @@ export interface WatcherDeps {
   now: () => number;
 }
 
-const groupsOf = (sub: SubscriptionRow): Map<FilterGroup, number[]> => {
+/** The filter groups a subscription's categories need (`dm` only while `dm` is on). */
+const groupsOf = (sub: SubscriptionRow, dm: boolean): Map<FilterGroup, number[]> => {
   const out = new Map<FilterGroup, number[]>();
   const pub = new Set<number>();
   for (const c of sub.preferences.categories as Category[]) {
     if (c === "dm") {
-      out.set("dm", [...DM_KINDS]);
+      if (dm) {
+        out.set("dm", [...DM_KINDS]);
+      }
     } else if (c !== "zap") {
       for (const k of CATEGORY_KINDS[c] ?? []) {
         pub.add(k);
@@ -268,6 +271,11 @@ export class RelayWatcher {
   readonly url: string;
   readonly anon: RelayConnection;
   readonly priv: RelayConnection;
+  /**
+   * Whether the privileged connection is used at all: for DM notifications or mixed-ACL
+   * public kinds. Without either it is never opened (no AUTH), and health does not need it.
+   */
+  readonly privileged: boolean;
   readonly #d: WatcherDeps;
   readonly #subs = new Map<string, SubscriptionRow>();
   /** Current attempt per logical key. */
@@ -334,13 +342,16 @@ export class RelayWatcher {
       { url, logger: deps.logger, label: "priv", signAuth, allowPrivate, ...dial },
       this.#handlers("priv"),
     );
+    this.privileged = deps.config.dm || deps.config.privilegedPublicKinds.length > 0;
   }
 
   start(): void {
     this.#stopped = false;
     this.#fetchRelayInfo();
     this.anon.start();
-    this.priv.start();
+    if (this.privileged) {
+      this.priv.start();
+    }
     const interval = this.#d.config.timing.probeIntervalSeconds * 1000;
     this.#probeTimer = setInterval(() => this.#sendProbes(), interval);
     this.#probeTimer.unref();
@@ -584,7 +595,7 @@ export class RelayWatcher {
 
   /** The REQs a subscription needs here, and which of them its groups' coverage needs. */
   required(sub: SubscriptionRow): RequiredReq[] {
-    const groups = groupsOf(sub);
+    const groups = groupsOf(sub, this.#d.config.dm);
     const out: RequiredReq[] = [];
     const pub = groups.get("public");
     if (pub) {
@@ -608,7 +619,7 @@ export class RelayWatcher {
   #kindsFor(sub: SubscriptionRow, group: FilterGroup, conn: Role): number[] | undefined {
     if (conn === "anon") {
       // Public kinds are always also asked anonymously (readability is then known at once).
-      return group === "public" ? groupsOf(sub).get("public") : undefined;
+      return group === "public" ? groupsOf(sub, this.#d.config.dm).get("public") : undefined;
     }
     return this.required(sub).find((n) => n.group === group && n.conn === conn)?.kinds;
   }
@@ -1848,8 +1859,7 @@ export class RelayWatcher {
     const live = (c: Role) => this.#conn(c).ready && !this.stale(c);
     const subscribed =
       live("anon") &&
-      live("priv") &&
-      this.priv.state !== "auth-failed" &&
+      (!this.privileged || (live("priv") && this.priv.state !== "auth-failed")) &&
       needed.every((r) => r !== undefined && r.closed === null);
     const now = this.#d.now();
     return {

@@ -120,6 +120,8 @@ try {
       dbPath: join(dir, "gateway.sqlite"),
       allowInsecureEndpoints: true,
       allowPrivateRelays: true,
+      // The read policy is injected below, not `mayRead`.
+      dm: true,
       logLevel: "warn",
       timing: { burstLimit: 100, probeIntervalSeconds: 1, senderPollMs: 20 },
       reqPlanning: { batchWindowMs: 0 },

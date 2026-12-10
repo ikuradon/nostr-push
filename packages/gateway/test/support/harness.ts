@@ -122,6 +122,8 @@ export const createHarness = async (): Promise<Harness> => {
         allowInsecureEndpoints: true,
         allowPrivateRelays: true,
         logLevel: "debug",
+        // The harness injects a read policy (`opts.policy`) instead of `MAY_READ`.
+        dm: true,
         ...over,
         timing: {
           burstLimit: 100,

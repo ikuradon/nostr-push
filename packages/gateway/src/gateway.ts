@@ -23,8 +23,12 @@ import { Metrics } from "./metrics.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
 
+/** Diagnostics message for a stored `dm` preference while DM notifications are off. */
+export const DM_OFF_MESSAGE = "dm notifications are not offered by this gateway";
+
 export interface GatewayOptions {
   logger?: Logger;
+  /** Replaces the policy of `config.mayRead`. It does not turn DM on: set `config.dm` too. */
   policy?: ReadPolicy;
   transport?: PushTransport;
   bridgeKeys?: KeyFetcher;
@@ -187,7 +191,10 @@ export class Gateway {
       payment_url: null,
       limits: c.limits,
       preferences: {
-        categories: ["dm", "reply", "mention", "repost", "reaction"],
+        // `dm` only while DM notifications are on (`config.dm`): a category the gateway would
+        // never deliver is not offered, so creating or changing a subscription with it gets
+        // `400 preference`.
+        categories: [...(c.dm ? (["dm"] as const) : []), "reply", "mention", "repost", "reaction"],
         from: ["all", "follows", "none"],
         mutes: ["pubkeys"],
         private_mutes: false,
@@ -270,6 +277,13 @@ export class Gateway {
           if (!enabled[g]) {
             continue;
           }
+          if (g === "dm" && !this.config.dm) {
+            // Stored from before DM notifications were turned off: kept as the user set it,
+            // but nothing watches it, so no relay covers it and readiness is `none`.
+            state.dm = "not-covered";
+            message ??= DM_OFF_MESSAGE;
+            continue;
+          }
           const s = states[g] ?? { state: "disconnected", message: null };
           state[g] = s.state;
           message ??= s.message;
@@ -310,20 +324,28 @@ export class Gateway {
   }
 
   /**
-   * Healthy when every attached relay is subscribed and caught up: both connections ready and
+   * Healthy when every attached relay is subscribed and caught up: its connections (the
+   * privileged one only where it is used, see `RelayWatcher.privileged`) ready and
    * answering liveness probes, every needed REQ open, at EOSE and fully committed.
    */
   health(): { ok: boolean; detail: Record<string, unknown> } {
-    const relays = this.watchers.map((w) => ({ url: w.url, ...w.health() }));
+    const relays = this.watchers.map((w) => ({
+      url: w.url,
+      privileged: w.privileged,
+      ...w.health(),
+    }));
     const ok = relays.every((r) => r.subscribed && r.caughtUp);
     return {
       ok,
       detail: {
-        relays: relays.map(({ url, subscribed, caughtUp, probeAge }) => ({
+        relays: relays.map(({ url, privileged, subscribed, caughtUp, probeAge }) => ({
           url,
+          // Without the privileged connection (no DM, no mixed-ACL kinds) it is not opened
+          // and not part of the condition.
+          privileged,
           subscribed,
           caughtUp,
-          probeAgeSeconds: probeAge,
+          probeAgeSeconds: privileged ? probeAge : { anon: probeAge.anon },
         })),
       },
     };
@@ -355,7 +377,7 @@ export class Gateway {
         labels: { relay: w.url },
         value: h.caughtUp ? 1 : 0,
       });
-      for (const c of ["anon", "priv"] as const) {
+      for (const c of w.privileged ? (["anon", "priv"] as const) : (["anon"] as const)) {
         gauges.push({
           name: "nostr_push_relay_probe_age_seconds",
           labels: { relay: w.url, conn: c },
@@ -398,7 +420,9 @@ export class Gateway {
     const challenged = new Set(this.watchers.filter((w) => w.priv.challenged).map((w) => w.url));
     const roles = new Map<string, Partial<Record<ConnRole, number>>>();
     for (const c of this.store.allCheckpoints()) {
-      if (!active.has(c.sub_id)) {
+      // With DM off nothing advances a stored DM checkpoint; it is kept (the catch-up point if
+      // DM is turned on again) but is no cursor.
+      if (!active.has(c.sub_id) || (c.grp === "dm" && !this.config.dm)) {
         continue;
       }
       const key = `${c.sub_id} ${c.relay} ${c.grp} ${c.conn === "anon" ? "anon" : "priv"}`;

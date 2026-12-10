@@ -172,6 +172,14 @@ export class Sender {
         store.deleteQueue(q.id);
         return;
       }
+      if (q.category === "dm" && !config.dm) {
+        // Queued while DM notifications were on (before a restart with them off): not sent,
+        // not even as a wake. A coalesced wake has no category and carries only a count, so
+        // it is still sent.
+        metrics.inc("nostr_push_pushes_total", { result: "dm_off" });
+        store.deleteQueue(q.id);
+        return;
+      }
       const host = endpointHost(sub.endpoint);
       const backoff = this.#hostBackoff.get(host) ?? 0;
       if (backoff > now) {

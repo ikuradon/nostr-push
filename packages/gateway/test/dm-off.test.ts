@@ -54,6 +54,13 @@ describe("DM notifications setting", () => {
       /DM_NOTIFICATIONS=1 needs a read policy/,
     );
     expect(() => loadConfig(env({ DM_NOTIFICATIONS: "1" }))).toThrow(/needs a read policy/);
+    for (const command of ["command:", "command:   ", "command:\t"]) {
+      expect(() => loadConfig(env({ MAY_READ: command }))).toThrow(/needs a command path/);
+      expect(() => loadConfig(env({ MAY_READ: command, DM_NOTIFICATIONS: "1" }))).toThrow(
+        /needs a command path/,
+      );
+    }
+    expect(loadConfig(env({ MAY_READ: "command:/usr/local/bin/may-read" })).dm).toBe(true);
     expect(() => loadConfig(env({ MAY_READ: "p-tag", DM_NOTIFICATIONS: "yes" }))).toThrow(
       /DM_NOTIFICATIONS must be 0 or 1/,
     );
@@ -196,18 +203,63 @@ describe("gateway with DM notifications off", () => {
     expect(after.body).toMatchObject({ readiness: { public: "ok", dm: "off" } });
   });
 
-  it("mixed-ACL kinds still use the privileged connection", async () => {
-    await h.start({ dm: false, privilegedPublicKinds: [1] }, { policy: denyAll });
+  it("mixed-ACL kinds (PRIVILEGED_PUBLIC_KINDS) open the privileged connection, never for DM", async () => {
+    // A subscription with dm stored while DM was on, then DM off with a mixed-ACL kind.
+    await h.start();
     const dev = await h.push.device("alice");
-    await h.subscribe(alice, dev);
+    await h.subscribe(alice, dev, { preferences: { categories: ["dm", "reply", "mention"] } });
+    await h.ready();
+    const from = h.relay.reqs.length;
+    await h.restart({ dm: false, privilegedPublicKinds: [1] }, { policy: denyAll });
     await h.ready();
     expect(h.gateway.watchers[0]?.privileged).toBe(true);
-    await waitFor(() => h.relay.auths > 0, 8000, "AUTH on the privileged connection");
-    expect(h.relay.openConnections).toBe(2);
-    expect(
-      h.relay.reqs.some((r) =>
-        r.filters.some((f) => (f.kinds ?? []).some((k) => k === 1059 || k === 4)),
-      ),
-    ).toBe(false);
+    const authed = h.relay.auths;
+    expect(authed).toBeGreaterThan(0);
+    // The privileged connection carries the mixed-ACL kind only.
+    const priv = h.relay.reqs.slice(from).filter((r) => isWireOf(r.subId, "priv"));
+    expect(priv.length).toBeGreaterThan(0);
+    for (const r of [...priv, ...h.relay.reqs.slice(from)]) {
+      for (const f of r.filters) {
+        expect((f.kinds ?? []).filter((k) => k === 1059 || k === 4)).toEqual([]);
+      }
+    }
+    expect(priv.every((r) => r.filters.every((f) => (f.kinds ?? []).every((k) => k === 1)))).toBe(
+      true,
+    );
+    // Its health then depends on that connection: a failed AUTH makes /healthz 503.
+    h.relay.rejectAuth = true;
+    h.gateway.watchers[0]?.priv.reconnect();
+    await waitFor(async () => (await healthz()).status === 503, 8000, "503 on a failed AUTH");
+  });
+
+  it("queued DM pushes are not sent once DM is off, also after a restart", async () => {
+    await h.start();
+    const dev = await h.push.device("alice");
+    const sub = await h.subscribe(alice, dev, { preferences: { categories: ["dm", "reply"] } });
+    await h.ready();
+    const now = unixNow();
+    const row = (category: string) => ({
+      sub_id: sub.id,
+      endpoint_rev: 1,
+      payload: JSON.stringify({ v: 1, to: A, sub: sub.id, id: "00".repeat(32), category }),
+      kind: "event" as const,
+      category,
+      ttl: 86400,
+      urgency: "high" as const,
+      deadline: now + 86400,
+      // Not due before the restart.
+      next_at: now + 3600,
+      created_at: now,
+    });
+    const dmRow = h.gateway.store.enqueue(row("dm"));
+    const replyRow = h.gateway.store.enqueue(row("reply"));
+    await h.restart({ dm: false }, { policy: denyAll });
+    h.gateway.store.updateQueue(dmRow, { next_at: now });
+    h.gateway.store.updateQueue(replyRow, { next_at: now });
+    h.gateway.sender.kick();
+    await waitFor(() => h.gateway.store.queueDepth() === 0, 8000, "queue drained");
+    const pushes = await waitFor(() => h.push.for("alice").length > 0 && h.push.for("alice"));
+    expect(pushes.map((p) => p.category)).toEqual(["reply"]);
+    expect(h.gateway.metricsText()).toContain('nostr_push_pushes_total{result="dm_off"} 1');
   });
 });

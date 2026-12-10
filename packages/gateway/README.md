@@ -78,13 +78,22 @@ node --env-file=.env packages/gateway/dist/main.js
 `MAY_READ` (embedders that pass `GatewayOptions.policy` set `dm` in the config themselves):
 off with `deny` (the default), because a gateway whose read policy denies everything
 could never deliver a DM; `0` turns DM off with any policy (for example while the relay's read
-grant is not set up yet); `1` needs `MAY_READ=p-tag` or `command:`. With DM off:
+grant is not set up yet); `1` needs `MAY_READ=p-tag` or `command:<path>` (an empty command is
+a configuration error). With DM off:
 
 - the metadata's `preferences.categories` has no `dm`, so a create or PATCH that asks for it
   gets `400 preference` (the NIP's rule for a category that is not advertised), and the default
   categories are all advertised ones;
-- no DM REQ is sent, and unless `PRIVILEGED_PUBLIC_KINDS` is set no privileged connection is
-  opened: no NIP-42 `AUTH`, and `/healthz` depends on the anonymous connection only;
+- no DM REQ (kinds `1059`/`4`) is sent on any connection;
+- the privileged connection and its NIP-42 `AUTH` happen **only if `PRIVILEGED_PUBLIC_KINDS`
+  is set**, and then carry only those public kinds; `/healthz` then also depends on that
+  connection (a failing `AUTH` makes it `503`). Without `PRIVILEGED_PUBLIC_KINDS` no
+  privileged connection is opened, no `AUTH` is sent, and `/healthz` depends on the anonymous
+  connection only;
+- pushes of the `dm` category still queued from before (DM was on before a restart) are
+  dropped, not sent, not even as a wake (`nostr_push_pushes_total{result="dm_off"}`). A
+  coalesced wake (storm summary) has no category and carries only a count, so it is still
+  sent;
 - a subscription that stored `dm` before DM was turned off keeps it in its settings (the
   gateway does not rewrite them), but nothing watches it: its diagnostics report
   `readiness.dm: "none"` and the state `not-covered` for each attached relay, with the

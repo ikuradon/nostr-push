@@ -187,7 +187,12 @@ const parseMayRead = (v: string | undefined): MayReadMode => {
     return { type: "p-tag" };
   }
   if (v.startsWith("command:")) {
-    return { type: "command", command: v.slice("command:".length) };
+    const command = v.slice("command:".length);
+    if (command.trim() === "") {
+      // Not a read policy: it would count as one for DM_NOTIFICATIONS and fail every call.
+      throw new Error("MAY_READ=command: needs a command path");
+    }
+    return { type: "command", command };
   }
   throw new Error("MAY_READ must be deny, p-tag or command:<path>");
 };

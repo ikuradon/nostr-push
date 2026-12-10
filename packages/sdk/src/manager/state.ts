@@ -58,8 +58,11 @@ export interface AccountState {
    * `Settings` read and belong to `applied.id`.
    */
   applied?: PushSettings & { relays?: Relays; publicMuteList?: boolean; lists?: StoredListRef[] };
-  /** The last list upload, for the subscription `sub`. */
-  lists?: { sub: string; last: ListUpload };
+  /**
+   * The last list upload attempt for the subscription `sub`, and what the gateway holds after it
+   * while `applied` belongs to another subscription (`held`; a Settings read replaces it).
+   */
+  lists?: { sub: string; last: ListUpload; held?: StoredListRef[] };
   pending?: { kind: PendingKind; fields: (keyof ManagedSettings)[] };
   /** The device gateway the user consented to DM notifications for. */
   dmConsent?: { gateway: string };

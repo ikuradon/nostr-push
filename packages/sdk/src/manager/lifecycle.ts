@@ -18,6 +18,7 @@ import {
   type LoadedGateway,
   mergeFields,
   preferencesChange,
+  publicApplied,
   pushSettingsOf,
   wireOf,
 } from "./settings.ts";
@@ -570,8 +571,7 @@ const alreadyOn = async (
     return edited.value === null ? notEnabled() : ok(edited.value);
   }
   if (a.applied?.relays && a.applied.id === record.sub) {
-    const { relays: _r, ...applied } = a.applied;
-    return ok(applied);
+    return ok(publicApplied(a.applied));
   }
   // Nothing known about it yet (a bootstrapped record): read it.
   let settings: Settings;

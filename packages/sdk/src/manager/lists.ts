@@ -13,6 +13,8 @@ import type { LoadedGateway } from "./settings.ts";
 import { type AccountState, epochOf, liveRecordOf } from "./state.ts";
 import type { ListsState, ListUpload } from "./types.ts";
 
+type Applied = NonNullable<AccountState["applied"]>;
+
 /** Kept lists: account → kind → newest event given in this page. */
 export type Kept = Map<string, Map<number, NostrEvent>>;
 
@@ -20,16 +22,19 @@ export type Kept = Map<string, Map<number, NostrEvent>>;
 const newer = (e: NostrEvent, ref: StoredListRef | NostrEvent | undefined): boolean =>
   !ref || e.created_at > ref.created_at || (e.created_at === ref.created_at && e.id < ref.id);
 
-/** What the gateway holds for the account's current subscription, as far as known. */
+/**
+ * What the gateway holds for the account's current subscription, as far as known: from the
+ * last Settings read, else from this subscription's uploads (`applied` of another one).
+ */
 export const heldOf = (a: AccountState): StoredListRef[] =>
-  (a.applied?.id === a.sub && a.applied?.lists) || [];
+  (a.applied?.id === a.sub && a.applied?.lists) || (a.lists?.sub === a.sub && a.lists?.held) || [];
 
-/** The list kinds the gateway uses for this account's preferences (design 259 §3). */
+/**
+ * The list kinds the gateway uses for this account's preferences (design 259 §3). Without
+ * `applied` (a record taken over, not read yet): the mute list, as the gateway's defaults.
+ */
 export const neededKinds = (a: AccountState, gw: LoadedGateway | undefined): number[] => {
-  const p = a.applied;
-  if (!p) {
-    return [];
-  }
+  const p: Partial<Applied> = a.applied ?? {};
   const pendingFrom = a.pending?.fields.includes("from") ? a.desired?.from : undefined;
   const follows = [p.from, pendingFrom].some((f) => Object.values(f ?? {}).includes("follows"));
   return [
@@ -39,7 +44,7 @@ export const neededKinds = (a: AccountState, gw: LoadedGateway | undefined): num
       : []),
     ...(p.relays?.nip65_read ? [KIND.relayList] : []),
     ...(p.dm && p.relays?.dm_relays ? [KIND.dmRelayList] : []),
-    ...(p.categories.includes("zap") ? [KIND.metadata] : []),
+    ...(p.categories?.includes("zap") ? [KIND.metadata] : []),
   ];
 };
 
@@ -148,6 +153,9 @@ export const sendKept = async (
   const go = due.filter((e) => !tooLarge.has(e.id));
   if (go.length > 0) {
     await post(go);
+  } else if (a.lists?.sub === a.sub && a.lists.last.detail === "tooLarge") {
+    // Only lists too large are due, as the last attempt says already: nothing new to record.
+    return null;
   }
   const failed: FailOutcome | undefined = error === undefined ? undefined : classifyError(error);
   const partial = due.some((e) => tooLarge.has(e.id));
@@ -164,22 +172,30 @@ export const sendKept = async (
     sent: sent.map((e) => e.kind),
   };
   await ctx.commit(account, epochOf(s, account), "enabled", (cur) => {
-    if (cur.sub !== record.sub || cur.applied?.id !== record.sub) {
+    if (cur.sub !== record.sub) {
       // Another subscription meanwhile: its own upload follows.
       return cur;
     }
-    // Sent lists were newer than held when chosen; the gateway now holds them.
+    // The gateway keeps the newest per kind: a sent list replaces an older one held (another
+    // tab or a Settings read may have recorded a newer one meanwhile).
+    const now = heldOf(cur);
     const refs = [
-      ...heldOf(cur).filter((r) => !sent.some((e) => e.kind === r.kind)),
-      ...sent.map((e) => ({ kind: e.kind, id: e.id, created_at: e.created_at })),
+      ...now.filter((r) => !sent.some((e) => e.kind === r.kind && newer(e, r))),
+      ...sent
+        .filter((e) =>
+          newer(
+            e,
+            now.find((r) => r.kind === e.kind),
+          ),
+        )
+        .map((e) => ({ kind: e.kind, id: e.id, created_at: e.created_at })),
     ];
+    // `applied` of this subscription holds them; else they stay beside `last` until a read.
+    const own = cur.applied?.id === record.sub;
     return {
       ...cur,
-      applied: {
-        ...(cur.applied as NonNullable<AccountState["applied"]>),
-        lists: refs,
-      },
-      lists: { sub: record.sub, last },
+      ...(own ? { applied: { ...(cur.applied as Applied), lists: refs } } : {}),
+      lists: { sub: record.sub, last, ...(own ? {} : { held: refs }) },
       ...(failed?.reason === "needsRepair" ? { attention: "repair" as const } : {}),
     };
   });

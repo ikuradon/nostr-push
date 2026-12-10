@@ -11,6 +11,7 @@ import {
   tamperedEvent,
 } from "@nostr-push/sdk/testing";
 import { describe, expect, it } from "vitest";
+import { type AccountState, type ManagerState, STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const LISTS = /^\/v1\/subscriptions\/[^/]+\/lists$/;
@@ -31,6 +32,17 @@ const ready = async (t: TestPush) => {
   await idle(t.push);
   return t;
 };
+
+/** Changes the stored account state (as another tab or earlier code would have left it). */
+const patch = async (t: TestPush, f: (a: AccountState) => AccountState) => {
+  const me = t.signer.pubkey;
+  await t.store.updateValue?.(STATE_KEY, (s: ManagerState | undefined) => {
+    const st = s as ManagerState;
+    return { ...st, accounts: { ...st.accounts, [me]: f(st.accounts[me] as AccountState) } };
+  });
+};
+const stored = async (t: TestPush) =>
+  ((await t.store.getValue(STATE_KEY)) as ManagerState).accounts[t.signer.pubkey] as AccountState;
 
 const subId = (t: TestPush) => t.push.state.applied?.id as string;
 const posts = (t: TestPush) =>
@@ -165,12 +177,95 @@ describe("updateLists: what is sent", () => {
     });
     expect(t.gateway.lists(subId(t)).map((e) => e.kind)).toEqual([10000]);
     const n = t.gateway.seen.length;
-    expect(await t.push.updateLists([big])).toMatchObject({
-      ok: true,
-      value: { outcome: "partial", detail: "tooLarge", sent: [] },
-    });
+    const last = t.push.state.lists?.last;
+    t.clock.advance(1000);
+    // Only the too-large list is due, as recorded: nothing sent, `last` unchanged.
+    expect(await t.push.updateLists([big])).toEqual({ ok: true, value: null });
     expect(t.gateway.seen.length).toBe(n);
+    expect(t.push.state.lists?.last).toEqual(last);
     expect(t.push.state.lists?.missing).toEqual([3]);
+  });
+
+  it("relay sources: 10002 with nip65_read, 10050 with dm and dm_relays", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    await patch(t, (a) => ({
+      ...a,
+      applied: {
+        ...(a.applied as NonNullable<AccountState["applied"]>),
+        dm: true,
+        relays: { nip65_read: true, dm_relays: true } as never,
+      },
+    }));
+    await t.push.updateLists([list(10002, 5), list(10050, 5)]);
+    expect(posts(t)).toEqual([[10002, 10050]]);
+  });
+
+  it("a registration taken over without applied needs 10000 (the defaults)", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    await patch(t, ({ applied: _a, ...a }) => a);
+    expect(await t.push.updateLists([list(3, 5), list(10000, 5)])).toMatchObject({
+      ok: true,
+      value: { sent: [10000] },
+    });
+    expect((await stored(t)).lists?.held?.map((r) => r.kind)).toEqual([10000]);
+  });
+
+  it("old stored state without the new fields: held empty, lists sent once", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    await patch(t, ({ lists: _l, ...a }) => {
+      const {
+        lists: _x,
+        publicMuteList: _m,
+        ...applied
+      } = a.applied as NonNullable<AccountState["applied"]>;
+      return { ...a, applied };
+    });
+    await t.push.refresh();
+    const mute = list(10000, 5);
+    expect((await t.push.updateLists([mute])).ok).toBe(true);
+    expect(await t.push.updateLists([mute])).toEqual({ ok: true, value: null });
+    expect(posts(t)).toEqual([[10000]]);
+  });
+
+  it("a held ref newer than the one sent is not overwritten", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    const v1 = list(10000, 5);
+    const v2 = list(10000, 9);
+    const held = t.gateway.hold({ method: "POST", path: LISTS });
+    const sending = t.push.updateLists([v1]);
+    await held.reached;
+    // Meanwhile another tab recorded v2.
+    await patch(t, (a) => ({
+      ...a,
+      applied: {
+        ...(a.applied as NonNullable<AccountState["applied"]>),
+        lists: [{ kind: 10000, id: v2.id, created_at: 9 }],
+      },
+    }));
+    held.release();
+    expect((await sending).ok).toBe(true);
+    expect((await stored(t)).applied?.lists).toEqual([{ kind: 10000, id: v2.id, created_at: 9 }]);
+  });
+
+  it("an upload failing after a successful setFrom: setFrom ok, last failed", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    await t.push.updateLists([list(3, 5)]);
+    t.gateway.failNext({ status: 503 }, { method: "POST", path: LISTS });
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(true);
+    expect(t.push.state.lists).toMatchObject({
+      missing: [3, 10000],
+      last: { outcome: "retryLater", sent: [] },
+    });
   });
 
   it("a failed upload is in last (not lastOutcome) and the next upkeep retries it", async () => {
@@ -307,6 +402,56 @@ describe("accounts and tabs", () => {
       missing: [],
       last: { outcome: "ok", sent: [10000] },
     });
+  });
+
+  it("sub changed without applied (another tab, repair): the next upload records held, sends once", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    // `applied` still belongs to an earlier subscription.
+    await patch(t, (a) => ({
+      ...a,
+      applied: { ...(a.applied as NonNullable<AccountState["applied"]>), id: "earlier" },
+    }));
+    const mute = list(10000, 5);
+    expect(await t.push.updateLists([mute])).toMatchObject({ ok: true, value: { sent: [10000] } });
+    expect(t.push.state.lists).toMatchObject({
+      held: [{ kind: 10000, id: mute.id, createdAt: 5 }],
+      missing: [],
+      last: { outcome: "ok", sent: [10000] },
+    });
+    expect(await t.push.updateLists([mute])).toEqual({ ok: true, value: null });
+    t.clock.advance(3_600_001);
+    t.document.dispatch("visibilitychange");
+    await idle(t.push);
+    await tick();
+    expect(posts(t)).toEqual([[10000]]);
+    expect((await stored(t)).applied?.id).toBe("earlier");
+  });
+
+  it("disable during an upload: nothing is recorded for it", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    const held = t.gateway.hold({ method: "POST", path: LISTS });
+    const sending = t.push.updateLists([list(10000, 5)]);
+    await held.reached;
+    const off = t.push.disable();
+    held.release();
+    await sending;
+    expect((await off).ok).toBe(true);
+    const a = await stored(t);
+    expect(a.lists).toBeUndefined();
+  });
+
+  it("withClient keeps held lists", async () => {
+    const { t, list } = make();
+    await ready(t);
+    await t.push.enable({ categories: ["reply"] });
+    const mute = list(10000, 5);
+    await t.push.updateLists([mute]);
+    expect((await t.push.withClient(async () => null)).ok).toBe(true);
+    expect(t.push.state.lists?.held).toEqual([{ kind: 10000, id: mute.id, createdAt: 5 }]);
   });
 
   it("calls for one account are serialised: two calls with the same list send it once", async () => {

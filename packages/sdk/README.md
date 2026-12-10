@@ -227,10 +227,12 @@ publishes) to `updateLists(events)`, whenever it gets them. How often is the app
 - **Only what the gateway uses and lacks** is sent, with bearer `POST /lists` (never the
   signer): `kind:3` only while some category uses `"follows"`, `kind:10000` while public mutes
   apply, `10002` / `10050` / `0` only for relay sources and zaps; and only an event newer than
-  what the gateway holds (`state.lists.held`). Nothing to send: `value: null`. Calls for one
+  what the gateway holds (`state.lists.held`). A registration taken over from earlier code
+  needs `kind:10000` (the defaults) until `refresh()` reads its settings. Nothing to send:
+  `value: null`. Calls for one
   account run one at a time, so passing every copy a relay pool delivers sends one.
 - **When it is sent:** at the call; after `enable`, an edit (`setFrom`, `setCategories`,
-  `setDm`), `refresh` or `repair` (a new subscription starts with no lists; a `200` re-create
+  `setDm`), `withClient`, `refresh` or `repair`, also when it fails after a re-create (a new subscription starts with no lists; a `200` re-create
   keeps the old one's); and on upkeep for a list whose upload failed. The operation's own
   outcome never depends on it: a failed upload is only in `state.lists.last`.
 - **Too large** (`413`): each list is sent alone; one that is still too large is `partial`
@@ -822,8 +824,9 @@ export const syncLists = (rxNostr: RxNostr, pubkey: string): void => {
 ```
 
 After the app itself publishes a new follow or mute list, pass the signed event too:
-`await push.updateLists([signed])`. A "last sent" line shows `state.lists.last?.at` (it moves
-only when something was sent; `state.lists.held` is what the push server has), and
+`await push.updateLists([signed])`. A "last upload attempt" line shows `state.lists.last?.at`
+with its `outcome` and `sent` kinds (a failed attempt moves it too; `state.lists.held` is what
+the push server has), and
 `state.lists.missing` tells what is not in effect yet ("Follow list not sent yet").
 
 ### Lazy loading

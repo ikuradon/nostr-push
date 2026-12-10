@@ -42,6 +42,7 @@ import {
   type LoadedGateway,
   loadedGateway,
   otherAccountsOf,
+  publicApplied,
 } from "./settings.ts";
 import {
   type AccountState,
@@ -599,13 +600,6 @@ export class Manager implements NostrPush, Ctx, TapCtx {
               ? "pending"
               : null;
     }
-    // A copy without the relay sources and lists (they stay internal).
-    const {
-      relays: _r,
-      lists: _l,
-      publicMuteList: _m,
-      ...applied
-    } = structuredClone(a?.applied) ?? {};
     return {
       support: this.platform.support(),
       permission,
@@ -619,7 +613,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       deviceGateway: this.#deviceGateway() ?? null,
       status,
       desired: a?.desired ? this.#desiredView(a) : null,
-      applied: a?.applied ? (applied as PushSettings) : null,
+      applied: a?.applied ? publicApplied(a.applied) : null,
       attention,
       busy: this.#busy.at(-1) ?? null,
       lastOutcome: this.#lastOutcome,
@@ -722,8 +716,9 @@ export class Manager implements NostrPush, Ctx, TapCtx {
             ? fail("cancelled")
             : await fn();
       // After an operation that may create, re-create or change what the gateway needs, the
-      // kept lists it lacks are sent (design 259 §7); a failure there is only in `state.lists`.
-      if (out.ok && (sign || name === "enable")) {
+      // kept lists it lacks are sent (design 259 §7), also after a committed re-create followed by
+      // a failed change; a failure there is only in `state.lists`.
+      if (sign || name === "enable") {
         await this.#sendLists(account).catch(() => null);
       }
     } catch (e) {

@@ -181,6 +181,11 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   `staleConsent`), so a dialog left open across a switch cannot turn DM on for the other
   account. A consent is for the gateway it was given for: once another gateway is selected it
   is dropped and `desired.dm` is `false`. `setDm(false)` turns DM off.
+- A gateway may not offer DM (`state.gateway.dmOffered` is `false`, for example a reference
+  gateway without a read policy): show no DM option there. A consent is then ignored (`enable`
+  and `setDm` succeed with `dm: false`) and `dm` is never sent. A `dm` the gateway stored
+  before it stopped offering DM shows as `applied.dm: true` but is not delivered (the
+  gateway's diagnostics report `readiness.dm: "none"`); the next edit removes it.
 
 ### Storage, tabs and the Service Worker
 

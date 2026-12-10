@@ -92,6 +92,10 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
 - `permission`, `support` (`supported` / `unsupported` / `installRequired`: iOS Safari
   outside a Home Screen app), `account`, `otherAccounts` (accounts with live registrations on
   this device).
+- `lists` (while `on`): what the gateway holds of the user's lists per kind (`held`: `kind`,
+  `id`, `createdAt`), the kinds the preferences need that it does not hold (`missing`: `3`
+  while a category uses `"follows"`, `10000` for public mutes), and the last upload (`last`:
+  `at`, `outcome`, `sent`); see [Lists](#lists).
 
 `subscribe(listener)` calls the listener at once and on every change and returns the
 unsubscribe (the Svelte store contract; React `useSyncExternalStore(push.subscribe,
@@ -142,9 +146,9 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   `verifierTimeout` (nothing sent). In an operation that signs (`enable`, `setCategories`, `setFrom`,
   `setDm`, `refresh`, `repair`, `withClient`), every request after an account change is refused
   (`accountMismatch`), bearer ones included (for example the follow-ups of a create, or
-  `suppress`, `updateLists` and `test` in `withClient`). `sendTest()` and `updateLists()` use
-  only the stored token of the account that was active when they started and are not
-  re-checked.
+  `suppress`, `updateLists` and `test` in `withClient`). `sendTest()` uses only the stored
+  token of the account that was active when it started and is not re-checked; `updateLists()`
+  uses the stored token of the account that signed the lists (see [Lists](#lists)).
 - Background work (`start`, visibility and online triggers, Service Worker messages) never
   calls the signer: a step that needs it sets `attention: "repair"`.
 - `presence` (`SignerPresence`) tells whether the signer can sign without UI, without calling
@@ -204,7 +208,39 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   into that form by `refresh()` (state stored by an SDK before `setFrom` shows no filter until a
   `refresh()` or an edit reads the gateway's settings).
 - `"follows"` matches nobody until the gateway holds the user's follow list (`kind:3`):
-  pass it to `updateLists`.
+  pass it to `updateLists` (`state.lists.missing` shows `3` until then).
+
+### Lists
+
+The gateway applies `"follows"` and public mutes from the user's signed lists, and it learns
+them only from clients. The SDK reads no relays for them: the app passes the lists it has (from
+its own relay subscription, which also sees changes made in other clients, and from what it
+publishes) to `updateLists(events)`, whenever it gets them. How often is the app's choice
+(every event its subscription delivers, or a "sync" button).
+
+- **Checks first.** Every event must have the NIP-01 shape, its id and signature (`verifier`)
+  must be valid, its kind one of `3`, `10000`, `10002`, `10050`, `0`, and all events of one call
+  by one author. Otherwise the call rejects with `TypeError` and nothing is kept or sent.
+- **Kept in memory.** The newest event per account and kind is kept for this page (never
+  stored), also kinds not needed now: choosing `"follows"` later, turning on, or a re-create
+  then sends it without the app passing it again. After a reload, pass the lists again.
+- **Only what the gateway uses and lacks** is sent, with bearer `POST /lists` (never the
+  signer): `kind:3` only while some category uses `"follows"`, `kind:10000` while public mutes
+  apply, `10002` / `10050` / `0` only for relay sources and zaps; and only an event newer than
+  what the gateway holds (`state.lists.held`). Nothing to send: `value: null`. Calls for one
+  account run one at a time, so passing every copy a relay pool delivers sends one.
+- **When it is sent:** at the call; after `enable`, an edit (`setFrom`, `setCategories`,
+  `setDm`), `refresh` or `repair` (a new subscription starts with no lists; a `200` re-create
+  keeps the old one's); and on upkeep for a list whose upload failed. The operation's own
+  outcome never depends on it: a failed upload is only in `state.lists.last`.
+- **Too large** (`413`): each list is sent alone; one that is still too large is `partial`
+  (`detail: "tooLarge"`) and not sent again in this page.
+- **Other accounts.** Lists go to the account that signed them: another account enabled on
+  this device gets them with its own stored token; `state.lists` shows the active account. An
+  account not enabled here keeps them until it is.
+- `updateLists` sets no `busy` flag and no `lastOutcome`, and logs only when it sent or failed.
+- Privacy: the gateway operator receives the follow list only while a category uses
+  `"follows"`; private mutes are not supported.
 
 ### Storage, tabs and the Service Worker
 
@@ -748,6 +784,48 @@ The rule behind the dialogs above, for any framework:
 DM is all or none, never a default, and never taken over from stored settings (also not from
 an app's own earlier preferences, see MIGRATION).
 
+### Follow and mute lists
+
+Feed the user's lists to the SDK from the app's relay subscription; the SDK keeps the newest
+and sends only what the gateway lacks, so passing every event is fine. With NDK:
+
+```ts
+// file: lists-ndk.ts
+import NDK from "@nostr-dev-kit/ndk";
+import { push } from "./push";
+
+/** The user's follow and mute lists as they arrive, also later changes made in other clients. */
+export const feedLists = (ndk: NDK, pubkey: string): (() => void) => {
+  const sub = ndk.subscribe({ kinds: [3, 10000], authors: [pubkey] }, { closeOnEose: false });
+  // A forged relay event rejects (TypeError): ignore it.
+  sub.on("event", (e) => push.updateLists([e.rawEvent()]).catch(() => {}));
+  return () => sub.stop();
+};
+```
+
+With rx-nostr:
+
+```ts
+// file: lists-rx.ts
+import { createRxBackwardReq, type RxNostr } from "rx-nostr";
+import { push } from "./push";
+
+/** A one-off read of the user's lists, e.g. on start or from a "Sync" button. */
+export const syncLists = (rxNostr: RxNostr, pubkey: string): void => {
+  const req = createRxBackwardReq();
+  rxNostr.use(req).subscribe(({ event }) => {
+    push.updateLists([event]).catch(() => {});
+  });
+  req.emit({ kinds: [3, 10000], authors: [pubkey] });
+  req.over();
+};
+```
+
+After the app itself publishes a new follow or mute list, pass the signed event too:
+`await push.updateLists([signed])`. A "last sent" line shows `state.lists.last?.at` (it moves
+only when something was sent; `state.lists.held` is what the push server has), and
+`state.lists.missing` tells what is not in effect yet ("Follow list not sent yet").
+
 ### Lazy loading
 
 An app that loads the push code only when needed keeps the Service Worker's messages from page
@@ -953,7 +1031,9 @@ for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) t
 - **Fakes**: `createFakeGateway({ metadata, maxSubscriptions })` (`failNext` for one request,
   `down = true` for an outage: every request fails as a network error until set back, so the
   retry of the upkeep right after a failed load at `start()` fails too; `hold`, `setGone`,
-  `expire`, the `seen` log, metadata reads included), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
+  `expire`, the `seen` log, metadata reads included; it checks preferences against its metadata
+  and keeps lists like a gateway: the newest per kind, own and signed only, in `Settings.lists`
+  and `lists(subId)`), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
   `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
   `fakePushManager()`, `fakeNotification(permission)`, `fakeServiceWorker()` (`postClick`,
   `postEndpointChanged`, `postSync`), `fakeLocks()`, `fakeBroadcastChannel()`, `FakeClock`.

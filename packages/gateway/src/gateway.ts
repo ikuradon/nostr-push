@@ -214,11 +214,24 @@ export class Gateway {
     this.sender.kick();
   }
 
-  /** Leases (expiring push, deletion at expiry) and retention pruning. */
+  /**
+   * Leases (expiring push, deletion at expiry), retention pruning, and subscriptions deleted
+   * by another process (the admin CLI) taken off the relays.
+   */
   maintenance(): void {
     const now = this.now();
     const { timing } = this.config;
-    for (const sub of this.store.listSubscriptions()) {
+    const subs = this.store.listSubscriptions();
+    const active = new Set(subs.filter((s) => s.status === "active").map((s) => s.id));
+    for (const w of this.watchers) {
+      for (const id of w.subscriptionIds()) {
+        if (!active.has(id)) {
+          w.removeSubscription(id);
+          this.logger.info("subscription no longer stored", { sub: id });
+        }
+      }
+    }
+    for (const sub of subs) {
       if (sub.expires_at <= now) {
         this.store.deleteSubscription(sub.id);
         this.#forEachWatcher((w) => w.removeSubscription(sub.id));

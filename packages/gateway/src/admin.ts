@@ -1,0 +1,120 @@
+/**
+ * Operator CLI on the gateway database (no HTTP surface): list, count and delete
+ * subscriptions. Safe while the gateway runs (SQLite WAL, busy timeout): the gateway takes a
+ * deleted subscription off the relays at its next maintenance run (every 60 s). Output never
+ * carries endpoints, keys or tokens.
+ */
+import { existsSync } from "node:fs";
+import { endpointOrigin } from "@nostr-push/protocol";
+import { Store, type SubscriptionRow } from "./db.ts";
+
+export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
+  stats                       subscriptions per status and distinct pubkeys
+  list [--pubkey <hex>]       one JSON line per subscription
+  delete <id>...              delete subscriptions by id
+  delete --pubkey <hex>       delete every subscription of a pubkey
+The database is --db, else DB_PATH, else ./nostr-push.sqlite (as the gateway).
+A deleted subscription is gone for good, but a client may register again: the SDK re-creates a
+missing subscription when its user next opens the app. Use ACCESS=closed to keep someone out.`;
+
+export interface AdminIo {
+  out: (line: string) => void;
+  err: (line: string) => void;
+  env: Record<string, string | undefined>;
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+const entry = (s: SubscriptionRow) => ({
+  id: s.id,
+  pubkey: s.pubkey,
+  status: s.status,
+  endpoint_origin: endpointOrigin(s.endpoint),
+  label: s.label,
+  created_at: s.created_at,
+  expires_at: s.expires_at,
+  last_delivery_at: s.last_delivery_at,
+});
+
+/** Runs one admin command; returns the exit code (0 ok, 1 not found, 2 usage or setup). */
+export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
+  const args = [...argv];
+  let db = io.env.DB_PATH ?? "nostr-push.sqlite";
+  const dbAt = args.indexOf("--db");
+  if (dbAt >= 0) {
+    const v = args[dbAt + 1];
+    if (!v) {
+      io.err(ADMIN_USAGE);
+      return 2;
+    }
+    db = v;
+    args.splice(dbAt, 2);
+  }
+  const [command, ...rest] = args;
+  const pubkeyArg = (): string | undefined | false => {
+    const at = rest.indexOf("--pubkey");
+    if (at < 0) {
+      return undefined;
+    }
+    const v = rest[at + 1]?.toLowerCase();
+    rest.splice(at, 2);
+    return v !== undefined && HEX64.test(v) ? v : false;
+  };
+  if (command === undefined || !["stats", "list", "delete"].includes(command)) {
+    io.err(ADMIN_USAGE);
+    return 2;
+  }
+  const pubkey = pubkeyArg();
+  if (pubkey === false) {
+    io.err("--pubkey takes a 64-character hex pubkey");
+    return 2;
+  }
+  if (
+    (command === "stats" && (pubkey !== undefined || rest.length > 0)) ||
+    (command === "list" && rest.length > 0) ||
+    (command === "delete" && (pubkey === undefined) === (rest.length === 0))
+  ) {
+    io.err(ADMIN_USAGE);
+    return 2;
+  }
+  // Opening a missing path would create an empty database and report nothing.
+  if (db !== ":memory:" && !existsSync(db)) {
+    io.err(`no database at ${db}`);
+    return 2;
+  }
+  const store = new Store(db);
+  try {
+    if (command === "stats") {
+      io.out(JSON.stringify({ ...store.totals(), by_status: store.countByStatus() }));
+      return 0;
+    }
+    if (command === "list") {
+      const subs = pubkey !== undefined ? store.listByPubkey(pubkey) : store.listSubscriptions();
+      for (const s of subs) {
+        io.out(JSON.stringify(entry(s)));
+      }
+      return 0;
+    }
+    const targets =
+      pubkey !== undefined
+        ? store.listByPubkey(pubkey)
+        : rest.map((id) => store.getSubscription(id) ?? id);
+    let missing = 0;
+    for (const t of targets) {
+      if (typeof t === "string") {
+        io.err(`not found: ${t}`);
+        missing++;
+        continue;
+      }
+      store.deleteSubscription(t.id);
+      io.out(JSON.stringify({ deleted: t.id, pubkey: t.pubkey }));
+    }
+    if (pubkey !== undefined && targets.length === 0) {
+      io.err("no subscriptions for that pubkey");
+      return 1;
+    }
+    return missing > 0 ? 1 : 0;
+  } finally {
+    store.close();
+  }
+};

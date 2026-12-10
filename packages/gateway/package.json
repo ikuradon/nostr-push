@@ -6,8 +6,12 @@
   "type": "module",
   "private": true,
   "bin": {
-    "nostr-push-gateway": "./dist/main.js"
+    "nostr-push-gateway": "./dist/main.js",
+    "nostr-push-admin": "./dist/admin-main.js"
   },
+  "files": [
+    "dist"
+  ],
   "exports": {
     ".": {
       "@nostr-push/source": "./src/index.ts",
@@ -23,7 +27,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/main.js",
     "dev": "node --conditions=@nostr-push/source src/main.ts",
-    "vapid": "node --conditions=@nostr-push/source src/vapid-keys.ts"
+    "vapid": "node --conditions=@nostr-push/source src/vapid-keys.ts",
+    "admin": "node dist/admin-main.js"
   },
   "dependencies": {
     "@nostr-push/protocol": "workspace:*",

@@ -185,7 +185,8 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   gateway without a read policy): show no DM option there. A consent is then ignored (`enable`
   and `setDm` succeed with `dm: false`) and `dm` is never sent. A `dm` the gateway stored
   before it stopped offering DM shows as `applied.dm: true` but is not delivered (the
-  gateway's diagnostics report `readiness.dm: "none"`); the next edit removes it.
+  gateway's diagnostics report `readiness.dm: "none"`); the next edit or `repair()` removes
+  it. The recipes show "still on at the push server" only where `dmOffered` is `true`.
 
 ### Storage, tabs and the Service Worker
 
@@ -392,9 +393,13 @@ The manager is a Svelte store: `$push` is the current state.
   // On, but the settings are not known yet: "Load settings" first.
   const notLoaded = $derived($push.status === "on" && $push.desired === null);
   // The push server still sends DM, the choice is off: taken over from earlier code, or a
-  // turn-off of DM that failed (every turn-off passes through this, so not while busy).
+  // turn-off of DM that failed (every turn-off passes through this, so not while busy). Only
+  // where the gateway offers DM: elsewhere it delivers none, and Repair removes it.
   const dmStillOn = $derived(
-    $push.applied?.dm === true && $push.desired?.dm === false && $push.busy === null,
+    $push.gateway?.dmOffered === true &&
+      $push.applied?.dm === true &&
+      $push.desired?.dm === false &&
+      $push.busy === null,
   );
 
   const run = async (op: Promise<Outcome<unknown>>) => {
@@ -505,9 +510,13 @@ export function PushSettings() {
   // On, but the settings are not known yet: "Load settings" first.
   const notLoaded = state.status === "on" && state.desired === null;
   // The push server still sends DM, the choice is off: taken over from earlier code, or a
-  // turn-off of DM that failed (every turn-off passes through this, so not while busy).
+  // turn-off of DM that failed (every turn-off passes through this, so not while busy). Only
+  // where the gateway offers DM: elsewhere it delivers none, and Repair removes it.
   const dmStillOn =
-    state.applied?.dm === true && state.desired?.dm === false && state.busy === null;
+    state.gateway?.dmOffered === true &&
+    state.applied?.dm === true &&
+    state.desired?.dm === false &&
+    state.busy === null;
   // Controlled boxes: React puts them back to the state after the click.
   const toggle = (c: PublicCategory) =>
     run(push.setCategories(chosen.includes(c) ? chosen.filter((x) => x !== c) : [...chosen, c]));
@@ -628,9 +637,11 @@ watch(
 // On, but the settings are not known yet: "Load settings" first.
 const notLoaded = computed(() => state.value.status === "on" && state.value.desired === null);
 // The push server still sends DM, the choice is off: taken over from earlier code, or a
-// turn-off of DM that failed (every turn-off passes through this, so not while busy).
+// turn-off of DM that failed (every turn-off passes through this, so not while busy). Only
+// where the gateway offers DM: elsewhere it delivers none, and Repair removes it.
 const dmStillOn = computed(
   () =>
+    state.value.gateway?.dmOffered === true &&
     state.value.applied?.dm === true &&
     state.value.desired?.dm === false &&
     state.value.busy === null,

@@ -259,9 +259,10 @@ export const createServer = (opts: ServerOptions): http.Server => {
           answer(errorResponse(e));
           return;
         }
-        if (!req.complete || res.destroyed) {
-          // The client went away (mid-body or before the answer): nothing to answer and no
-          // server error, so it is neither logged as one nor counted as a 500.
+        if (!req.complete) {
+          // The client went away mid-body: nothing to answer and no server error, so it is
+          // neither logged as one nor counted as a 500. (A fault after the whole body arrived
+          // is one, even if the client has gone since.)
           opts.logger.debug("request aborted by the client");
           res.destroy();
           return;

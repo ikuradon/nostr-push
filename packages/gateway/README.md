@@ -184,7 +184,8 @@ available in CI.
 
   Multi-stage (`pnpm deploy --legacy --prod` after building `@nostr-push/protocol`, whose
   `dist` the deploy copies), runs as the image's `node` user with the application read-only,
-  and keeps the database in the `/data` volume (`DB_PATH=/data/gateway.sqlite`). Nothing is
+  and keeps the database in the `/data` volume (`DB_PATH=/data/gateway.sqlite`: an env file
+  made from `.env.example` must leave `DB_PATH` out). Nothing is
   baked in: keys and `LOG_SALT` come from the environment at run time, and `.dockerignore`
   keeps `.env` files and databases out of the build context. The health check calls `/healthz`.
 - **Backup.** `sqlite3 gateway.sqlite "VACUUM INTO '/backup/gateway-<date>.sqlite'"` from a

@@ -37,6 +37,14 @@ export interface GatewayConfig {
   limits: Required<GatewayLimits>;
   dbPath: string;
   mayRead: MayReadMode;
+  /**
+   * DM notifications (the `dm` category, the privileged DM REQs). Off unless the gateway can
+   * read DMs: by default on exactly when `mayRead` is not `deny`, since a gateway that may read
+   * nothing for a recipient can never notify a DM. When off, `dm` is not advertised (requests
+   * that ask for it get `400 preference`), no DM REQ is sent, and without
+   * `privilegedPublicKinds` no privileged connection is opened at all.
+   */
+  dm: boolean;
   /** Public kinds also read on the privileged connection (mixed-ACL kinds). */
   privilegedPublicKinds: number[];
   /** Salt for hashing pubkeys in logs. */
@@ -395,6 +403,7 @@ export const makeConfig = (
     limits,
     dbPath: c.dbPath ?? ":memory:",
     mayRead: c.mayRead ?? { type: "deny" },
+    dm: c.dm ?? (c.mayRead ?? { type: "deny" }).type !== "deny",
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
@@ -415,12 +424,29 @@ const logSalt = (v: string | undefined): string => {
   return v;
 };
 
+/**
+ * `DM_NOTIFICATIONS`: unset follows `MAY_READ` (off for `deny`), `0` turns DM notifications
+ * off, `1` requires a read policy (with `deny` no DM could ever be delivered).
+ */
+const dmNotifications = (v: string | undefined, mayRead: MayReadMode): boolean | undefined => {
+  if (v === undefined || v === "") {
+    return undefined;
+  }
+  const on = flag("DM_NOTIFICATIONS", v, false);
+  if (on && mayRead.type === "deny") {
+    throw new Error("DM_NOTIFICATIONS=1 needs a read policy: MAY_READ=p-tag or command:<path>");
+  }
+  return on;
+};
+
 /** Reads the configuration from environment variables. */
 export const loadConfig = (
   env: Record<string, string | undefined> = process.env,
 ): GatewayConfig => {
   const pushOrigins = env.PUSH_ORIGINS ? (JSON.parse(env.PUSH_ORIGINS) as PushOrigin[]) : undefined;
   const contact = env.GATEWAY_CONTACT;
+  const mayRead = parseMayRead(env.MAY_READ);
+  const dm = dmNotifications(env.DM_NOTIFICATIONS, mayRead);
   return makeConfig({
     origin: required(env, "GATEWAY_ORIGIN"),
     apiPath: env.GATEWAY_API_PATH ?? "/v1",
@@ -445,7 +471,8 @@ export const loadConfig = (
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
     },
     dbPath: env.DB_PATH ?? "nostr-push.sqlite",
-    mayRead: parseMayRead(env.MAY_READ),
+    mayRead,
+    ...(dm !== undefined ? { dm } : {}),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
     logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",

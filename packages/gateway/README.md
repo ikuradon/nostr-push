@@ -23,7 +23,9 @@ node --env-file=.env packages/gateway/dist/main.js
   (`PRAGMA user_version`; see `#migrate`).
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
-  for mixed-ACL kinds) and one **anonymous** connection for public kinds. One logical REQ per
+  for mixed-ACL kinds) and one **anonymous** connection for public kinds. The privileged
+  connection is opened only while DM notifications are on or `PRIVILEGED_PUBLIC_KINDS` is set
+  (see **DM notifications** below). One logical REQ per
   (subscription, filter group, connection), carried in merged wire REQs (see **REQ batching**
   below). An event is anonymously readable only if it came on
   the anonymous connection or an anonymous read by id on the anonymous socket finds it;
@@ -58,7 +60,8 @@ node --env-file=.env packages/gateway/dist/main.js
   picked host by host in SQL, so a slow host's backlog never hides another host's rows.
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
-  up and recently probed (stale or refused connections fail it); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
+  up and recently probed (stale or refused connections fail it; a privileged connection that
+  is not opened is not part of it, and its `privileged` field says which); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
   REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
   cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth and
   counters. Rate limits key IPv6 clients by /64; `TRUST_PROXY=1` takes the last
@@ -68,6 +71,24 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
   against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
   5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules.
+
+## DM notifications
+
+`DM_NOTIFICATIONS` decides whether the gateway offers the `dm` category. Unset, it follows
+`MAY_READ`: off with `deny` (the default), because a gateway whose read policy denies everything
+could never deliver a DM; `0` turns DM off with any policy (for example while the relay's read
+grant is not set up yet); `1` needs `MAY_READ=p-tag` or `command:`. With DM off:
+
+- the metadata's `preferences.categories` has no `dm`, so a create or PATCH that asks for it
+  gets `400 preference` (the NIP's rule for a category that is not advertised), and the default
+  categories are all advertised ones;
+- no DM REQ is sent, and unless `PRIVILEGED_PUBLIC_KINDS` is set no privileged connection is
+  opened: no NIP-42 `AUTH`, and `/healthz` depends on the anonymous connection only;
+- a subscription that stored `dm` before DM was turned off keeps it in its settings (the
+  gateway does not rewrite them), but nothing watches it: its diagnostics report
+  `readiness.dm: "none"` and the state `not-covered` with the message `dm notifications are
+  not offered by this gateway` for each attached relay. A PATCH must drop `dm`; the SDK's
+  manager does that on the next edit.
 
 ## REQ batching
 

@@ -64,7 +64,7 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
 - `status`: `loading` (account not known yet) / `noAccount` / `off` / `on` (for the active
   account on this device).
 - `desired` (the user's choice) and `applied` (last known at the gateway, with the
-  subscription's `status`): categories and `dm`. `desired: null` with `status: "on"` means not
+  subscription's `status`): categories, `dm` and the sender filter `from`. `desired: null` with `status: "on"` means not
   known yet: a registration taken over from earlier code without stored preferences shows this
   until `refresh()` read it (a "Load settings" button; see the recipes).
 - `attention`: `repair` (call `repair()` from the UI), `pending` (a change the gateway has not
@@ -106,8 +106,8 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 `retryLater`, `refused`, …) and `action` a UI hint (`retry`, `tap`, `repair`, `login`,
 `openSettings`, `deleteStale`, `none`): the app owns the words.
 
-- `enable(input?)` (from a click), `disable()`, `setCategories`, `setDm`, `refresh`, `repair`,
-  `sendTest`, `updateLists`.
+- `enable(input?)` (from a click), `disable()`, `setCategories`, `setFrom`, `setDm`, `refresh`,
+  `repair`, `sendTest`, `updateLists`.
 - `setGateway(url, { verifyAccount })` is the "Load" button: `refused`/`gatewayInUse` while
   another gateway has live registrations (checked again right before it selects); it becomes
   `state.gateway` only when the whole call succeeds; the same origin again reloads its
@@ -139,7 +139,7 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 - Every signer call is bound to the operation's account (`accountMismatch`, nothing sent) and
   bounded by `signTimeoutMs` (`signerUnavailable`). The same bound applies to the `verifier`
   checking a signed NIP-98 event: one that does not answer is `signerUnavailable` with detail
-  `verifierTimeout` (nothing sent). In an operation that signs (`enable`, `setCategories`,
+  `verifierTimeout` (nothing sent). In an operation that signs (`enable`, `setCategories`, `setFrom`,
   `setDm`, `refresh`, `repair`, `withClient`), every request after an account change is refused
   (`accountMismatch`), bearer ones included (for example the follow-ups of a create, or
   `suppress`, `updateLists` and `test` in `withClient`). `sendTest()` and `updateLists()` use
@@ -149,7 +149,7 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   calls the signer: a step that needs it sets `attention: "repair"`.
 - `presence` (`SignerPresence`) tells whether the signer can sign without UI, without calling
   it; with `upkeep.autoRepair: "whenSignerReady"` a repair runs by itself only while it is
-  `silent`. Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`,
+  `silent`. Operations that may sign (`setCategories`, `setFrom`, `setDm`, `refresh`, `repair`,
   `withClient`) first wait for `presence.whenReady()` (at most 10 s). An account change
   meanwhile refuses them with `accountMismatch`; a disable of the account meanwhile (in this
   tab, including a `disable()` called in the same tick, or one this tab saw from another tab,
@@ -187,6 +187,24 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   before it stopped offering DM shows as `applied.dm: true` but is not delivered (the
   gateway's diagnostics report `readiness.dm: "none"`); the next edit removes it. The recipes
   do not show "still on at the push server" where `dmOffered` is `false`.
+
+### Sender filter
+
+- `setFrom(from)` sets who may notify: `"all"` (anyone not muted), `"follows"` (only accounts
+  in the user's follow list), `"none"` (nobody), as one value for every public category or per
+  category (`{ reaction: "follows" }`; a category left out uses `"all"`). `dm` takes none.
+  Anything else throws `TypeError`. A value not in `state.gateway.fromValues` is `refused`
+  with detail `notOffered` (also `enable({ from })` while already on). On a new create,
+  `enable` drops such values instead (that category uses `"all"`). Only categories the gateway
+  advertises are sent.
+- It is an edit like `setCategories`: sent with a PATCH that keeps the other preferences,
+  `pending` until the gateway accepted it, stored locally while off (`value: null`) and sent by
+  `enable`, which also takes `from`. `desired.from` and `applied.from` list the categories with a
+  filter other than `"all"` (absent: `"all"` everywhere); a filter set by another client is read
+  into that form by `refresh()` (state stored by an SDK before `setFrom` shows no filter until a
+  `refresh()` or an edit reads the gateway's settings).
+- `"follows"` matches nobody until the gateway holds the user's follow list (`kind:3`):
+  pass it to `updateLists`.
 
 ### Storage, tabs and the Service Worker
 

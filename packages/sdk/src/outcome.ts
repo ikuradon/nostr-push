@@ -180,6 +180,7 @@ export const OUTCOME_DETAILS = [
   "noGateway",
   "invalidGateway",
   "notAGateway",
+  "notOffered",
   // signer
   "readOnlySigner",
   "notSilent",

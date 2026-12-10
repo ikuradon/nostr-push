@@ -1,0 +1,199 @@
+/** The sender filter (`setFrom`, `enable({ from })`): design 259 §2.1. */
+import { sampleMetadata } from "@nostr-push/protocol/fixtures";
+import { createTestPush, FakeGateway, type TestPush } from "@nostr-push/sdk/testing";
+import { describe, expect, it } from "vitest";
+
+const CREATE = /^\/v1\/subscriptions$/;
+const ONE = /^\/v1\/subscriptions\/[^/]+$/;
+
+const ready = async (over: Parameters<typeof createTestPush>[0] = {}): Promise<TestPush> => {
+  const t = createTestPush(over);
+  await t.push.start();
+  await t.push.setAccount(t.signer.pubkey);
+  return t;
+};
+
+const on = async (over: Parameters<typeof createTestPush>[0] = {}): Promise<TestPush> => {
+  const t = await ready(over);
+  expect((await t.push.enable({ categories: ["reply", "reaction"] })).ok).toBe(true);
+  return t;
+};
+
+const subOf = (t: TestPush) => {
+  const sub = t.gateway.subs.get(t.push.state.applied?.id as string);
+  if (!sub) {
+    throw new Error("no subscription at the gateway");
+  }
+  return sub;
+};
+
+type Prefs = { preferences: { from?: unknown; categories?: string[]; mutes?: unknown } };
+
+describe("setFrom", () => {
+  it("throws TypeError for values outside all/follows/none and for dm or unknown keys", async () => {
+    const t = await ready();
+    for (const bad of [
+      "followers",
+      "x",
+      1,
+      null,
+      { dm: "follows" },
+      { reply: "x" },
+      { foo: "all" },
+    ]) {
+      expect(() => t.push.setFrom(bad as never)).toThrow(TypeError);
+    }
+    expect(() => t.push.enable({ from: "nobody" as never })).toThrow(TypeError);
+  });
+
+  it("while on: PATCH sends the map and keeps the other members", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.mutes = { pubkeys: ["a".repeat(64)] };
+    const r = await t.push.setFrom({ reaction: "follows", reply: "all" });
+    expect(r).toMatchObject({ ok: true, value: { from: { reaction: "follows" } } });
+    const body = t.gateway.bodies("PATCH", ONE).at(-1) as Prefs;
+    expect(body.preferences).toMatchObject({
+      from: { reaction: "follows" },
+      categories: ["reply", "reaction"],
+      mutes: { pubkeys: ["a".repeat(64)] },
+    });
+    expect(t.push.state.applied?.from).toEqual({ reaction: "follows" });
+    expect(t.push.state.desired?.from).toEqual({ reaction: "follows" });
+    // Back to all everywhere: "all" on the wire, nothing in the state.
+    expect((await t.push.setFrom("all")).ok).toBe(true);
+    expect((t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences.from).toBe("all");
+    expect(t.push.state.applied?.from).toBeUndefined();
+    expect(t.push.state.desired?.from).toBeUndefined();
+  });
+
+  it("a single value applies to every advertised public category (others are refused by the gateway)", async () => {
+    const t = await on();
+    expect((await t.push.setFrom("follows")).ok).toBe(true);
+    const sent = (t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences.from as object;
+    const advertised = t.gateway.meta.preferences.categories.filter((c) => c !== "dm");
+    expect(Object.keys(sent).sort()).toEqual([...advertised].sort());
+    expect(t.push.state.applied?.from?.zap).toBeUndefined();
+    expect(t.push.state.applied?.from?.reply).toBe("follows");
+    const u = await ready();
+    expect((await u.push.enable({ categories: ["reply"], from: "follows" })).ok).toBe(true);
+    const created = (u.gateway.bodies("POST", CREATE).at(-1) as Prefs).preferences.from as object;
+    expect(Object.keys(created).sort()).toEqual([...advertised].sort());
+  });
+
+  it("a string from set by another client survives refresh and a re-create (advertised keys only)", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.from = "follows";
+    expect((await t.push.refresh()).ok).toBe(true);
+    t.gateway.subs.clear();
+    expect((await t.push.repair()).ok).toBe(true);
+    expect(t.push.state.applied?.from?.reply).toBe("follows");
+  });
+
+  it("a pending all stays pending across refresh and wins over the carried filter in a re-create", async () => {
+    const t = await on();
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(true);
+    t.gateway.failNext({ status: 500 }, { method: "PATCH" });
+    expect((await t.push.setFrom("all")).ok).toBe(false);
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.attention).toBe("pending");
+    expect(t.push.state.desired?.from).toBeUndefined();
+    t.gateway.subs.clear();
+    expect((await t.push.repair()).ok).toBe(true);
+    const created = t.gateway.bodies("POST", CREATE).at(-1) as Prefs;
+    expect(created.preferences.from).toBe("all");
+    expect(t.push.state.applied?.from).toBeUndefined();
+  });
+
+  it("the same filter again sends no PATCH", async () => {
+    const t = await on();
+    await t.push.setFrom({ reply: "none" });
+    const n = t.gateway.bodies("PATCH", ONE).length;
+    expect((await t.push.setFrom({ reply: "none" })).ok).toBe(true);
+    expect(t.gateway.bodies("PATCH", ONE).length).toBe(n);
+  });
+
+  it("a value the gateway does not offer is refused (notOffered), nothing stored or sent", async () => {
+    const gateway = new FakeGateway(undefined, {
+      preferences: { ...sampleMetadata.preferences, from: ["all", "none"] },
+    });
+    const t = await on({ gateway });
+    const n = t.gateway.seen.length;
+    expect(await t.push.setFrom({ reply: "follows" })).toMatchObject({
+      ok: false,
+      reason: "refused",
+      detail: "notOffered",
+    });
+    expect(t.gateway.seen.length).toBe(n);
+    expect(t.push.state.desired?.from).toBeUndefined();
+    expect((await t.push.setFrom({ reply: "none" })).ok).toBe(true);
+  });
+
+  it("while off: stored locally (value null); enable sends it in the create", async () => {
+    const t = await ready();
+    const seen = t.gateway.seen.length;
+    expect(await t.push.setFrom({ mention: "follows" })).toEqual({ ok: true, value: null });
+    expect(t.gateway.seen.length).toBe(seen);
+    expect(t.push.state.desired?.from).toEqual({ mention: "follows" });
+    expect((await t.push.enable({ categories: ["mention"] })).ok).toBe(true);
+    const body = t.gateway.bodies("POST", CREATE).at(-1) as Prefs;
+    expect(body.preferences.from).toEqual({ mention: "follows" });
+    expect(t.push.state.applied?.from).toEqual({ mention: "follows" });
+  });
+
+  it("enable({ from }) sends it; without it no from is sent", async () => {
+    const t = await ready();
+    expect((await t.push.enable({ categories: ["reply"], from: { reply: "follows" } })).ok).toBe(
+      true,
+    );
+    expect((t.gateway.bodies("POST", CREATE).at(-1) as Prefs).preferences.from).toEqual({
+      reply: "follows",
+    });
+    const u = await ready();
+    expect((await u.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    expect((u.gateway.bodies("POST", CREATE).at(-1) as Prefs).preferences.from).toBeUndefined();
+  });
+
+  it("enable({ from }) while already on is an edit (PATCH)", async () => {
+    const t = await on();
+    expect((await t.push.enable({ from: { reply: "none" } })).ok).toBe(true);
+    expect((t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences.from).toEqual({
+      reply: "none",
+    });
+  });
+
+  it("a failed PATCH stays pending; refresh keeps it; repair applies it", async () => {
+    const t = await on();
+    t.gateway.failNext({ status: 500 }, { method: "PATCH" });
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(false);
+    expect(t.push.state).toMatchObject({
+      attention: "pending",
+      desired: { from: { reply: "follows" } },
+    });
+    expect(t.push.state.applied?.from).toBeUndefined();
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.desired?.from).toEqual({ reply: "follows" });
+    expect((await t.push.repair()).ok).toBe(true);
+    expect(t.push.state.attention).toBeNull();
+    expect(subOf(t).settings.preferences.from).toEqual({ reply: "follows" });
+  });
+
+  it("a category edit keeps a string from set by another client as it is", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.from = "follows";
+    expect((await t.push.setCategories(["reply"])).ok).toBe(true);
+    expect((t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences.from).toBe("follows");
+    // refresh reads it into the per-category map
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.applied?.from?.reply).toBe("follows");
+    expect(t.push.state.desired?.from?.mention).toBe("follows");
+  });
+
+  it("repair's re-create carries the chosen filter", async () => {
+    const t = await on();
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(true);
+    t.gateway.subs.clear();
+    expect((await t.push.repair()).ok).toBe(true);
+    const body = t.gateway.bodies("POST", CREATE).at(-1) as Prefs;
+    expect(body.preferences.from).toEqual({ reply: "follows" });
+  });
+});

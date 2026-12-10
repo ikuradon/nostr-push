@@ -6,8 +6,15 @@ import {
   type Settings,
 } from "@nostr-push/protocol";
 import type { AccountState, ManagerState, StoredDesired } from "./state.ts";
-import { isPublicCategory, managedOf } from "./state.ts";
-import type { GatewayInfo, ManagedSettings, PublicCategory, PushSettings } from "./types.ts";
+import { fromMapOf, isPublicCategory, managedOf } from "./state.ts";
+import type {
+  FromMap,
+  FromValue,
+  GatewayInfo,
+  ManagedSettings,
+  PublicCategory,
+  PushSettings,
+} from "./types.ts";
 
 /** A gateway loaded by the manager. */
 export interface LoadedGateway {
@@ -44,7 +51,7 @@ export const loadedGateway = (origin: string, meta: GatewayMetadata): LoadedGate
 });
 
 export const pushSettingsOf = (s: Settings): PushSettings => ({
-  ...managedOf(s.preferences.categories),
+  ...managedOf(s.preferences),
   id: s.id,
   status: s.status,
   expiresAt: s.expires_at,
@@ -65,40 +72,74 @@ export const advertisedOnly = (
 export const consentFor = (a: AccountState | undefined, origin: string): boolean =>
   a?.dmConsent?.gateway === origin;
 
+/** What goes on the wire: categories (with `dm` per the DM rule) and, when set, the sender filter. */
+export interface Wire {
+  categories: Category[];
+  /** Only values the gateway offers; absent: not touched (the gateway's value is kept). */
+  from?: FromMap;
+}
+
 /**
  * The DM rule (design §5.2): `dm` goes into a create or PATCH only with consent for the device
- * gateway, or when the gateway already holds `dm` for this subscription. Returns the categories
- * to send and the effective desired settings (`dm` false when it may not be sent).
+ * gateway, or when the gateway already holds `dm` for this subscription. Returns what to send
+ * and the effective desired settings (`dm` false when it may not be sent). Sender filter values
+ * the gateway does not offer are dropped (that category uses `all`).
  */
 export const wireOf = (
   desired: ManagedSettings,
   gw: LoadedGateway,
   consent: boolean,
   gatewayHoldsDm: boolean,
-): { categories: Category[]; desired: ManagedSettings } => {
+): Wire & { desired: ManagedSettings } => {
   const categories: Category[] = advertisedOnly(desired.categories, gw);
   const dm = desired.dm && gw.info.dmOffered && (consent || gatewayHoldsDm);
   if (dm) {
     categories.push("dm");
   }
-  return { categories, desired: { categories: advertisedOnly(desired.categories, gw), dm } };
+  let from: FromMap | undefined;
+  if (desired.from) {
+    from = {};
+    for (const [c, v] of Object.entries(desired.from) as [PublicCategory, string][]) {
+      // Only advertised categories and values: the gateway refuses others (`400 preference`).
+      if (gw.info.categories.includes(c) && gw.info.fromValues.includes(v)) {
+        from[c] = v as FromValue;
+      }
+    }
+  }
+  const out = { categories: advertisedOnly(desired.categories, gw), dm };
+  return from ? { categories, from, desired: { ...out, from } } : { categories, desired: out };
 };
 
+/** The `preferences` of a create: categories and, when not empty, the sender filter. */
+export const createPreferences = (w: Wire): { categories: Category[]; from?: FromMap } =>
+  w.from && Object.keys(w.from).length > 0
+    ? { categories: w.categories, from: w.from }
+    : { categories: w.categories };
+
 /**
- * The PATCH for new categories: the stored `preferences` are sent back whole with only
- * `categories` changed (a present `preferences` replaces the stored one). `undefined` when
- * nothing changes.
+ * The PATCH for `wire`: the stored `preferences` are sent back whole with only the categories
+ * and (when given) the sender filter changed (a present `preferences` replaces the stored one).
+ * `undefined` when nothing changes.
  */
-export const categoryChange = (
+export const preferencesChange = (
   current: Settings,
-  categories: readonly Category[],
+  wire: Wire,
 ): { preferences: Settings["preferences"] } | undefined => {
-  const now = [...current.preferences.categories].sort();
-  const next = [...categories].sort();
-  if (JSON.stringify(now) === JSON.stringify(next)) {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const from = wire.from;
+  if (
+    same([...current.preferences.categories].sort(), [...wire.categories].sort()) &&
+    (!from || same(fromMapOf(current.preferences.from), from))
+  ) {
     return undefined;
   }
-  return { preferences: { ...current.preferences, categories: [...categories] } };
+  return {
+    preferences: {
+      ...current.preferences,
+      categories: [...wire.categories],
+      ...(from ? { from: Object.keys(from).length > 0 ? from : "all" } : {}),
+    },
+  };
 };
 
 /**
@@ -110,13 +151,15 @@ export const mergeFields = (
   desired: StoredDesired,
   fields: readonly (keyof ManagedSettings)[],
 ): ManagedSettings => {
-  const now = managedOf(current.preferences.categories);
+  const now = managedOf(current.preferences);
   return {
     categories:
       fields.includes("categories") && desired.categories
         ? [...desired.categories]
         : now.categories,
     dm: fields.includes("dm") ? desired.dm : now.dm,
+    // Not touched: absent, so the gateway's value (whatever its form) is kept.
+    ...(fields.includes("from") ? { from: desired.from ?? {} } : {}),
   };
 };
 

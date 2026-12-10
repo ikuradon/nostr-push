@@ -45,3 +45,16 @@ jobs:
         run: pnpm --filter @nostr-push/smoke exec playwright install --with-deps chromium
       - name: Smoke (headless Chromium, reference gateway on loopback)
         run: pnpm smoke
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the gateway image
+        run: docker build -f packages/gateway/Dockerfile -t nostr-push-gateway .
+      - name: Non-root, and the deployed protocol package loads
+        run: |
+          docker run --rm --entrypoint id nostr-push-gateway -u | grep -qvx 0
+          docker run --rm --entrypoint node nostr-push-gateway -e 'import("/app/dist/index.js").then(() => console.log("ok"))'
+          (docker run --rm --entrypoint node nostr-push-gateway dist/admin-main.js 2>&1 || true) | grep -q '^usage: nostr-push-admin'

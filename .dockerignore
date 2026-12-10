@@ -1,0 +1,13 @@
+# Docker build context (packages/gateway/Dockerfile): sources only, never secrets or data.
+**/node_modules
+**/dist
+**/coverage
+.git
+.tmp
+**/.env
+**/.env.*
+!**/.env.example
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+smoke/test-results

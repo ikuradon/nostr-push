@@ -161,6 +161,15 @@ describe("gateway with DM notifications off", () => {
     expect(h.relay.auths).toBe(authsBefore);
     expect(h.relay.reqs.slice(reqsBefore).some((r) => isWireOf(r.subId, "priv"))).toBe(false);
     expect((await healthz()).status).toBe(200);
+    // Its DM checkpoints are kept (the catch-up point if DM comes back) but no cursor: two days
+    // old, they do not show in the cursor lag.
+    const store = h.gateway.store;
+    store.db
+      .prepare("UPDATE checkpoints SET checkpoint = checkpoint - 172800 WHERE grp = 'dm'")
+      .run();
+    expect(store.allCheckpoints().some((c) => c.sub_id === sub.id && c.grp === "dm")).toBe(true);
+    const lag = /^nostr_push_cursor_lag_seconds (\d+)$/m.exec(h.gateway.metricsText())?.[1];
+    expect(Number(lag)).toBeLessThan(3600);
 
     const read = await h.nip98(alice, "GET", `/subscriptions/${sub.id}`);
     expect((read.body as { preferences: { categories: string[] } }).preferences.categories).toEqual(

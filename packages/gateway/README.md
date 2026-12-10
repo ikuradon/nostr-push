@@ -75,7 +75,8 @@ node --env-file=.env packages/gateway/dist/main.js
 ## DM notifications
 
 `DM_NOTIFICATIONS` decides whether the gateway offers the `dm` category. Unset, it follows
-`MAY_READ`: off with `deny` (the default), because a gateway whose read policy denies everything
+`MAY_READ` (embedders that pass `GatewayOptions.policy` set `dm` in the config themselves):
+off with `deny` (the default), because a gateway whose read policy denies everything
 could never deliver a DM; `0` turns DM off with any policy (for example while the relay's read
 grant is not set up yet); `1` needs `MAY_READ=p-tag` or `command:`. With DM off:
 
@@ -86,8 +87,9 @@ grant is not set up yet); `1` needs `MAY_READ=p-tag` or `command:`. With DM off:
   opened: no NIP-42 `AUTH`, and `/healthz` depends on the anonymous connection only;
 - a subscription that stored `dm` before DM was turned off keeps it in its settings (the
   gateway does not rewrite them), but nothing watches it: its diagnostics report
-  `readiness.dm: "none"` and the state `not-covered` with the message `dm notifications are
-  not offered by this gateway` for each attached relay. A PATCH must drop `dm`; the SDK's
+  `readiness.dm: "none"` and the state `not-covered` for each attached relay, with the
+  message `dm notifications are not offered by this gateway` unless the relay already reported
+  one. A PATCH must drop `dm`; the SDK's
   manager does that on the next edit.
 
 ## REQ batching

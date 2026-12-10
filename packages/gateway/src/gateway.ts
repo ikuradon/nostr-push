@@ -28,6 +28,7 @@ export const DM_OFF_MESSAGE = "dm notifications are not offered by this gateway"
 
 export interface GatewayOptions {
   logger?: Logger;
+  /** Replaces the policy of `config.mayRead`. It does not turn DM on: set `config.dm` too. */
   policy?: ReadPolicy;
   transport?: PushTransport;
   bridgeKeys?: KeyFetcher;
@@ -395,7 +396,9 @@ export class Gateway {
     const challenged = new Set(this.watchers.filter((w) => w.priv.challenged).map((w) => w.url));
     const roles = new Map<string, Partial<Record<ConnRole, number>>>();
     for (const c of this.store.allCheckpoints()) {
-      if (!active.has(c.sub_id)) {
+      // With DM off nothing advances a stored DM checkpoint; it is kept (the catch-up point if
+      // DM is turned on again) but is no cursor.
+      if (!active.has(c.sub_id) || (c.grp === "dm" && !this.config.dm)) {
         continue;
       }
       const key = `${c.sub_id} ${c.relay} ${c.grp} ${c.conn === "anon" ? "anon" : "priv"}`;

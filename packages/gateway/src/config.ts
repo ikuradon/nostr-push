@@ -35,6 +35,10 @@ export interface GatewayConfig {
   /** Pubkeys approved when `access` is `closed`. */
   approvedPubkeys: Set<string>;
   limits: Required<GatewayLimits>;
+  /** Operator capacity, not advertised (0: no cap). See `Capacity`. */
+  capacity: Capacity;
+  /** HTTP requests per minute per client (IPv4 address or IPv6 /64), every route. */
+  rateLimitPerMinute: number;
   dbPath: string;
   mayRead: MayReadMode;
   /** Public kinds also read on the privileged connection (mixed-ACL kinds). */
@@ -61,6 +65,17 @@ export interface GatewayConfig {
   trustProxy: boolean;
   timing: GatewayTiming;
   reqPlanning: ReqPlanning;
+}
+
+/**
+ * Gateway-wide caps on stored subscriptions (every status: a `gone` one can be revived) and on
+ * their distinct pubkeys. A create that would pass one gets `503 capacity` with `Retry-After`
+ * (try later; not `429 limit`, which asks the client to delete its own); re-creates of a stored
+ * endpoint and revivals are not new rows and always pass. 0 means no cap.
+ */
+export interface Capacity {
+  maxSubscriptions: number;
+  maxPubkeys: number;
 }
 
 /** How REQs are merged and split per relay (`relay/planner.ts`). */
@@ -330,8 +345,9 @@ const vapidKeyBytes = (key: string, which: "public" | "private"): Uint8Array => 
 };
 
 export interface ConfigInput
-  extends Partial<Omit<GatewayConfig, "timing" | "limits" | "reqPlanning">> {
+  extends Partial<Omit<GatewayConfig, "timing" | "limits" | "reqPlanning" | "capacity">> {
   timing?: Partial<GatewayTiming>;
+  capacity?: Partial<Capacity>;
   limits?: Partial<GatewayLimits>;
   reqPlanning?: Partial<Omit<ReqPlanning, "limits">> & { limits?: Record<string, unknown> };
 }
@@ -378,6 +394,19 @@ export const makeConfig = (
   if (limits.max_payload_bytes > 4079 || limits.max_payload_bytes < 256) {
     throw new Error("max_payload_bytes must be between 256 and 4079");
   }
+  const capacity = { maxSubscriptions: 0, maxPubkeys: 0, ...c.capacity };
+  const rateLimitPerMinute = c.rateLimitPerMinute ?? 600;
+  if (!Number.isSafeInteger(rateLimitPerMinute) || rateLimitPerMinute < 1) {
+    throw new Error("RATE_LIMIT_PER_MINUTE must be a positive integer");
+  }
+  for (const [name, v] of [
+    ["MAX_SUBSCRIPTIONS_TOTAL", capacity.maxSubscriptions],
+    ["MAX_PUBKEYS_TOTAL", capacity.maxPubkeys],
+  ] as const) {
+    if (!Number.isSafeInteger(v) || v < 0) {
+      throw new Error(`${name} must be a non-negative integer (0: no cap)`);
+    }
+  }
   return {
     origin,
     apiPath: c.apiPath ?? "/v1",
@@ -393,6 +422,8 @@ export const makeConfig = (
     access: c.access ?? "open",
     approvedPubkeys: c.approvedPubkeys ?? new Set(),
     limits,
+    capacity,
+    rateLimitPerMinute,
     dbPath: c.dbPath ?? ":memory:",
     mayRead: c.mayRead ?? { type: "deny" },
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
@@ -444,6 +475,11 @@ export const loadConfig = (
       max_payload_bytes: int(env.MAX_PAYLOAD_BYTES, 2400),
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
     },
+    capacity: {
+      maxSubscriptions: int(env.MAX_SUBSCRIPTIONS_TOTAL, 0),
+      maxPubkeys: int(env.MAX_PUBKEYS_TOTAL, 0),
+    },
+    rateLimitPerMinute: int(env.RATE_LIMIT_PER_MINUTE, 600),
     dbPath: env.DB_PATH ?? "nostr-push.sqlite",
     mayRead: parseMayRead(env.MAY_READ),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),

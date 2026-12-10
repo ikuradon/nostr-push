@@ -33,6 +33,8 @@ export interface Response {
 export type Handler = (req: Request) => Promise<Response> | Response;
 
 interface Route {
+  /** The path as registered (`/v1/subscriptions/:id`): the metrics label. */
+  path: string;
   pattern: RegExp;
   keys: string[];
   methods: Map<string, Handler>;
@@ -51,7 +53,7 @@ export class Router {
     );
     let route = this.#routes.find((r) => r.pattern.source === pattern.source);
     if (!route) {
-      route = { pattern, keys, methods: new Map() };
+      route = { path, pattern, keys, methods: new Map() };
       this.#routes.push(route);
     }
     route.methods.set(method, handler);
@@ -87,7 +89,14 @@ export interface ServerOptions {
   rateLimitPerMinute?: number;
   /** Take the client address from the last `X-Forwarded-For` hop (behind a proxy). */
   trustProxy?: boolean;
+  /**
+   * Called once per answered request with the registered route (`unmatched` for none), the
+   * method (`other` for an unusual one) and the status. Never the raw path: ids stay out.
+   */
+  onResponse?: (route: string, method: string, status: number) => void;
 }
+
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 
 const MAX_BUCKETS = 10000;
 
@@ -163,15 +172,25 @@ export const createServer = (opts: ServerOptions): http.Server => {
   };
 
   return http.createServer((req, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    let route = "unmatched";
+    const answer = (r: Response) => {
+      send(res, r);
+      try {
+        opts.onResponse?.(route, METHODS.has(method) ? method : "other", r.status);
+      } catch {
+        // metrics never fail a request
+      }
+    };
     const handle = async (): Promise<Response> => {
       const rawUrl = req.url ?? "/";
       const q = rawUrl.indexOf("?");
       const path = q >= 0 ? rawUrl.slice(0, q) : rawUrl;
-      const method = (req.method ?? "GET").toUpperCase();
       const m = opts.router.match(path);
       if (!m) {
         return errorResponse(new ApiError(404, "not_found", "no such route"));
       }
+      route = m.route.path;
       if (method === "OPTIONS") {
         return {
           status: 204,
@@ -234,14 +253,22 @@ export const createServer = (opts: ServerOptions): http.Server => {
       });
     };
     handle()
-      .then((r) => send(res, r))
+      .then(answer)
       .catch((e: unknown) => {
         if (e instanceof ApiError) {
-          send(res, errorResponse(e));
+          answer(errorResponse(e));
+          return;
+        }
+        if (!req.complete) {
+          // The client went away mid-body: nothing to answer and no server error, so it is
+          // neither logged as one nor counted as a 500. (A fault after the whole body arrived
+          // is one, even if the client has gone since.)
+          opts.logger.debug("request aborted by the client");
+          res.destroy();
           return;
         }
         opts.logger.error("request failed", { error: e });
-        send(res, { status: 500, body: { error: "internal", message: "internal error" } });
+        answer({ status: 500, body: { error: "internal", message: "internal error" } });
       });
   });
 };

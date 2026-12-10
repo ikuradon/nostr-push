@@ -60,9 +60,10 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
   REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
-  cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth and
-  counters. Rate limits key IPv6 clients by /64; `TRUST_PROXY=1` takes the last
-  `X-Forwarded-For` hop.
+  cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
+  requests by route, method and status, and counters. Rate limits
+  (`RATE_LIMIT_PER_MINUTE`, default 600 per client) key IPv6 clients by /64; `TRUST_PROXY=1`
+  takes the last `X-Forwarded-For` hop. See **Running a public gateway** below.
 - **Logs** carry only whitelisted fields: no event content, previews, payloads, tokens or
   endpoints; pubkeys as salted hashes (`LOG_SALT` is required).
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
@@ -148,6 +149,55 @@ gateway should dial, e.g. `{"wss://relay.example.com/":"ws://relay-internal:7777
 The integration tests run against an in-process relay (`test/support/relay.ts`) that
 implements NIP-01, NIP-42 and such an allowlist, because a patched strfry image is not
 available in CI.
+
+## Running a public gateway
+
+- **Capacity.** `MAX_SUBSCRIPTIONS_TOTAL` and `MAX_PUBKEYS_TOTAL` cap the stored
+  subscriptions and their distinct pubkeys gateway-wide (0, the default: no cap). Every status
+  counts (a `gone` subscription can be revived without a new row). A create past a cap gets
+  `503 capacity` with `Retry-After: 3600`, logged with the count only. It is not `429 limit`,
+  which tells a client that its own account is full and to delete stale subscriptions; clients
+  treat a `503` as try later (the SDK: `retryLater`). Re-creating a
+  stored endpoint and reviving a `gone` subscription always pass, and a pubkey that already has a
+  subscription may add more up to `MAX_SUBSCRIPTIONS_PER_PUBKEY`. The caps are not advertised.
+- **Rate limit.** `RATE_LIMIT_PER_MINUTE` (default 600) per client address on every route (CORS
+  preflights, unknown routes and wrong methods are not counted);
+  over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
+  every client shares the proxy's address.
+- **HTTP metrics.** `nostr_push_http_requests_total{route,method,status}`: the route is the
+  registered pattern (`/v1/subscriptions/:id`, never an id; `unmatched` for none), so `429`s
+  from the rate limit and from limits show per route.
+- **Admin CLI** (`nostr-push-admin`, `dist/admin-main.js`; no HTTP admin surface): `stats`,
+  `list [--pubkey <hex>]` (one JSON line each, endpoint origin only) and `delete <id>...` or
+  `delete --pubkey <hex>`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
+  WAL, busy timeout): a deleted subscription answers `404` at once and is taken off the relays
+  at the next maintenance run (60 s). Deleting does not keep anyone out: a client re-creates a
+  missing subscription in the foreground (the SDK's `repair()`, or `upkeep.autoRepair`); use
+  `ACCESS=closed` for that.
+- **Docker.** `packages/gateway/Dockerfile`, built from the repository root:
+
+  ```sh
+  docker build -f packages/gateway/Dockerfile -t nostr-push-gateway .
+  docker run -d --env-file gateway.env -v nostr-push-data:/data -p 8080:8080 nostr-push-gateway
+  docker exec <container> node dist/admin-main.js stats
+  ```
+
+  Multi-stage (`pnpm deploy --legacy --prod` after building `@nostr-push/protocol`, whose
+  `dist` the deploy copies), runs as the image's `node` user with the application read-only,
+  and keeps the database in the `/data` volume (`DB_PATH=/data/gateway.sqlite`: an env file
+  made from `.env.example` must leave `DB_PATH` out). Nothing is
+  baked in: keys and `LOG_SALT` come from the environment at run time, and `.dockerignore`
+  keeps `.env` files and databases out of the build context. The health check calls `/healthz`.
+- **Backup.** `sqlite3 gateway.sqlite "VACUUM INTO '/backup/gateway-<date>.sqlite'"` from a
+  separate connection is safe on the live database (the image has no `sqlite3`; there, use
+  Node's: `docker exec <container> node -e 'new (require("node:sqlite").DatabaseSync)("/data/gateway.sqlite").exec("VACUUM INTO \x27/data/backup.sqlite\x27")'`): it reads one consistent snapshot in a
+  read transaction (WAL: the gateway keeps writing; the WAL only grows until the backup ends)
+  and writes a compact copy with no `-wal` file. Write to a new file on the same machine, then
+  check it (`PRAGMA integrity_check`) and sync it before moving it off the host. Restoring an
+  older copy repeats some notifications and loses later changes: see GUIDE §1.4 ("Restoring an
+  older copy"); restore with the gateway stopped, remove the old `-wal` and `-shm` files next
+  to the restored database, and in the image make the restored file writable by its `node`
+  user (uid 1000).
 
 ## Not in stage 1
 

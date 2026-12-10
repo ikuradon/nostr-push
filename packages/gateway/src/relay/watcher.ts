@@ -573,6 +573,11 @@ export class RelayWatcher {
     return this.#subs.has(subId);
   }
 
+  /** The subscriptions watched here. */
+  subscriptionIds(): string[] {
+    return [...this.#subs.keys()];
+  }
+
   #key(group: FilterGroup, conn: Role, subId: string): string {
     return `${group === "dm" ? "d" : "p"}${conn === "anon" ? "a" : "p"}:${subId}`;
   }

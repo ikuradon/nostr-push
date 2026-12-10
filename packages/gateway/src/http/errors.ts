@@ -1,15 +1,21 @@
 import type { ErrorCode } from "@nostr-push/protocol";
 
+/**
+ * Codes of this gateway beyond the NIP's table (clients branch on those, otherwise on the
+ * status): `capacity`, a gateway-wide cap (503, try later).
+ */
+export type GatewayErrorCode = ErrorCode | "capacity";
+
 /** An API error answered as `{"error": code, "message": text, ...extra}`. */
 export class ApiError extends Error {
   readonly status: number;
-  readonly code: ErrorCode;
+  readonly code: GatewayErrorCode;
   readonly extra: Record<string, unknown>;
   readonly retryAfter: number | undefined;
 
   constructor(
     status: number,
-    code: ErrorCode,
+    code: GatewayErrorCode,
     message: string,
     extra: Record<string, unknown> = {},
     retryAfter?: number,

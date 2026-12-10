@@ -1,4 +1,5 @@
 /** Admin CLI (`nostr-push-admin`): stats, list and delete on the gateway database. */
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -110,6 +111,12 @@ describe("admin CLI", () => {
       "--pubkey takes a 64-character hex pubkey",
     ]);
     expect(run(["--db"]).code).toBe(2);
+    const notDb = join(h.dir, "not-a-database.sqlite");
+    writeFileSync(notDb, "x".repeat(4096));
+    const bad = run(["stats"], notDb);
+    expect(bad.code).toBe(2);
+    expect(bad.err).toHaveLength(1);
+    expect(bad.err[0]).toMatch(/^cannot open .*not-a-database\.sqlite: /);
     const missing = run(["stats"], join(h.dir, "missing.sqlite"));
     expect(missing.code).toBe(2);
     expect(missing.err[0]).toMatch(/^no database at /);

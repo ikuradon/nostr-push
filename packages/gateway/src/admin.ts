@@ -14,8 +14,8 @@ export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
   delete <id>...              delete subscriptions by id
   delete --pubkey <hex>       delete every subscription of a pubkey
 The database is --db, else DB_PATH, else ./nostr-push.sqlite (as the gateway).
-A deleted subscription is gone for good, but a client may register again: the SDK re-creates a
-missing subscription when its user next opens the app. Use ACCESS=closed to keep someone out.`;
+A deleted subscription is gone for good, but a client may register again (the SDK re-creates a
+missing subscription on a repair in the foreground). Use ACCESS=closed to keep someone out.`;
 
 export interface AdminIo {
   out: (line: string) => void;
@@ -36,7 +36,7 @@ const entry = (s: SubscriptionRow) => ({
   last_delivery_at: s.last_delivery_at,
 });
 
-/** Runs one admin command; returns the exit code (0 ok, 1 not found, 2 usage or setup). */
+/** Runs one admin command; returns the exit code (0 ok, 1 not found, 2 usage, setup or database). */
 export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
   const args = [...argv];
   let db = io.env.DB_PATH ?? "nostr-push.sqlite";
@@ -82,7 +82,13 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
     io.err(`no database at ${db}`);
     return 2;
   }
-  const store = new Store(db);
+  let store: Store;
+  try {
+    store = new Store(db);
+  } catch (e) {
+    io.err(`cannot open ${db}: ${e instanceof Error ? e.message : String(e)}`);
+    return 2;
+  }
   try {
     if (command === "stats") {
       io.out(JSON.stringify({ ...store.totals(), by_status: store.countByStatus() }));
@@ -114,6 +120,9 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
       return 1;
     }
     return missing > 0 ? 1 : 0;
+  } catch (e) {
+    io.err(`database error: ${e instanceof Error ? e.message : String(e)}`);
+    return 2;
   } finally {
     store.close();
   }

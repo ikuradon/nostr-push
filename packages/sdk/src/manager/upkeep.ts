@@ -40,7 +40,6 @@ import {
   managedOf,
   needsMove,
   otherKey,
-  withFrom,
 } from "./state.ts";
 import type { ManagedSettings, PushManagerLike } from "./types.ts";
 
@@ -281,7 +280,8 @@ const recreate = async (
       a.applied?.categories ??
       gw.info.categories,
     dm: a.desired?.dm ?? false,
-    ...withFrom(a.desired?.from),
+    // A chosen filter, also "all" (`{}`), wins over the record's carried one.
+    ...(a.desired?.from ? { from: a.desired.from } : {}),
   };
   // Applied `dm` counts only for the gateway it was applied at (the device gateway).
   const heldDm = a.applied?.dm === true && s.device.gateway === gw.origin;

@@ -66,13 +66,42 @@ describe("setFrom", () => {
     expect(t.push.state.desired?.from).toBeUndefined();
   });
 
-  it("a single value applies to every public category", async () => {
+  it("a single value applies to every advertised public category (others are refused by the gateway)", async () => {
     const t = await on();
     expect((await t.push.setFrom("follows")).ok).toBe(true);
-    const from = t.push.state.applied?.from ?? {};
-    expect(from.reply).toBe("follows");
-    expect(from.zap).toBe("follows");
-    expect(Object.values(from).every((v) => v === "follows")).toBe(true);
+    const sent = (t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences.from as object;
+    const advertised = t.gateway.meta.preferences.categories.filter((c) => c !== "dm");
+    expect(Object.keys(sent).sort()).toEqual([...advertised].sort());
+    expect(t.push.state.applied?.from?.zap).toBeUndefined();
+    expect(t.push.state.applied?.from?.reply).toBe("follows");
+    const u = await ready();
+    expect((await u.push.enable({ categories: ["reply"], from: "follows" })).ok).toBe(true);
+    const created = (u.gateway.bodies("POST", CREATE).at(-1) as Prefs).preferences.from as object;
+    expect(Object.keys(created).sort()).toEqual([...advertised].sort());
+  });
+
+  it("a string from set by another client survives refresh and a re-create (advertised keys only)", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.from = "follows";
+    expect((await t.push.refresh()).ok).toBe(true);
+    t.gateway.subs.clear();
+    expect((await t.push.repair()).ok).toBe(true);
+    expect(t.push.state.applied?.from?.reply).toBe("follows");
+  });
+
+  it("a pending all stays pending across refresh and wins over the carried filter in a re-create", async () => {
+    const t = await on();
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(true);
+    t.gateway.failNext({ status: 500 }, { method: "PATCH" });
+    expect((await t.push.setFrom("all")).ok).toBe(false);
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.attention).toBe("pending");
+    expect(t.push.state.desired?.from).toBeUndefined();
+    t.gateway.subs.clear();
+    expect((await t.push.repair()).ok).toBe(true);
+    const created = t.gateway.bodies("POST", CREATE).at(-1) as Prefs;
+    expect(created.preferences.from).toBe("all");
+    expect(t.push.state.applied?.from).toBeUndefined();
   });
 
   it("the same filter again sends no PATCH", async () => {

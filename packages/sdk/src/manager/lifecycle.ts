@@ -176,7 +176,8 @@ export const adoptCreate = async (
         desired: {
           categories: explicit.includes("categories") ? wanted.categories : now.categories,
           dm: explicit.includes("dm") ? wanted.dm : now.dm,
-          ...withFrom(explicit.includes("from") ? wanted.from : now.from),
+          // A pending choice stays as chosen, `{}` ("all") included.
+          ...(explicit.includes("from") ? { from: wanted.from ?? {} } : withFrom(now.from)),
         },
         pending: { kind: "edit", fields: [...explicit] },
       };
@@ -738,7 +739,10 @@ export const refresh = async (ctx: Ctx, interactive: boolean): Promise<Outcome<P
             ? cur.desired.categories
             : gateway.categories,
         dm: keep.has("dm") && cur.desired ? cur.desired.dm : gateway.dm,
-        ...withFrom(keep.has("from") && cur.desired ? cur.desired.from : gateway.from),
+        // A pending choice stays as chosen, `{}` ("all") included.
+        ...(keep.has("from") && cur.desired
+          ? { from: cur.desired.from ?? {} }
+          : withFrom(gateway.from)),
       };
       return {
         ...cur,

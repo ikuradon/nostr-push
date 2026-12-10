@@ -100,7 +100,8 @@ export const wireOf = (
   if (desired.from) {
     from = {};
     for (const [c, v] of Object.entries(desired.from) as [PublicCategory, string][]) {
-      if (gw.info.fromValues.includes(v)) {
+      // Only advertised categories and values: the gateway refuses others (`400 preference`).
+      if (gw.info.categories.includes(c) && gw.info.fromValues.includes(v)) {
         from[c] = v as FromValue;
       }
     }

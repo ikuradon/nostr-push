@@ -4,6 +4,7 @@
  */
 import {
   type CreateBody,
+  checkPreferences,
   fillPreferences,
   fillRelays,
   type GatewayMetadata,
@@ -193,13 +194,7 @@ export class FakeGateway {
     if (lists === undefined) {
       return true;
     }
-    if (
-      !Array.isArray(lists) ||
-      lists.some(
-        (e: NostrEvent) =>
-          !LIST_KINDS.includes(e?.kind) || e.pubkey !== sub.pubkey || !verifyEvent(e),
-      )
-    ) {
+    if (!listsOk(sub.pubkey, lists)) {
       return false;
     }
     sub.lists ??= new Map();
@@ -386,6 +381,10 @@ export class FakeGateway {
         if (parsed.generation !== sub.settings.generation + 1) {
           return this.#json(409, { error: "generation", generation: sub.settings.generation });
         }
+        const refused = this.#prefsProblem(parsed);
+        if (refused) {
+          return refused;
+        }
         if (!this.#putLists(sub, parsed.lists)) {
           return this.#json(400, { error: "bad_request" });
         }
@@ -453,10 +452,24 @@ export class FakeGateway {
     }
   }
 
+  /** The gateway's check of advertised vocabulary and limits (`400`, or `422 relay`). */
+  #prefsProblem(b: Pick<CreateBody, "preferences" | "relays">): Response | undefined {
+    const p = checkPreferences(b.preferences, b.relays, this.meta.preferences, this.meta.limits);
+    return p && this.#json(p.error === "relay" ? 422 : 400, { error: p.error, message: p.message });
+  }
+
   #create(pubkey: string, b: CreateBody): Response {
+    const refused = this.#prefsProblem(b);
+    if (refused) {
+      return refused;
+    }
     const existing = [...this.subs.values()].find(
       (s) => s.pubkey === pubkey && s.endpoint === b.endpoint,
     );
+    // Checked first, as the gateway does (also for a re-create, which then ignores them).
+    if (b.lists !== undefined && !listsOk(pubkey, b.lists)) {
+      return this.#json(400, { error: "bad_request" });
+    }
     if (existing) {
       // A re-create changes only keys and VAPID key: `lists` in the body are ignored.
       existing.token = randomId(256);
@@ -496,6 +509,13 @@ export class FakeGateway {
     return this.#json(201, { ...settings, token });
   }
 }
+
+/** The gateway's check of `lists`: list kinds, by the subscriber, validly signed. */
+const listsOk = (pubkey: string, lists: unknown): boolean =>
+  Array.isArray(lists) &&
+  lists.every(
+    (e: NostrEvent) => LIST_KINDS.includes(e?.kind) && e.pubkey === pubkey && verifyEvent(e),
+  );
 
 export interface FakeGatewayOptions {
   /** Default `https://push.example.com`. */

@@ -418,5 +418,21 @@ describe("FakeGateway lists", () => {
     const again = await c.create({ subscription: subscription("r"), lists: [list(sk, 3, 5)] });
     expect(again.created).toBe(false);
     expect(gateway.lists(settings.id)).toEqual([]);
+    // Checked before the re-create is found, as the gateway does.
+    await expect(
+      c.create({ subscription: subscription("r"), lists: [list(TEST_SECRET_KEYS.bob, 3, 5)] }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("checks preferences against the metadata like the gateway (400 preference)", async () => {
+    const gateway = new FakeGateway();
+    const c = client(gateway, fakeSigner({ secretKey: TEST_SECRET_KEYS.alice }));
+    await expect(
+      c.create({ subscription: subscription("p"), preferences: { from: { zap: "follows" } } }),
+    ).rejects.toMatchObject({ status: 400, code: "preference" });
+    const { settings } = await c.create({ subscription: subscription("p") });
+    await expect(
+      c.change(settings.id, { preferences: { categories: ["zap"] } }, 2),
+    ).rejects.toMatchObject({ status: 400, code: "preference" });
   });
 });

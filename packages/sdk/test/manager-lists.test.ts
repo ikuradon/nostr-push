@@ -226,7 +226,8 @@ describe("updateLists: what is sent", () => {
       } = a.applied as NonNullable<AccountState["applied"]>;
       return { ...a, applied };
     });
-    await t.push.refresh();
+    await t.push.start();
+    expect(t.push.state.lists).toEqual({ held: [], missing: [10000], last: null });
     const mute = list(10000, 5);
     expect((await t.push.updateLists([mute])).ok).toBe(true);
     expect(await t.push.updateLists([mute])).toEqual({ ok: true, value: null });

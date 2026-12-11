@@ -200,19 +200,26 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 
 ### Sender filter
 
-- `setFrom(from)` sets who may notify: `"all"` (anyone not muted), `"follows"` (only accounts
-  in the user's follow list), `"none"` (nobody), as one value for every public category or per
-  category (`{ reaction: "follows" }`; a category left out uses `"all"`). `dm` takes none.
-  Anything else throws `TypeError`. A value not in `state.gateway.fromValues` is `refused`
+- `setFrom(from)` sets who may notify: `"all"` (anyone not muted) or `"follows"` (only accounts
+  in the user's follow list), as one value for every public category or per category
+  (`{ reaction: "follows" }`; a category left out uses `"all"`, so each call replaces the whole
+  filter). `dm` takes none. Anything else throws `TypeError`, also `"none"`: a category is
+  turned off with `setCategories`, never with a sender filter. A value not in
+  `state.gateway.fromValues` (`"all"` and `"follows"` where the gateway offers them) is `refused`
   with detail `notOffered` (also `enable({ from })` while already on). On a new create,
   `enable` drops such values instead (that category uses `"all"`). Only categories the gateway
   advertises are sent.
+- **In a UI**, show each category once: its checkbox (`setCategories`) and, while it is checked,
+  two choices, "Everyone" (`"all"`) and "People I follow" (`"follows"`), offering only those in
+  `state.gateway.fromValues`. Never offer a "nobody" choice next to the checkbox: unchecking is
+  that. DM has the checkbox only (with its consent).
 - It is an edit like `setCategories`: sent with a PATCH that keeps the other preferences,
   `pending` until the gateway accepted it, stored locally while off (`value: null`) and sent by
   `enable`, which also takes `from`. `desired.from` and `applied.from` list the categories with a
   filter other than `"all"` (absent: `"all"` everywhere); a filter set by another client is read
   into that form by `refresh()` (state stored by an SDK before `setFrom` shows no filter until a
-  `refresh()` or an edit reads the gateway's settings).
+  `refresh()` or an edit reads the gateway's settings). A `"none"` an older gateway or an earlier
+  SDK holds reads as the category off: it is left out of `categories` (see MIGRATION).
 - `"follows"` matches nobody until the gateway holds the user's follow list (`kind:3`):
   pass it to `updateLists` (`state.lists.missing` shows `3` until then).
 

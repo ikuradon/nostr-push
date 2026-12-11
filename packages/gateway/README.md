@@ -20,7 +20,8 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Storage** (`src/db.ts`): SQLite via `node:sqlite` (no native addon). Subscriptions, token
   hashes, endpoint revisions, lists (newest per kind), checkpoints, seen ids, the push queue,
   storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
-  (`PRAGMA user_version`; see `#migrate`).
+  (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
+  (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
   for mixed-ACL kinds) and one **anonymous** connection for public kinds. The privileged

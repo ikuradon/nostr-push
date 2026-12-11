@@ -40,7 +40,7 @@ The gateway serves `GET <origin>/.well-known/nostr-push.json` (`application/json
   "limits": {"max_subscriptions_per_pubkey": 10, "max_expiry_seconds": 2592000, "max_extra_relays": 5, "max_payload_bytes": 2400,
              "max_mute_entries": 2000, "max_suppress_ids": 50, "max_body_bytes": 524288},
   "preferences": {"categories": ["dm", "reply", "mention", "repost", "reaction"],
-                  "from": ["all", "follows", "none"], "mutes": ["pubkeys"], "private_mutes": false},
+                  "from": ["all", "follows"], "mutes": ["pubkeys"], "private_mutes": false},
   "features": [], "contact": "mailto:admin@example.com"
 }
 ```
@@ -168,7 +168,7 @@ Events authored by the user never notify. Candidate events are addressed to the 
 
 Gateways classify `reply` versus `mention` with a deterministic rule of their own; results can differ between gateways. Gateways MUST NOT invent category names without listing them in `preferences.categories` (the payload value `test` is exempt).
 
-**Sender filter** `from`: one value for all categories, or a map from category to value (absent categories use `all`). Values: `all` (anyone not muted), `follows` (in the user's latest verified `kind:3`; none if the gateway has no `kind:3`), `none` (category off). `followers` is reserved. **`dm` takes no sender filter**: it is all or none, by including it in `categories` or not, because gift wraps hide the sender. Clients MUST obtain explicit consent before enabling `dm`, saying that DM notifications are generic, that the gateway receives the user's gift wraps (encrypted) and learns who receives DMs and when, and that the user's own sent DMs (self-addressed copies) can alert their other devices that are not suppressed.
+**Sender filter** `from`: one value for all categories, or a map from category to value (absent categories use `all`). Values: `all` (anyone not muted), `follows` (in the user's latest verified `kind:3`; none if the gateway has no `kind:3`). `followers` is reserved. A category is turned off by leaving it out of `categories`, not with a sender filter. **`dm` takes no sender filter**: it is all or none, by including it in `categories` or not, because gift wraps hide the sender. Clients MUST obtain explicit consent before enabling `dm`, saying that DM notifications are generic, that the gateway receives the user's gift wraps (encrypted) and learns who receives DMs and when, and that the user's own sent DMs (self-addressed copies) can alert their other devices that are not suppressed.
 
 **Mutes**: a notification is suppressed if the sender matches `mutes.pubkeys`, the public content matches `mutes.words` (NFKC, case-folded substring), or the root or own id matches `mutes.threads`. Only mute types listed in `preferences.mutes` apply. With `public_mute_list: true` the gateway also applies the matching public tags of the user's latest `kind:10000` (`p`, `word`, `e`, `t`), again only for advertised types. `private_mutes` (if advertised) is a NIP-44 payload to the gateway `pubkey` holding a JSON array of `kind:10000` tags; clients MUST warn that the operator learns them.
 

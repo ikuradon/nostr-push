@@ -36,6 +36,7 @@ import * as life from "./lifecycle.ts";
 import { checkLists, type Kept, keep as keepLists, listsState, sendKept } from "./lists.ts";
 import { withLock } from "./lock.ts";
 import { resolvePlatform, withTimeout } from "./platform.ts";
+import * as pm from "./private-mutes.ts";
 import {
   advertisedOnly,
   gatewayInUse,
@@ -196,6 +197,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   #upkeepRun: Promise<string[]> | undefined;
   /** Lists the app gave in this page (design 259 §6), and ids the gateway found too large. */
   readonly #kept: Kept = new Map();
+  readonly privateLists = new Map<string, string>();
   readonly #tooLarge = new Set<string>();
   /** One list upload at a time per account. */
   readonly #listRuns = new Map<string, Promise<unknown>>();
@@ -376,6 +378,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
           if (a.desired) {
             a.desired.dm = false;
           }
+          changed = s;
+        }
+        // A gateway with private mutes off may drop them meanwhile: send again once back (B1).
+        if (a.privateMutes?.sent && !gw.info.privateMutes) {
+          delete a.privateMutes.sent;
           changed = s;
         }
       }
@@ -600,6 +607,12 @@ export class Manager implements NostrPush, Ctx, TapCtx {
               ? "pending"
               : null;
     }
+    const on = status === "on" && a !== undefined;
+    const privateMutes = on ? pm.privateMutesState(a, this.#gw) : null;
+    // A kind 10000 with encrypted content whose private entries the gateway does not apply.
+    const encrypted =
+      !!this.#kept.get(account as string)?.get(10000)?.content &&
+      !(privateMutes?.on && !privateMutes.stale);
     return {
       support: this.platform.support(),
       permission,
@@ -618,7 +631,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       busy: this.#busy.at(-1) ?? null,
       lastOutcome: this.#lastOutcome,
       otherAccounts: otherAccountsOf(this.#records, s?.device.api ?? this.#gw?.api, account),
-      lists: status === "on" && a ? listsState(a, this.#gw) : null,
+      lists: on ? listsState(a, this.#gw, encrypted) : null,
+      privateMutes: on ? privateMutes : null,
     };
   }
 
@@ -1236,6 +1250,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       if (typeof account !== "string") {
         return fail("noAccount");
       }
+      this.privateLists.delete(account);
       return life.disable(this, account);
     });
   }
@@ -1307,6 +1322,23 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return run;
   }
 
+  setPrivateMutes(
+    tags: string[][] | null,
+    ack?: { operatorReads: true },
+  ): Promise<Outcome<PushSettings | null>> {
+    this.#alive();
+    const json = tags === null ? null : pm.privateList(tags);
+    if (ack !== undefined && (ack as { operatorReads?: unknown })?.operatorReads !== true) {
+      throw new TypeError("ack is { operatorReads: true }");
+    }
+    return this.#op(
+      "setPrivateMutes",
+      "update",
+      () => pm.setPrivateMutes(this, json, ack !== undefined),
+      true,
+    );
+  }
+
   refresh(opts: { interactive?: boolean } = {}): Promise<Outcome<PushSettings>> {
     this.#alive();
     return this.#op("refresh", "refresh", () => life.refresh(this, opts.interactive ?? true), true);
@@ -1314,7 +1346,22 @@ export class Manager implements NostrPush, Ctx, TapCtx {
 
   repair(): Promise<Outcome> {
     this.#alive();
-    return this.#op("repair", "repair", () => keep.repair(this, { allowSubscribe: true }), true);
+    return this.#op(
+      "repair",
+      "repair",
+      async () => {
+        const out = await keep.repair(this, { allowSubscribe: true });
+        const account = this.#account as string;
+        // Then a clear or the private mute list the gateway lacks (design 263 §5.3).
+        const synced = out.ok
+          ? await this.lock(async () =>
+              pm.syncPrivateMutes(this, account, epochOf(await this.read(), account)),
+            )
+          : out;
+        return synced.ok ? out : synced;
+      },
+      true,
+    );
   }
 
   sendTest(): Promise<Outcome> {
@@ -1369,13 +1416,13 @@ type Complete<S extends string> =
     ? S
     : never;
 type MethodNames =
-  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setFrom setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose";
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setFrom setDm createDmConsent updateLists setPrivateMutes refresh repair sendTest on onNotificationClick withClient dispose";
 /**
  * The methods of `NostrPush` the facade forwards (`state`, `getSnapshot`, `subscribe` aside);
  * typecheck fails when one is missing or unknown.
  */
 const METHODS = (
-  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setFrom setDm createDmConsent updateLists refresh repair sendTest on onNotificationClick withClient dispose" satisfies Complete<MethodNames>
+  "setAccount setGateway clearGateway start handleMessage handleColdTap enable disable setCategories setFrom setDm createDmConsent updateLists setPrivateMutes refresh repair sendTest on onNotificationClick withClient dispose" satisfies Complete<MethodNames>
 ).split(" ");
 
 /** What `createNostrPush` returns: the `NostrPush` API only (the manager's internals stay unreachable). */

@@ -45,6 +45,8 @@ export interface GatewayInfo {
   /** Whether the gateway offers `dm`. */
   dmOffered: boolean;
   fromValues: string[];
+  /** Whether the gateway takes private mutes (`setPrivateMutes`). */
+  privateMutes: boolean;
   /**
    * Attached relays whose NIP-11 back-link was confirmed (`push_gateway` has this origin and the
    * gateway lists the relay). Empty until the check finished; failures mean not confirmed.
@@ -100,6 +102,26 @@ export interface ListsState {
   missing: number[];
   /** The last upload for this subscription (any tab); `null`: none yet. */
   last: ListUpload | null;
+  /**
+   * The kind 10000 given in this page has private (encrypted) entries the gateway does not
+   * apply: private mutes are not on, or the gateway lacks the current list (`stale`).
+   */
+  encryptedMutes: boolean;
+}
+
+/** The active account's private mutes (`state.privateMutes`, design 263 §5.2). */
+export interface PrivateMutesState {
+  /** Opted in at the device gateway. */
+  on: boolean;
+  /** The gateway holds a private mute list for this subscription (last read). */
+  held: boolean;
+  /**
+   * On, but the gateway lacks the current list (not sent yet, failed, the gateway's key
+   * changed or it had the feature off). `setPrivateMutes` with the list sends it.
+   */
+  stale: boolean;
+  /** Off, but a clear has not reached the gateway yet: it may still apply the old list. */
+  clearing: boolean;
 }
 
 export interface PushState {
@@ -139,6 +161,8 @@ export interface PushState {
   otherAccounts: string[];
   /** The active account's lists at the gateway; `null` unless `status` is `on`. */
   lists: ListsState | null;
+  /** The active account's private mutes; `null` unless `status` is `on`. */
+  privateMutes: PrivateMutesState | null;
 }
 
 export interface EnableInput {
@@ -415,6 +439,18 @@ export interface NostrPush {
    * that needs them. `value: null`: nothing had to be sent. Sets no `busy` and no `lastOutcome`.
    */
   updateLists(lists: NostrEvent[]): Promise<Outcome<ListUpload | null>>;
+  /**
+   * Private mutes of the active account at the device gateway (design 263): `tags` is the
+   * decrypted content of the user's kind 10000; only valid `p` tags are sent, encrypted to the
+   * gateway with the signer's `nip44.encrypt`. `ack` turns the feature on (after the app showed
+   * `PRIVATE_MUTES_STATEMENTS` and the user agreed); without it the list is only updated when on
+   * already (else `refused` / `notOptedIn`). The same list again sends nothing. `null` turns it
+   * off and clears it at the gateway. While off (push), stored and sent by `enable`.
+   */
+  setPrivateMutes(
+    tags: string[][] | null,
+    ack?: { operatorReads: true },
+  ): Promise<Outcome<PushSettings | null>>;
   /** Read the gateway's settings; `interactive: false` only with a `silent` signer. */
   refresh(opts?: { interactive?: boolean }): Promise<Outcome<PushSettings>>;
   /** Foreground upkeep with the signer. */

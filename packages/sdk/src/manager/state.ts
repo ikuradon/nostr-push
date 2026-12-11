@@ -37,6 +37,21 @@ export interface DeviceState {
 export type PendingKind = "edit" | "followUp";
 
 /**
+ * Private mutes of an account (design 263 §5.2). Never the list itself: a salted digest of the
+ * wanted list (`null`: empty), what the gateway confirmed (`sent`) and a clear not yet confirmed.
+ */
+export interface PrivateMutesRecord {
+  /** The gateway origin the user opted in for; absent: off. */
+  gateway?: string;
+  salt: string;
+  digest: string | null;
+  /** The subscription, gateway pubkey and digest the gateway last accepted. */
+  sent?: { sub: string; pubkey: string; digest: string | null };
+  /** A subscription whose clear (PATCH `null`) is not confirmed yet. */
+  clearing?: string;
+}
+
+/**
  * The user's choice as stored: `categories` is absent until the user (or an enable) chose
  * them, so an edit of `dm` alone never invents a category list.
  */
@@ -57,7 +72,12 @@ export interface AccountState {
    * Last known at the gateway; `lists` (what it holds) and `publicMuteList` come with every
    * `Settings` read and belong to `applied.id`.
    */
-  applied?: PushSettings & { relays?: Relays; publicMuteList?: boolean; lists?: StoredListRef[] };
+  applied?: PushSettings & {
+    relays?: Relays;
+    publicMuteList?: boolean;
+    lists?: StoredListRef[];
+    hasPrivateMutes?: boolean;
+  };
   /**
    * The last list upload attempt for the subscription `sub`, and what the gateway holds after it
    * while `applied` belongs to another subscription (`held`; a Settings read replaces it).
@@ -66,6 +86,7 @@ export interface AccountState {
   pending?: { kind: PendingKind; fields: (keyof ManagedSettings)[] };
   /** The device gateway the user consented to DM notifications for. */
   dmConsent?: { gateway: string };
+  privateMutes?: PrivateMutesRecord;
   attention?: "repair" | "pending" | "permission";
   updatedAt: number;
 }
@@ -160,6 +181,7 @@ const account = (v: unknown): AccountState | undefined => {
       expiresAt: typeof ap.expiresAt === "number" ? ap.expiresAt : 0,
       ...(isObject(ap.relays) ? { relays: ap.relays as unknown as Relays } : {}),
       ...(typeof ap.publicMuteList === "boolean" ? { publicMuteList: ap.publicMuteList } : {}),
+      ...(typeof ap.hasPrivateMutes === "boolean" ? { hasPrivateMutes: ap.hasPrivateMutes } : {}),
       ...(Array.isArray(ap.lists)
         ? { lists: ap.lists.filter((r) => isObject(r) && str(r.id)) as StoredListRef[] }
         : {}),
@@ -176,6 +198,10 @@ const account = (v: unknown): AccountState | undefined => {
   // Written only by the manager; shown as stored (a copy).
   if (isObject(v.lists) && str(v.lists.sub) && isObject(v.lists.last)) {
     a.lists = structuredClone(v.lists) as NonNullable<AccountState["lists"]>;
+  }
+  // Written only by the manager; shown as stored (a copy).
+  if (isObject(v.privateMutes) && str(v.privateMutes.salt)) {
+    a.privateMutes = structuredClone(v.privateMutes) as unknown as PrivateMutesRecord;
   }
   if (isObject(v.dmConsent) && str(v.dmConsent.gateway)) {
     a.dmConsent = { gateway: v.dmConsent.gateway as string };

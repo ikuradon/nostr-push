@@ -86,13 +86,13 @@ describe("bundle size", () => {
     }
   };
 
-  it("enforces the owner's caps over l1-minimal (design §17; manager raised for design 259)", () => {
+  it("enforces the owner's caps over l1-minimal (design §17; manager raised for designs 259 and 263)", () => {
     expect(realBudgets().caps).toEqual({
-      manager: { over: "l1-minimal", kib: 16.4 },
+      manager: { over: "l1-minimal", kib: 17.7 },
       "manager-core": { over: "l1-minimal", kib: 12 },
     });
     const result = run();
-    expect(result.stdout).toMatch(/^manager\s+\d+\s+16793$/m);
+    expect(result.stdout).toMatch(/^manager\s+\d+\s+18124$/m);
     expect(result.stdout).toMatch(/^manager-core\s+\d+\s+12288$/m);
   });
 

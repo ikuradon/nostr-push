@@ -49,12 +49,17 @@ export const neededKinds = (a: AccountState, gw: LoadedGateway | undefined): num
 };
 
 /** `state.lists` of an enabled account. */
-export const listsState = (a: AccountState, gw: LoadedGateway | undefined): ListsState => {
+export const listsState = (
+  a: AccountState,
+  gw: LoadedGateway | undefined,
+  encryptedMutes: boolean,
+): ListsState => {
   const held = heldOf(a);
   return {
     held: held.map((r) => ({ kind: r.kind, id: r.id, createdAt: r.created_at })),
     missing: neededKinds(a, gw).filter((k) => !held.some((r) => r.kind === k)),
     last: a.lists && a.lists.sub === a.sub ? a.lists.last : null,
+    encryptedMutes,
   };
 };
 

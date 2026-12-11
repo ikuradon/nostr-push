@@ -181,6 +181,9 @@ export const OUTCOME_DETAILS = [
   "invalidGateway",
   "notAGateway",
   "notOffered",
+  "notOptedIn",
+  "tooLarge",
+  "noNip44",
   // signer
   "readOnlySigner",
   "notSilent",

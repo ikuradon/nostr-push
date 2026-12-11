@@ -13,8 +13,11 @@ import type { DmConsent } from "./consent.ts";
 /** A category other than `dm` (DM is changed only with a consent token). */
 export type PublicCategory = Exclude<Category, "dm">;
 
-/** A sender filter value: anyone not muted, only accounts the user follows, nobody. */
-export type FromValue = "all" | "follows" | "none";
+/**
+ * A sender filter value: anyone not muted, or only accounts the user follows. A category is
+ * turned off by leaving it out of the categories, not with a sender filter.
+ */
+export type FromValue = "all" | "follows";
 /** The sender filter per public category; a category not in it uses `all`. */
 export type FromMap = Partial<Record<PublicCategory, FromValue>>;
 /** One value for every public category, or one per category (`dm` takes none). */
@@ -44,7 +47,8 @@ export interface GatewayInfo {
   categories: PublicCategory[];
   /** Whether the gateway offers `dm`. */
   dmOffered: boolean;
-  fromValues: string[];
+  /** Sender filter values the gateway offers and the SDK knows (`all`, `follows`). */
+  fromValues: FromValue[];
   /** Whether the gateway takes private mutes (`setPrivateMutes`). */
   privateMutes: boolean;
   /**

@@ -13,6 +13,7 @@ import {
   checkPreferences,
   createSchema,
   type Diagnostics,
+  dropLegacyOff,
   type Entry,
   endpointOrigin,
   fillPreferences,
@@ -430,7 +431,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       create_id: body.create_id ?? null,
       created_at: now,
       expires_at: grantExpiry(body.expires_at),
-      preferences: fillPreferences(body.preferences, meta.preferences),
+      preferences: dropLegacyOff(fillPreferences(body.preferences, meta.preferences)),
       relays: offeredRelays(fillRelays(body.relays), unsupported),
       private_mutes: privateMutes ?? null,
       token_hash: hashToken(token),
@@ -490,7 +491,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     const unsupported = body.relays ? unsupportedSources(body.relays, meta) : [];
     const fields: Partial<SubscriptionRow> = { generation: sub.generation + 1 };
     if (body.preferences) {
-      fields.preferences = fillPreferences(body.preferences, meta.preferences);
+      fields.preferences = dropLegacyOff(fillPreferences(body.preferences, meta.preferences));
     }
     if (body.relays) {
       fields.relays = offeredRelays(fillRelays(body.relays), unsupported);

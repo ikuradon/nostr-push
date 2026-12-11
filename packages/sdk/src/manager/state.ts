@@ -109,6 +109,10 @@ export const PUBLIC_CATEGORIES: readonly PublicCategory[] = Object.freeze(
 export const isPublicCategory = (c: unknown): c is PublicCategory =>
   (PUBLIC_CATEGORIES as readonly unknown[]).includes(c);
 
+/** The value a sender filter (one value or a map) gives category `c`. */
+const valueFor = (v: unknown, c: PublicCategory): unknown =>
+  typeof v === "string" ? v : isObject(v) ? v[c] : undefined;
+
 /**
  * A sender filter as the gateway or the store holds it, as the managed per-category map (`all`
  * and anything unknown omitted; a single value applies to every public category).
@@ -116,13 +120,19 @@ export const isPublicCategory = (c: unknown): c is PublicCategory =>
 export const fromMapOf = (v: unknown): FromMap => {
   const map: FromMap = {};
   for (const c of PUBLIC_CATEGORIES) {
-    const value = typeof v === "string" ? v : isObject(v) ? v[c] : undefined;
-    if (value === "follows" || value === "none") {
-      map[c] = value;
+    if (valueFor(v, c) === "follows") {
+      map[c] = "follows";
     }
   }
   return map;
 };
+
+/**
+ * Public categories a legacy `none` names in a sender filter: "category off" from before NIP-WP
+ * dropped the value, read as the category left out (an older gateway or SDK may hold it).
+ */
+const legacyOff = (v: unknown): PublicCategory[] =>
+  PUBLIC_CATEGORIES.filter((c) => valueFor(v, c) === "none");
 
 /** `from` checked as an app gives it (`SenderFilter`); anything else throws `TypeError`. */
 export const checkFrom = (from: unknown): FromMap => {
@@ -131,7 +141,7 @@ export const checkFrom = (from: unknown): FromMap => {
     values.some((v) => !(FROM_VALUES as readonly unknown[]).includes(v)) ||
     (isObject(from) && !Object.keys(from).every(isPublicCategory))
   ) {
-    throw new TypeError("from takes all, follows or none, per public category");
+    throw new TypeError("from takes all or follows, per public category");
   }
   return fromMapOf(from);
 };
@@ -142,11 +152,7 @@ export const withFrom = (from: FromMap | undefined): { from?: FromMap } =>
 
 const settings = (v: unknown): ManagedSettings | undefined =>
   isObject(v) && Array.isArray(v.categories)
-    ? {
-        categories: v.categories.filter(isPublicCategory),
-        dm: v.dm === true,
-        ...withFrom(fromMapOf(v.from)),
-      }
+    ? { ...managedOf({ categories: v.categories, from: v.from }), dm: v.dm === true }
     : undefined;
 
 const account = (v: unknown): AccountState | undefined => {
@@ -163,6 +169,7 @@ const account = (v: unknown): AccountState | undefined => {
   if (sub) {
     a.sub = sub;
   }
+  const off = isObject(v.desired) ? legacyOff(v.desired.from) : [];
   if (isObject(v.desired)) {
     const d = v.desired;
     a.desired = {
@@ -194,6 +201,19 @@ const account = (v: unknown): AccountState | undefined => {
         )
       : [];
     a.pending = { kind: v.pending.kind, fields };
+  }
+  // A stored legacy `none` keeps its meaning: those categories leave the wanted ones (taken
+  // from what the gateway holds, or every public one, when the user never chose them), and an
+  // edit not yet accepted sends the categories too.
+  if (a.desired && off.length > 0) {
+    a.desired.categories = (
+      a.desired.categories ??
+      a.applied?.categories ??
+      PUBLIC_CATEGORIES
+    ).filter((c) => !off.includes(c));
+    if (a.pending?.fields.includes("from") && !a.pending.fields.includes("categories")) {
+      a.pending.fields.push("categories");
+    }
   }
   // Written only by the manager; shown as stored (a copy).
   if (isObject(v.lists) && str(v.lists.sub) && isObject(v.lists.last)) {
@@ -301,15 +321,20 @@ export const needsMove = (r: RoutingRecord, endpoint: string, key: string): bool
 export const otherKey = (r: RoutingRecord, key: string): boolean =>
   keyOf(r) !== undefined && keyOf(r) !== key;
 
-/** Gateway preferences in the managed form. */
+/** Gateway preferences in the managed form (a legacy `none` reads as the category off). */
 export const managedOf = (prefs: {
-  categories: readonly string[];
+  categories: readonly unknown[];
   from?: unknown;
-}): ManagedSettings => ({
-  categories: prefs.categories.filter(isPublicCategory),
-  dm: prefs.categories.includes("dm"),
-  ...withFrom(fromMapOf(prefs.from)),
-});
+}): ManagedSettings => {
+  const off = legacyOff(prefs.from);
+  return {
+    categories: prefs.categories.filter(
+      (c): c is PublicCategory => isPublicCategory(c) && !off.includes(c),
+    ),
+    dm: prefs.categories.includes("dm"),
+    ...withFrom(fromMapOf(prefs.from)),
+  };
+};
 
 /**
  * Bootstrap (design §4): with no manager state yet, the device gateway is the stored selected

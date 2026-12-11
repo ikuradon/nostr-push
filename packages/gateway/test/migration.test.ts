@@ -168,16 +168,61 @@ describe("schema migrations", () => {
     expect(store.getCheckpoint("s2", relay, "public", "priv")).toBeUndefined();
     expect(store.getCheckpoint("s2", relay, "public", "priv-u")).toBe(1800);
     expect(store.getCheckpoint("s2", relay, "public", "priv-b")).toBe(100);
-    expect(SCHEMA_VERSION).toBe(3);
     expect(
       (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-    ).toBe(3);
+    ).toBe(SCHEMA_VERSION);
     // Verified coverage written from now on is kept.
     store.advanceCheckpoint("s1", relay, "public", "priv", 4000);
     store.close();
     const again = new Store(path);
     expect(again.getCheckpoint("s1", relay, "public", "priv")).toBe(4000);
     again.close();
+  });
+
+  it("schema 3 preferences lose the legacy from none: its categories are left out", () => {
+    const v3 = new Store(path);
+    const ins = v3.db.prepare(
+      `INSERT INTO subscriptions (id, pubkey, endpoint, push_host, p256dh, auth, vapid_key,
+         status, generation, created_at, expires_at, preferences, relays, token_hash)
+       VALUES (?, 'pk', ?, 'push.example.net', 'p', 'a', 'v', 'active', 3, 100, 9999, ?, '{}', 'h')`,
+    );
+    const prefs = (categories: string[], from: unknown) =>
+      JSON.stringify({ categories, from, mutes: {}, public_mute_list: true });
+    ins.run(
+      "map",
+      "https://push.example.net/1",
+      prefs(["dm", "reply", "reaction"], {
+        reaction: "none",
+        reply: "follows",
+        dm: "none",
+      }),
+    );
+    ins.run("one", "https://push.example.net/2", prefs(["dm", "reply", "mention"], "none"));
+    ins.run("plain", "https://push.example.net/3", prefs(["reply"], { reply: "follows" }));
+    ins.run("odd", "https://push.example.net/4", "{}");
+    v3.db.exec("PRAGMA user_version = 3");
+    v3.close();
+
+    const store = new Store(path);
+    const got = (id: string) => store.getSubscription(id);
+    expect(got("map")?.preferences).toEqual({
+      categories: ["dm", "reply"],
+      from: { reply: "follows" },
+      mutes: {},
+      public_mute_list: true,
+    });
+    expect(got("one")?.preferences).toMatchObject({ categories: ["dm"], from: "all" });
+    expect(got("plain")?.preferences).toMatchObject({
+      categories: ["reply"],
+      from: { reply: "follows" },
+    });
+    expect(got("odd")?.preferences).toEqual({});
+    // Same behaviour: the generation is not bumped.
+    expect(got("map")?.generation).toBe(3);
+    expect(
+      (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SCHEMA_VERSION);
+    store.close();
   });
 
   it("fills push_host for subscriptions written before it existed", () => {

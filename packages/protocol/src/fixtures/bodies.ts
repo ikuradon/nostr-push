@@ -39,7 +39,7 @@ export const sampleMetadata: GatewayMetadata = {
   },
   preferences: {
     categories: ["dm", "reply", "mention", "repost", "reaction"],
-    from: ["all", "follows", "none"],
+    from: ["all", "follows"],
     mutes: ["pubkeys"],
     private_mutes: false,
   },

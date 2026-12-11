@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { sampleMetadata } from "../src/fixtures/index.ts";
 import {
   checkPreferences,
+  dropLegacyOff,
   fillPreferences,
   fillRelays,
   fromFor,
@@ -63,6 +64,41 @@ describe("preference defaults", () => {
         limits,
       ),
     ).toBeUndefined();
+  });
+
+  it("accepts the legacy from none without advertising it and stores the category as off", () => {
+    // Older clients send it; the types no longer have it.
+    const none = "none" as never;
+    const stored = (p: Parameters<typeof fillPreferences>[0]) =>
+      dropLegacyOff(fillPreferences(p, adv));
+    expect(adv.from).toEqual(["all", "follows"]);
+    expect(checkPreferences({ from: none }, undefined, adv, limits)).toBeUndefined();
+    expect(checkPreferences({ from: { reaction: none } }, undefined, adv, limits)).toBeUndefined();
+    expect(checkPreferences({ from: { zap: none } }, undefined, adv, limits)?.error).toBe(
+      "preference",
+    );
+    expect(checkPreferences({ from: "nobody" as never }, undefined, adv, limits)?.error).toBe(
+      "preference",
+    );
+    expect(
+      stored({
+        categories: ["dm", "reply", "reaction"],
+        from: { reaction: none, reply: "follows" },
+      }),
+    ).toMatchObject({ categories: ["dm", "reply"], from: { reply: "follows" } });
+    // Defaults first, then the categories `none` names leave; `dm` takes no sender filter.
+    expect(stored({ from: { repost: none, dm: none } })).toMatchObject({
+      categories: ["reply", "mention", "reaction"],
+      from: {},
+    });
+    expect(stored({ categories: ["dm", "reply"], from: none })).toMatchObject({
+      categories: ["dm"],
+      from: "all",
+    });
+    // fillPreferences alone (clients) leaves it: only the gateway drops it.
+    expect(fillPreferences({ from: none }, adv).from).toBe("none");
+    const plain = stored({ from: { reply: "follows" } });
+    expect(dropLegacyOff(plain)).toBe(plain);
   });
 
   it("reports and strips unsupported sources", () => {

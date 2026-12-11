@@ -141,7 +141,6 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 22. **kind:4 and mutes.** `dm` takes no sender filter, but a pubkey mute (public mute list or
     `mutes.pubkeys`) still drops a legacy kind:4 DM, whose author is visible. Gift wraps
     (kind:1059) cannot be muted by sender because the sender is hidden.
-
 ## APNs bridge (`examples/apns-bridge`)
 
 23. **Unknown handle.** The NIP fixes `401`/`403` before forwarding and `410` for a revoked
@@ -246,3 +245,15 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     with private mutes unless `/metrics` needs a token (`METRICS_TOKEN`): its counters move with
     each delivery decision, so on a quiet gateway a public endpoint could show that one event
     was muted.
+
+## Sender filter (`packages/protocol`, `packages/gateway`)
+
+37. **Legacy `from: none`.** The NIP no longer has `none` (it meant "category off", the same as
+    leaving the category out of `categories`); a gateway MAY translate a sender filter from an
+    earlier draft before the `400 preference` check. For older clients the checker accepts
+    `none` without advertising it (`checkPreferences`), and the gateway stores what it meant
+    (`dropLegacyOff`: the category leaves `categories`, the entry leaves `from`), so the
+    Settings response already shows the category off. Schema 4 rewrites stored rows the same way
+    and keeps `generation`. This helps only clients that send `none` without checking metadata;
+    an earlier managed SDK stops sending it once it is not advertised. A transition reading, not
+    a wire value: clients never send it, and a gateway may drop it once no client does.

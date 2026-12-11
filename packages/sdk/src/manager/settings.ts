@@ -2,6 +2,8 @@
 import {
   type Category,
   canonicalBase64url,
+  dropLegacyOff,
+  FROM_VALUES,
   type GatewayMetadata,
   type Settings,
 } from "@nostr-push/protocol";
@@ -38,7 +40,9 @@ export const gatewayInfo = (origin: string, meta: GatewayMetadata): GatewayInfo 
   access: meta.access,
   categories: meta.preferences.categories.filter(isPublicCategory),
   dmOffered: meta.preferences.categories.includes("dm"),
-  fromValues: [...meta.preferences.from],
+  fromValues: meta.preferences.from.filter((v): v is FromValue =>
+    (FROM_VALUES as readonly string[]).includes(v),
+  ),
   privateMutes: meta.preferences.private_mutes === true,
   attachedRelays: [],
 });
@@ -117,7 +121,7 @@ export const wireOf = (
     from = {};
     for (const [c, v] of Object.entries(desired.from) as [PublicCategory, string][]) {
       // Only advertised categories and values: the gateway refuses others (`400 preference`).
-      if (gw.info.categories.includes(c) && gw.info.fromValues.includes(v)) {
+      if (gw.info.categories.includes(c) && gw.info.fromValues.includes(v as FromValue)) {
         from[c] = v as FromValue;
       }
     }
@@ -142,16 +146,19 @@ export const preferencesChange = (
   wire: Wire,
 ): { preferences: Settings["preferences"] } | undefined => {
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  // A legacy `none` an older gateway holds is read and sent back as what it meant (the
+  // category left out), so turning that category on is a change and `none` is never sent.
+  const prefs = dropLegacyOff(current.preferences);
   const from = wire.from;
   if (
-    same([...current.preferences.categories].sort(), [...wire.categories].sort()) &&
-    (!from || same(fromMapOf(current.preferences.from), from))
+    same([...prefs.categories].sort(), [...wire.categories].sort()) &&
+    (!from || same(fromMapOf(prefs.from), from))
   ) {
     return undefined;
   }
   return {
     preferences: {
-      ...current.preferences,
+      ...prefs,
       categories: [...wire.categories],
       ...(from ? { from: Object.keys(from).length > 0 ? from : "all" } : {}),
     },

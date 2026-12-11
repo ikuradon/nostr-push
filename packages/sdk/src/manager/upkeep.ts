@@ -2,7 +2,12 @@
  * Prompt-free upkeep (`start`, triggers) and its foreground counterpart `repair` (design §5.1,
  * §5.4). Upkeep never signs, never prompts and never re-creates.
  */
-import type { Preferences, PreferencesInput, Settings } from "@nostr-push/protocol";
+import {
+  dropLegacyOff,
+  type Preferences,
+  type PreferencesInput,
+  type Settings,
+} from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { NostrPushClient, PushSubscriptionJson } from "../client.ts";
@@ -270,8 +275,10 @@ const recreate = async (
   s: ManagerState,
   a: AccountState,
   subscription: PushSubscriptionJson,
-  carry: Preferences | undefined,
+  stored: Preferences | undefined,
 ): Promise<{ settings: Settings; desired: ManagedSettings; pending?: AccountState["pending"] }> => {
+  // A legacy `none` the record remembers is carried as what it meant (the category left out).
+  const carry = stored && dropLegacyOff(stored);
   const consent = consentFor(a, gw.origin);
   const wanted: ManagedSettings = {
     categories:

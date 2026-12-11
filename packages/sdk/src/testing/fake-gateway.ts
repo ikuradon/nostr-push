@@ -5,6 +5,7 @@
 import {
   type CreateBody,
   checkPreferences,
+  dropLegacyOff,
   fillPreferences,
   fillRelays,
   type GatewayMetadata,
@@ -471,7 +472,9 @@ export class FakeGateway {
           sub.settings.has_private_mutes = sub.privateMutes !== undefined;
         }
         if (parsed.preferences) {
-          sub.settings.preferences = fillPreferences(parsed.preferences, this.meta.preferences);
+          sub.settings.preferences = dropLegacyOff(
+            fillPreferences(parsed.preferences, this.meta.preferences),
+          );
         }
         if (parsed.label !== undefined) {
           sub.settings.label = parsed.label;
@@ -579,7 +582,7 @@ export class FakeGateway {
       expires_at: this.now + 2592000,
       vapid_public_key: b.vapid_public_key,
       endpoint_origin: new URL(b.endpoint).origin,
-      preferences: fillPreferences(b.preferences, this.meta.preferences),
+      preferences: dropLegacyOff(fillPreferences(b.preferences, this.meta.preferences)),
       relays: offeredRelays(fillRelays(b.relays), unsupported),
       callbacks: {},
       unsupported,

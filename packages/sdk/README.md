@@ -95,7 +95,13 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
 - `lists` (while `on`): what the gateway holds of the user's lists per kind (`held`: `kind`,
   `id`, `createdAt`), the kinds the preferences need that it does not hold (`missing`: `3`
   while a category uses `"follows"`, `10000` for public mutes), and the last upload (`last`:
-  `at`, `outcome`, `sent`); see [Lists](#lists).
+  `at`, `outcome`, `sent`), and `encryptedMutes`: the kept `kind:10000` has private
+  (encrypted) entries the push server does not apply; see [Lists](#lists).
+- `privateMutes` (while `on`, else `null`): `on` (opted in for the device gateway), `held` (the
+  gateway holds a list), `stale` (on, but the gateway lacks the current list: call
+  `setPrivateMutes` again, normally on the next `kind:10000` load), `clearing` (turned off,
+  but the gateway may still hold the old list until a clear succeeds); see
+  [Private mutes](#private-mutes).
 
 `subscribe(listener)` calls the listener at once and on every change and returns the
 unsubscribe (the Svelte store contract; React `useSyncExternalStore(push.subscribe,
@@ -111,7 +117,7 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 `openSettings`, `deleteStale`, `none`): the app owns the words.
 
 - `enable(input?)` (from a click), `disable()`, `setCategories`, `setFrom`, `setDm`, `refresh`,
-  `repair`, `sendTest`, `updateLists`.
+  `repair`, `sendTest`, `updateLists`, `setPrivateMutes`.
 - `setGateway(url, { verifyAccount })` is the "Load" button: `refused`/`gatewayInUse` while
   another gateway has live registrations (checked again right before it selects); it becomes
   `state.gateway` only when the whole call succeeds; the same origin again reloads its
@@ -212,6 +218,13 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 
 ### Lists
 
+**Private mutes.** By default the gateway applies only the public `p` tags of the user's
+`kind:10000`: accounts muted privately (in its encrypted `content`) still trigger
+notifications, and `state.lists.encryptedMutes` is `true` then ("Your mute list has private
+entries the push server does not apply"). Where the gateway offers it
+(`state.gateway.privateMutes`), the user can opt in: see [Private mutes](#private-mutes). The
+operator can then read those accounts.
+
 The gateway applies `"follows"` and public mutes from the user's signed lists, and it learns
 them only from clients. The SDK reads no relays for them: the app passes the lists it has (from
 its own relay subscription, which also sees changes made in other clients, and from what it
@@ -242,7 +255,40 @@ publishes) to `updateLists(events)`, whenever it gets them. How often is the app
   account not enabled here keeps them until it is.
 - `updateLists` sets no `busy` flag and no `lastOutcome`, and logs only when it sent or failed.
 - Privacy: the gateway operator receives the follow list only while a category uses
-  `"follows"`; private mutes are not supported.
+  `"follows"`, and private mutes only after the user opted in.
+
+### Private mutes
+
+`setPrivateMutes(tags, ack?)` sends the accounts of the user's private mutes to the gateway,
+encrypted (NIP-44) to its `pubkey` with the signer's `nip44.encrypt`, so the gateway can
+filter notifications from them. `tags` is the decrypted `content` of the user's `kind:10000`
+(the app decrypts it, see [the recipe](#private-mute-list)); the SDK keeps only the `p` tags
+with a valid pubkey (no relay hints or petnames; `word`, `e` and `t` stay on the device) and
+never stores them: only a salted digest is persisted, the list is kept in memory for this page.
+
+- **Opt-in.** Before the first call, show `PRIVATE_MUTES_STATEMENTS` (in your words; the ids
+  are stable), then pass `{ operatorReads: true }` from that action only. It opts the account
+  in for the device gateway: later calls (on every `kind:10000` the app loads) need no `ack`.
+  Without it, and not opted in, the call is `refused` with detail `notOptedIn` and nothing is
+  stored or sent. Opting in is per gateway and ends with `disable()`. A malformed `ack`
+  throws.
+- **Sends only a change.** A call with the list the gateway already holds for this
+  subscription and gateway key sends nothing. Otherwise one encrypt and one NIP-98 sign
+  (PATCH). While `off` the list is kept and `enable()` sends it with the create.
+- **Off.** `setPrivateMutes(null)` opts out and clears the list at the gateway (no `ack`).
+  If that clear fails, `state.privateMutes.clearing` stays `true` and `repair()` or another
+  `null` call retries it. An empty list (`[]`) clears at the gateway but stays opted in.
+- **Outcomes.** `refused` with `notOffered` (the gateway does not offer them; never for
+  `null`), `notOptedIn`, or `tooLarge` (over 65,535 bytes, about 900 accounts);
+  `signerUnavailable` with `noNip44` for a signer object without `nip44` (with
+  `windowNostrSigner()` an extension without NIP-44 fails at the encrypt instead:
+  `signerUnavailable`, as a refused prompt). `value` is the settings
+  after a PATCH, `null` when nothing was sent.
+- **Kept in step.** `state.privateMutes.stale` is `true` while the gateway lacks the current
+  list (after a failed send, a re-create, the gateway turning the feature off and on, or a new
+  gateway key): the next call sends it, and `repair()` does too when this page holds the list.
+  Upkeep never does (it does not use the signer).
+
 
 ### Storage, tabs and the Service Worker
 
@@ -327,7 +373,7 @@ push.onNotificationClick((click) => {
 none>`, e.g. `tap warm event notFound`). Lines carry codes only: no ids, accounts, relays,
 tokens, endpoints or content.
 
-Not yet: NIP-9A `kind:30390` publishing, private mutes UI, Web Component / drop-in script,
+Not yet: NIP-9A `kind:30390` publishing, private word and thread mutes, Web Component / drop-in script,
 NIP-42 AUTH for fetching, switching the gateway while registrations exist (disable first).
 
 ## Recipes
@@ -829,6 +875,77 @@ with its `outcome` and `sent` kinds (a failed attempt moves it too; `state.lists
 the push server has), and
 `state.lists.missing` tells what is not in effect yet ("Follow list not sent yet").
 
+### Private mute list
+
+The app decrypts its own `kind:10000` (it does so anyway to hide muted accounts in its
+timeline) and passes the tags; content written with NIP-04 has `?iv=`. When it cannot decrypt
+(a refused prompt, a signer without that scheme), it passes nothing: an empty list would clear
+the user's private mutes at the gateway. The opt-in comes from a settings toggle that showed
+`PRIVATE_MUTES_STATEMENTS`; the list load needs no `ack` after it.
+
+```ts
+// file: private-mutes.ts
+import type { NostrEvent } from "@nostr-push/protocol";
+import { PRIVATE_MUTES_STATEMENTS } from "@nostr-push/sdk/manager";
+import { push } from "./push";
+
+/** The decrypt methods of the app's signer (NIP-07 `window.nostr` has this shape). */
+interface Decrypter {
+  nip44?: { decrypt(pubkey: string, content: string): Promise<string> };
+  nip04?: { decrypt(pubkey: string, content: string): Promise<string> };
+}
+
+/**
+ * The private tags of the user's own `kind:10000`: `[]` when it has none, `undefined` when
+ * they cannot be read (then send nothing).
+ */
+export const privateTags = async (
+  signer: Decrypter,
+  list: NostrEvent,
+): Promise<string[][] | undefined> => {
+  if (!list.content) {
+    return [];
+  }
+  try {
+    // Called as methods: a class-based signer needs its `this`.
+    const text = list.content.includes("?iv=")
+      ? await signer.nip04?.decrypt(list.pubkey, list.content)
+      : await signer.nip44?.decrypt(list.pubkey, list.content);
+    const tags: unknown = text === undefined ? undefined : JSON.parse(text);
+    return Array.isArray(tags) ? (tags as string[][]) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** The texts to show next to the toggle. */
+export const statements = PRIVATE_MUTES_STATEMENTS.map((s) => s.en);
+
+/** The settings toggle: on (after the statements were shown) or off. */
+export const togglePrivateMutes = async (
+  on: boolean,
+  signer: Decrypter,
+  list: NostrEvent,
+): Promise<boolean> => {
+  if (!on) {
+    return (await push.setPrivateMutes(null)).ok;
+  }
+  const tags = await privateTags(signer, list);
+  return tags !== undefined && (await push.setPrivateMutes(tags, { operatorReads: true })).ok;
+};
+
+/** Every `kind:10000` the app loads, also from other clients: sent only when it changed. */
+export const onMuteList = async (signer: Decrypter, list: NostrEvent): Promise<void> => {
+  await push.updateLists([list]).catch(() => {});
+  if (push.state.privateMutes?.on) {
+    const tags = await privateTags(signer, list);
+    if (tags !== undefined) {
+      await push.setPrivateMutes(tags);
+    }
+  }
+};
+```
+
 ### Lazy loading
 
 An app that loads the push code only when needed keeps the Service Worker's messages from page
@@ -1036,7 +1153,9 @@ for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) t
   retry of the upkeep right after a failed load at `start()` fails too; `hold`, `setGone`,
   `expire`, the `seen` log, metadata reads included; it checks preferences against its metadata
   and keeps lists like a gateway: the newest per kind, own and signed only, in `Settings.lists`
-  and `lists(subId)`), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
+  and `lists(subId)`; `privateMutes: { pubkey, decrypt(payload, sender) }` offers private mutes
+  with a key of the test, e.g. nostr-tools' `nip44.decrypt` with a key generated in the test,
+  and `privateMutes(subId)` returns the pubkeys it holds), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
   `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
   `fakePushManager()`, `fakeNotification(permission)`, `fakeServiceWorker()` (`postClick`,
   `postEndpointChanged`, `postSync`), `fakeLocks()`, `fakeBroadcastChannel()`, `FakeClock`.

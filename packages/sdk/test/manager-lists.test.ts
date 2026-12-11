@@ -97,7 +97,12 @@ describe("updateLists: what is sent", () => {
     const { t, list } = make();
     await ready(t);
     await t.push.enable({ categories: ["reply"] });
-    expect(t.push.state.lists).toEqual({ held: [], missing: [10000], last: null });
+    expect(t.push.state.lists).toEqual({
+      encryptedMutes: false,
+      held: [],
+      missing: [10000],
+      last: null,
+    });
     const mute = list(10000, 100);
     const r = await t.push.updateLists([mute]);
     expect(r).toMatchObject({ ok: true, value: { outcome: "ok", sent: [10000] } });
@@ -227,7 +232,12 @@ describe("updateLists: what is sent", () => {
       return { ...a, applied };
     });
     await t.push.start();
-    expect(t.push.state.lists).toEqual({ held: [], missing: [10000], last: null });
+    expect(t.push.state.lists).toEqual({
+      encryptedMutes: false,
+      held: [],
+      missing: [10000],
+      last: null,
+    });
     const mute = list(10000, 5);
     expect((await t.push.updateLists([mute])).ok).toBe(true);
     expect(await t.push.updateLists([mute])).toEqual({ ok: true, value: null });

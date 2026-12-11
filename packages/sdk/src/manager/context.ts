@@ -17,6 +17,8 @@ export interface Ctx {
   readonly platform: PlatformSeams;
   readonly defaultCategories: PublicCategory[] | undefined;
   readonly upkeepOptions: UpkeepOptions;
+  /** Private mute lists given in this page, per account (`[["p", hex], …]` JSON; design 263). */
+  readonly privateLists: Map<string, string>;
   store(): RecordStore;
   /** The active account now. */
   account(): string | null | undefined;

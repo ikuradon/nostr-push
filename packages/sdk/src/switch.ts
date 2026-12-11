@@ -17,6 +17,7 @@ import type { RecordStore, RoutingRecord } from "@nostr-push/sw/store";
 import { type CreateResult, NostrPushClient, type PushSubscriptionJson } from "./client.ts";
 import { NostrPushError } from "./errors.ts";
 import { throwIfAborted, withDeadline } from "./http.ts";
+import { privateList } from "./private-list.ts";
 
 export interface SwitchAccount {
   signer: Nip07Signer;
@@ -24,13 +25,22 @@ export interface SwitchAccount {
   preferences?: PreferencesInput;
   relays?: RelaysInput;
   lists?: NostrEvent[];
+  /**
+   * The decrypted tags of the user's kind 10000 (GUIDE §5 step 4): the valid `p` tags are
+   * encrypted to the new gateway's `pubkey` with `signer.nip44`. Pass them only after the app
+   * showed `PRIVATE_MUTES_STATEMENTS` for the new gateway (its operator can read them). If the
+   * signer refuses, the account is created without them (`has_private_mutes: false`).
+   */
+  privateMutes?: string[][];
 }
 
 export type Loss =
   | { pubkey: string; type: "access"; status: number; code: string | undefined }
   | { pubkey: string; type: "category"; value: string }
   | { pubkey: string; type: "source"; value: string }
-  | { pubkey: string; type: "mute"; value: string };
+  | { pubkey: string; type: "mute"; value: string }
+  /** Private mutes the new gateway does not take (or the signer cannot encrypt). */
+  | { pubkey: string; type: "privateMutes" };
 
 export interface SwitchGatewayOptions {
   /** New gateway URL (reduced to its origin). */
@@ -79,6 +89,13 @@ const lossesFor = (pubkey: string, account: SwitchAccount, meta: GatewayMetadata
   }
   for (const s of unsupportedSources(account.relays, meta)) {
     out.push({ pubkey, type: "source", value: s });
+  }
+  if (
+    account.privateMutes &&
+    privateList(account.privateMutes) !== "[]" &&
+    !(meta.preferences.private_mutes && account.signer.nip44)
+  ) {
+    out.push({ pubkey, type: "privateMutes" });
   }
   return out;
 };
@@ -167,8 +184,16 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
       continue;
     }
     const account = narrow(opts.accounts[i] as SwitchAccount, meta);
+    const mutes = account.privateMutes && privateList(account.privateMutes);
+    const privateMutes =
+      mutes && mutes !== "[]" && meta.preferences.private_mutes
+        ? await Promise.resolve()
+            .then(() => account.signer.nip44?.encrypt(meta.pubkey, mutes))
+            .catch(() => undefined)
+        : undefined;
     try {
       const result = await client.create({
+        ...(privateMutes ? { privateMutes } : {}),
         subscription,
         vapidPublicKey: meta.vapid_public_key,
         ...(account.label !== undefined ? { label: account.label } : {}),

@@ -1,12 +1,12 @@
 {
   "l1-minimal": 22,
-  "manager": 38.35,
+  "manager": 39.7,
   "manager-core": 33.95,
   "sw-iife": 6.5,
   "caps": {
     "manager": {
       "over": "l1-minimal",
-      "kib": 16.4
+      "kib": 17.7
     },
     "manager-core": {
       "over": "l1-minimal",

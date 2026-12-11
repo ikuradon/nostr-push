@@ -120,6 +120,11 @@ widened union needs the new value):
   loaded or not (`setGateway(state.deviceGateway)` retries a failed load).
 - `PushState.lastOutcome.op`: the name of the operation that failed, as in the `log` line
   (`loadGateway` for the gateway load of `start()`).
+- Private mutes: `setPrivateMutes(tags, ack?)`, `PRIVATE_MUTES_STATEMENTS`, and the new
+  required fields `PushState.privateMutes`, `ListsState.encryptedMutes` and
+  `GatewayInfo.privateMutes` (objects built by hand in tests, e.g. a mocked state, need them);
+  the outcome details `notOptedIn`, `tooLarge` and `noNip44`. In the low-level API,
+  `SwitchAccount.privateMutes` and the `Loss` type `"privateMutes"`.
 
 Managed API behaviour an app can observe after upgrading from the preview:
 
@@ -146,7 +151,8 @@ Managed API behaviour an app can observe after upgrading from the preview:
 APIs, `createTestPush()`, and the contract suites `recordStoreContract` and
 `eventFetcherContract` (see the README's "Testing"). Nothing else imports it.
 Since the preview, `FakeGateway` has `down` (an outage: every request fails as a network error
-until it is set back) and records metadata reads (`GET /.well-known/nostr-push.json`) in
+until it is set back), the `privateMutes` option (private mutes with a decrypt function the test
+passes) and records metadata reads (`GET /.well-known/nostr-push.json`) in
 `seen`: a test that counts `seen` entries filters them out by `path`.
 
 The peer ranges are unchanged (`@nostr-dev-kit/ndk >= 2.10`, `nostr-tools >= 2.7`,

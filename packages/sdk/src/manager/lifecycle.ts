@@ -3,12 +3,13 @@ import type { Nip07Signer, Relays, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
-import { EndpointExistsError } from "../errors.ts";
+import { EndpointExistsError, NostrPushError } from "../errors.ts";
 import { classifyError, type FailOutcome, fail, type Outcome, ok } from "../outcome.ts";
 import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../push.ts";
 import { retryRetiredDeletes } from "../switch.ts";
 import { consentBinding, type DmConsent } from "./consent.ts";
 import type { Ctx } from "./context.ts";
+import { carryPrivateMutes, sentAfterCreate } from "./private-mutes.ts";
 import {
   advertisedOnly,
   appliedOf,
@@ -55,7 +56,7 @@ const stale = (): FailOutcome => fail("cancelled", { detail: "staleConsent" });
  * A foreground call found the subscription missing or invalid (404, invalid token, gone,
  * endpoint_exists): the account shows `attention: "repair"` (design §5.1).
  */
-const flagRepair = async (
+export const flagRepair = async (
   ctx: Ctx,
   account: string,
   epoch: number,
@@ -361,12 +362,24 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     };
     const wire = wireOf(wanted, loaded, consent, false);
     const client = ctx.client(signer, loaded, account);
-    let result: CreateResult;
-    try {
-      result = await client.create({
+    // The private mute list goes in the create (one encrypt prompt) when opted in here.
+    let privateMutes = await carryPrivateMutes(ctx, account, a, loaded, signer.nip44);
+    const create = (pm?: string) =>
+      client.create({
         subscription,
         vapidPublicKey: loaded.key,
         preferences: createPreferences(wire),
+        ...(pm ? { privateMutes: pm } : {}),
+      });
+    let result: CreateResult;
+    try {
+      // A gateway refusing the list (`400`) does not stop push: created without it (stale).
+      result = await create(privateMutes).catch((e) => {
+        if (!privateMutes || !(e instanceof NostrPushError && e.status === 400)) {
+          throw e;
+        }
+        privateMutes = undefined;
+        return create();
       });
     } catch (e) {
       const out = classifyError(e);
@@ -391,6 +404,12 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
           desired: adopted.desired,
           applied: appliedOf(adopted.settings),
           ...(adopted.pending ? { pending: adopted.pending } : {}),
+          // A new subscription holds the carried list, or none when nothing is wanted.
+          ...(result.created &&
+          (privateMutes ||
+            (cur.privateMutes?.digest === null && cur.privateMutes.gateway === loaded.origin))
+            ? sentAfterCreate(cur.privateMutes, adopted.settings.id, loaded)
+            : {}),
           ...(fromToken
             ? { dmConsent: { gateway: loaded.origin } }
             : dmConsent
@@ -801,6 +820,9 @@ export const withClient = async <T>(
                     ...(same?.lists ? { lists: same.lists } : {}),
                     ...(same?.publicMuteList !== undefined
                       ? { publicMuteList: same.publicMuteList }
+                      : {}),
+                    ...(same?.hasPrivateMutes !== undefined
+                      ? { hasPrivateMutes: same.hasPrivateMutes }
                       : {}),
                     // A copy, as for categories (the app's object may be a reactive proxy).
                     ...(relays ? { relays: JSON.parse(JSON.stringify(relays)) as Relays } : {}),

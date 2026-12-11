@@ -26,7 +26,16 @@ interface Sub {
   settings: Settings;
   /** The newest list per kind, as the gateway keeps them. */
   lists?: Map<number, NostrEvent>;
+  /** The stored private mutes payload (ciphertext). */
+  privateMutes?: string;
 }
+
+/**
+ * Decrypts a NIP-44 payload from `sender` to the fake's `pubkey` (throws when it cannot), e.g.
+ * `(p, s) => nip44.decrypt(p, nip44.getConversationKey(secretKey, s))` with nostr-tools and a
+ * key generated in the test. The fake has no NIP-44 code of its own.
+ */
+export type PrivateMuteDecrypt = (payload: string, sender: string) => string;
 
 export interface Seen {
   method: string;
@@ -86,6 +95,8 @@ export class FakeGateway {
    * `fetch` throws) and is not recorded: the gateway is down until set back to `false`.
    */
   down = false;
+  /** Set (with `meta.pubkey` and `preferences.private_mutes: true`) by `privateMutes`. */
+  decryptPrivateMutes: PrivateMuteDecrypt | undefined;
 
   constructor(origin = "https://push.example.com", meta: Partial<GatewayMetadata> = {}) {
     this.origin = origin;
@@ -179,6 +190,68 @@ export class FakeGateway {
       },
     });
     return { id, token };
+  }
+
+  /**
+   * The `p` pubkeys of a subscription's private mutes (decrypted), `null` if none. Without a
+   * decrypt function: the stored payload as one entry.
+   */
+  privateMutes(id: string): string[] | null {
+    const sub = this.subs.get(id);
+    const payload = sub?.privateMutes;
+    if (!sub || payload === undefined) {
+      return null;
+    }
+    const tags = this.decryptPrivateMutes ? this.#readPrivateMutes(sub.pubkey, payload) : "";
+    return Array.isArray(tags) ? tags : [payload];
+  }
+
+  /** The decrypted `p` pubkeys, or the gateway's error code. */
+  #readPrivateMutes(sender: string, payload: unknown): string[] | string {
+    // The NIP-44 v2 payload bounds, checked before decrypting (as the gateway).
+    const n = String(payload).length;
+    if (n < 132 || n > 87472) {
+      return "bad_request";
+    }
+    let tags: unknown;
+    try {
+      tags = JSON.parse((this.decryptPrivateMutes as PrivateMuteDecrypt)(String(payload), sender));
+    } catch {
+      return "bad_request";
+    }
+    if (
+      !Array.isArray(tags) ||
+      !tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))
+    ) {
+      return "bad_request";
+    }
+    const valid = (tags as string[][])
+      .filter((t) => t[0] === "p" && /^[0-9a-f]{64}$/.test(t[1] ?? ""))
+      .map((t) => t[1] as string);
+    // Repeats count toward the limit (as the gateway).
+    const max = this.meta.limits?.max_mute_entries;
+    return max !== undefined && valid.length > max ? "too_many" : [...new Set(valid)];
+  }
+
+  /**
+   * The gateway's check of `private_mutes` (as the reference gateway); a 400 or nothing.
+   * `offered`: only whether they are advertised (a re-create, which ignores the payload).
+   */
+  #privateMutesProblem(sender: string, payload: unknown, offered = false): Response | undefined {
+    if (payload === undefined || payload === null) {
+      return undefined;
+    }
+    if (typeof payload !== "string") {
+      return this.#json(400, { error: "bad_request" });
+    }
+    if (!this.meta.preferences.private_mutes || !this.decryptPrivateMutes) {
+      return this.#json(400, { error: "preference" });
+    }
+    if (offered) {
+      return undefined;
+    }
+    const read = this.#readPrivateMutes(sender, payload);
+    return typeof read === "string" ? this.#json(400, { error: read }) : undefined;
   }
 
   /** The lists the gateway keeps for a subscription (newest per kind), by kind. */
@@ -381,12 +454,21 @@ export class FakeGateway {
         if (parsed.generation !== sub.settings.generation + 1) {
           return this.#json(409, { error: "generation", generation: sub.settings.generation });
         }
-        const refused = this.#prefsProblem(parsed);
+        const refused =
+          this.#prefsProblem(parsed) ?? this.#privateMutesProblem(sub.pubkey, parsed.private_mutes);
         if (refused) {
           return refused;
         }
         if (!this.#putLists(sub, parsed.lists)) {
           return this.#json(400, { error: "bad_request" });
+        }
+        if (parsed.private_mutes !== undefined) {
+          if (parsed.private_mutes === null) {
+            delete sub.privateMutes;
+          } else {
+            sub.privateMutes = parsed.private_mutes;
+          }
+          sub.settings.has_private_mutes = sub.privateMutes !== undefined;
         }
         if (parsed.preferences) {
           sub.settings.preferences = fillPreferences(parsed.preferences, this.meta.preferences);
@@ -459,13 +541,17 @@ export class FakeGateway {
   }
 
   #create(pubkey: string, b: CreateBody): Response {
-    const refused = this.#prefsProblem(b);
-    if (refused) {
-      return refused;
-    }
     const existing = [...this.subs.values()].find(
       (s) => s.pubkey === pubkey && s.endpoint === b.endpoint,
     );
+    // The subscriber is the payload's sender. A re-create ignores the payload: only whether
+    // private mutes are offered is checked then.
+    const refused =
+      this.#prefsProblem(b) ??
+      this.#privateMutesProblem(pubkey, b.private_mutes, existing !== undefined);
+    if (refused) {
+      return refused;
+    }
     // Checked first, as the gateway does (also for a re-create, which then ignores them).
     if (b.lists !== undefined && !listsOk(pubkey, b.lists)) {
       return this.#json(400, { error: "bad_request" });
@@ -497,11 +583,17 @@ export class FakeGateway {
       relays: offeredRelays(fillRelays(b.relays), unsupported),
       callbacks: {},
       unsupported,
-      has_private_mutes: false,
+      has_private_mutes: typeof b.private_mutes === "string",
       lists: [],
     };
     const token = randomId(256);
-    const sub: Sub = { pubkey, endpoint: b.endpoint, token, settings };
+    const sub: Sub = {
+      pubkey,
+      endpoint: b.endpoint,
+      token,
+      settings,
+      ...(typeof b.private_mutes === "string" ? { privateMutes: b.private_mutes } : {}),
+    };
     if (!this.#putLists(sub, b.lists)) {
       return this.#json(400, { error: "bad_request" });
     }
@@ -524,11 +616,21 @@ export interface FakeGatewayOptions {
   metadata?: Partial<GatewayMetadata>;
   /** Subscriptions an account may have before a create answers `429 limit`. */
   maxSubscriptions?: number;
+  /**
+   * Private mutes: advertised with this gateway `pubkey` and checked with `decrypt` (from the
+   * test's own NIP-44 code and a key generated in the test; see `PrivateMuteDecrypt`).
+   */
+  privateMutes?: { pubkey: string; decrypt: PrivateMuteDecrypt };
 }
 
 /** A `FakeGateway`; pass its `fetch` to the client under test. */
 export const createFakeGateway = (opts: FakeGatewayOptions = {}): FakeGateway => {
   const gateway = new FakeGateway(opts.origin, opts.metadata);
+  if (opts.privateMutes) {
+    gateway.meta.pubkey = opts.privateMutes.pubkey;
+    gateway.meta.preferences = { ...gateway.meta.preferences, private_mutes: true };
+    gateway.decryptPrivateMutes = opts.privateMutes.decrypt;
+  }
   if (opts.maxSubscriptions !== undefined) {
     gateway.meta.limits = {
       ...gateway.meta.limits,

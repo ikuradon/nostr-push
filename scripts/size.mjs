@@ -26,7 +26,7 @@ const ENTRIES = {
     "takeNotificationTap",
     "checkTappedEvent",
   ]),
-  // The managed API with the built-in verifier (design §17: cap l1-minimal + 14.6 KiB).
+  // The managed API with the built-in verifier (cap: l1-minimal + 17.7 KiB, size-budget.json).
   manager: { ...app("./packages/sdk/src/manager/index.ts", ["createNostrPush"]), capped: true },
   // The managed API with an app-supplied verifier: no curve code (cap: l1-minimal + 12 KiB).
   "manager-core": {

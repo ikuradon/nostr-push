@@ -39,6 +39,7 @@ export const gatewayInfo = (origin: string, meta: GatewayMetadata): GatewayInfo 
   categories: meta.preferences.categories.filter(isPublicCategory),
   dmOffered: meta.preferences.categories.includes("dm"),
   fromValues: [...meta.preferences.from],
+  privateMutes: meta.preferences.private_mutes === true,
   attachedRelays: [],
 });
 
@@ -62,11 +63,18 @@ export const appliedOf = (s: Settings): NonNullable<AccountState["applied"]> => 
   relays: s.relays,
   publicMuteList: s.preferences.public_mute_list !== false,
   lists: Array.isArray(s.lists) ? s.lists : [],
+  hasPrivateMutes: s.has_private_mutes === true,
 });
 
 /** `applied` as the app sees it: without the relay sources and lists (they stay internal). */
 export const publicApplied = (a: NonNullable<AccountState["applied"]>): PushSettings => {
-  const { relays: _r, lists: _l, publicMuteList: _m, ...rest } = structuredClone(a);
+  const {
+    relays: _r,
+    lists: _l,
+    publicMuteList: _m,
+    hasPrivateMutes: _p,
+    ...rest
+  } = structuredClone(a);
   return rest;
 };
 

@@ -137,7 +137,7 @@ export class Gateway {
     );
     this.metrics.describe(
       "nostr_push_private_mutes_unreadable_total",
-      "Stored private mutes that no longer decrypt (applied as none)",
+      "Stored private mutes found not to decrypt, once per payload (applied as none)",
     );
   }
 

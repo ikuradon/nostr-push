@@ -280,6 +280,13 @@ export const buildRouter = (ctx: ApiContext): Router => {
     lists: store.listRefs(sub.id),
   });
 
+  /** A private-mutes payload where the gateway does not advertise them: `400 preference`. */
+  const offerPrivateMutes = (payload: unknown): void => {
+    if (typeof payload === "string" && !ctx.metadata().preferences.private_mutes) {
+      throw new ApiError(400, "preference", "private_mutes not advertised");
+    }
+  };
+
   /**
    * A private-mutes payload from `pubkey`, checked by decrypting it (in memory only). The
    * messages are fixed: nothing of the payload or its plaintext is echoed or logged.
@@ -288,9 +295,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (typeof payload !== "string") {
       return undefined;
     }
-    if (!ctx.metadata().preferences.private_mutes) {
-      throw new ApiError(400, "preference", "private_mutes not advertised");
-    }
+    offerPrivateMutes(payload);
     const read = readPrivateMutes(
       config.secretKey,
       pubkey,
@@ -332,8 +337,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
     checkAccess(pubkey);
     const vapidKey = checkVapid(body.vapid_public_key);
     const keys = checkKeys(body.keys);
-    // Checked on every create, also a re-create, which then ignores it (stored settings stay).
-    const privateMutes = checkPrivateMutes(pubkey, body.private_mutes);
+    // Advertised or not is checked on every create; the payload itself only when a create
+    // inserts (a re-create ignores the field: stored settings stay).
+    offerPrivateMutes(body.private_mutes);
     checkPrefs(body);
     const { activation } = await checkEndpoint(
       body.endpoint,
@@ -372,6 +378,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       }
       return ok({ ...settingsOf(sub), token }, 200);
     }
+    const privateMutes = checkPrivateMutes(pubkey, body.private_mutes);
     if (existing) {
       // Expired but not yet collected by maintenance: the same cleanup as expiry.
       store.deleteSubscription(existing.id);

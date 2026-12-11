@@ -208,7 +208,8 @@ available in CI.
   `ACCESS=closed` for that.
 - **Private mutes** (`PRIVATE_MUTES=1`, default off; `src/private-mutes.ts`). The gateway then
   advertises `private_mutes: true` and takes a NIP-44 v2 payload from the user to the gateway
-  `pubkey` (the `GATEWAY_SECRET_KEY` key) in create and PATCH. It decrypts it to check it (a JSON
+  `pubkey` (the `GATEWAY_SECRET_KEY` key) in create and PATCH (a re-create ignores it). It
+  decrypts it to check it (a JSON
   array of tags; `400 bad_request` with a fixed message, or `400 too_many` over
   `max_mute_entries` `p` tags) and stores the ciphertext only. At match time the `p` tags mute
   their senders, in addition to explicit mutes and the public list, decrypted lazily into a

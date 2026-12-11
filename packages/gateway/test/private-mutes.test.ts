@@ -82,6 +82,9 @@ describe("private mutes payloads", () => {
     const tags = [m1, m2, user().pk].map((p) => ["p", p]);
     expect(readPrivateMutes(gw, u.pk, seal(u.sk, tags, gwPk), 2)).toBe("too_many");
     expect(readPrivateMutes(gw, u.pk, seal(u.sk, tags, gwPk), 3)).toBeInstanceOf(Set);
+    // Repeats count: the limit is on valid p tags.
+    const twice = [m1, m1, m1].map((p) => ["p", p]);
+    expect(readPrivateMutes(gw, u.pk, seal(u.sk, twice, gwPk), 2)).toBe("too_many");
   });
 
   it("caches per payload, bounded by entries plus pubkeys, and forgets", () => {
@@ -122,6 +125,9 @@ describe("private mutes payloads", () => {
     expect(errors).toHaveLength(1);
     cache.forget("s3");
     expect(cache.size.entries).toBe(0);
+    // Also after its entry left the cache.
+    expect(cache.has("s3", v.pk, stale, m1)).toBe(false);
+    expect(errors).toHaveLength(1);
   });
 
   it("entries without p tags count toward the bound; retain drops what is no longer stored", () => {
@@ -249,6 +255,24 @@ describe("gateway with private mutes", () => {
     const file = readFileSync(h.dbPath).toString("latin1");
     expect(file).not.toContain(silent);
     expect(file).not.toContain("secretword");
+    // Nothing of the lists in logs, responses, diagnostics, metrics or admin output.
+    const noLeak = async () => {
+      const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+      const read = await h.nip98(alice.sk, "GET", `/subscriptions/${sub.id}`);
+      const out: string[] = [];
+      runAdmin(["--db", h.dbPath, "list"], { out: (l) => out.push(l), err: () => {}, env: {} });
+      const seen = [
+        ...h.logs,
+        JSON.stringify(diag.body),
+        JSON.stringify(read.body),
+        h.gateway.metricsText(),
+        ...out,
+      ].join("\n");
+      for (const secret of [muted.pk, silent, "secretword", payload]) {
+        expect(seen).not.toContain(secret);
+      }
+    };
+    await noLeak(); // while stored
 
     // PATCH to another list: applies at once (the cache follows the stored payload).
     const patched = await h.nip98(alice.sk, "PATCH", `/subscriptions/${sub.id}`, {
@@ -272,21 +296,7 @@ describe("gateway with private mutes", () => {
     await mention(friend.sk, "friend again");
     await waitFor(() => fromOf().filter((p) => p === friend.pk).length === 2, 8000, "friend");
 
-    // Nothing of the lists in logs, responses, diagnostics, metrics or admin output.
-    const diag = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
-    const read = await h.nip98(alice.sk, "GET", `/subscriptions/${sub.id}`);
-    const out: string[] = [];
-    runAdmin(["--db", h.dbPath, "list"], { out: (l) => out.push(l), err: () => {}, env: {} });
-    const seen = [
-      ...h.logs,
-      JSON.stringify(diag.body),
-      JSON.stringify(read.body),
-      h.gateway.metricsText(),
-      ...out,
-    ].join("\n");
-    for (const secret of [muted.pk, silent, "secretword", payload]) {
-      expect(seen).not.toContain(secret);
-    }
+    await noLeak();
   });
 
   it("applies to a kind 4 DM sender too", async () => {
@@ -337,8 +347,8 @@ describe("gateway with private mutes", () => {
       expect(res.body).toMatchObject({ error });
       expect(JSON.stringify(res.body)).not.toMatch(/plainleak|[0-9a-f]{64}/);
     }
-    // A create with a bad payload is refused too.
-    const dev2 = await h.push.device("alice");
+    // A create that inserts is refused too.
+    const dev2 = await h.push.device("alice-phone");
     const created = await h.nip98(alice.sk, "POST", "/subscriptions", {
       endpoint: dev2.endpoint,
       keys: dev2.keys,
@@ -346,6 +356,7 @@ describe("gateway with private mutes", () => {
       private_mutes: notJson,
     });
     expect(created.status).toBe(400);
+    expect(h.gateway.store.findByEndpoint(alice.pk, dev2.endpoint)).toBeUndefined();
     generation = (await h.nip98(alice.sk, "GET", `/subscriptions/${sub.id}`)).body
       ?.generation as number;
     expect(generation).toBe(1);
@@ -363,6 +374,12 @@ describe("gateway with private mutes", () => {
     });
     expect(again.id).toBe(sub.id);
     expect(h.gateway.store.getPrivateMutes(sub.id)).toBe(first);
+    // Not even checked: a payload for a retired gateway key renews like any re-create.
+    const retired = await h.subscribe(alice.sk, dev, {
+      private_mutes: seal(alice.sk, [["p", friend.pk]], getPublicKey(generateSecretKey())),
+    });
+    expect(retired).toMatchObject({ id: sub.id, has_private_mutes: true });
+    expect(h.gateway.store.getPrivateMutes(sub.id)).toBe(first);
   });
 
   it("flag off stops applying and keeps payloads; on again applies them", async () => {
@@ -371,6 +388,9 @@ describe("gateway with private mutes", () => {
     const payload = seal(alice.sk, [["p", muted.pk]]);
     const sub = await h.subscribe(alice.sk, dev, { private_mutes: payload });
     sid = sub.id;
+    const other = await h.subscribe(alice.sk, await h.push.device("alice2"), {
+      private_mutes: seal(alice.sk, [["p", friend.pk]]),
+    });
     await h.restart({ privateMutes: false });
     await h.ready();
     expect(h.gateway.metadata().preferences.private_mutes).toBe(false);
@@ -383,6 +403,12 @@ describe("gateway with private mutes", () => {
       private_mutes: payload,
     });
     expect(refused.body).toMatchObject({ error: "preference" });
+    const clearedOff = await h.nip98(alice.sk, "PATCH", `/subscriptions/${other.id}`, {
+      generation: 2,
+      private_mutes: null,
+    });
+    expect(clearedOff.body).toMatchObject({ has_private_mutes: false });
+    expect(h.gateway.store.getPrivateMutes(other.id)).toBeNull();
 
     await h.restart({ privateMutes: true });
     await h.ready();

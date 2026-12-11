@@ -44,6 +44,7 @@ export const readPrivateMutes = (
     return "malformed";
   }
   const pubkeys = new Set<string>();
+  let count = 0; // valid `p` tags, repeats included (spec-notes 36)
   for (const t of tags) {
     if (!Array.isArray(t) || !t.every((v) => typeof v === "string")) {
       return "malformed";
@@ -51,13 +52,16 @@ export const readPrivateMutes = (
     const [name, value] = t as string[];
     if (name === "p" && value !== undefined && HEX64.test(value)) {
       pubkeys.add(value);
+      count++;
     }
   }
-  return pubkeys.size > maxEntries ? "too_many" : pubkeys;
+  return count > maxEntries ? "too_many" : pubkeys;
 };
 
 /** The cache's weight of a set: one per entry and one per pubkey. */
 const weight = (pubkeys: Set<string>): number => 1 + pubkeys.size;
+
+const MAX_UNREADABLE = 1024;
 
 const digest = (payload: string): string => createHash("sha256").update(payload).digest("hex");
 
@@ -72,11 +76,14 @@ export class PrivateMuteCache {
   readonly #secretKey: Uint8Array;
   readonly #maxCached: number;
   readonly #onError: () => void;
+  /** Digests of unreadable payloads already counted, oldest first (at most `MAX_UNREADABLE`). */
+  readonly #unreadable = new Set<string>();
   #total = 0;
 
   /**
-   * `maxCached`: the weight bound (default 100,000, a few MB). `onError` is called when a
-   * stored payload no longer decrypts (no user data passed).
+   * `maxCached`: the weight bound (default 100,000, a few MB). `onError` is called once per
+   * stored payload that no longer decrypts, also after its entry was evicted (the last 1,024
+   * such payloads are remembered by digest; no user data passed).
    */
   constructor(secretKey: Uint8Array, opts: { maxCached?: number; onError?: () => void } = {}) {
     this.#secretKey = secretKey;
@@ -96,9 +103,13 @@ export class PrivateMuteCache {
       this.forget(subId);
       // The entry limit was checked when the payload was accepted.
       const read = readPrivateMutes(this.#secretKey, owner, payload, Number.POSITIVE_INFINITY);
-      if (typeof read === "string") {
+      if (typeof read === "string" && !this.#unreadable.has(d)) {
         // Only after a key change the startup sweep missed, or a tampered database: applied
-        // as no private mutes, and remembered, so it is counted once.
+        // as no private mutes, and counted once per payload.
+        this.#unreadable.add(d);
+        if (this.#unreadable.size > MAX_UNREADABLE) {
+          this.#unreadable.delete(this.#unreadable.values().next().value as string);
+        }
         this.#onError();
       }
       entry = { digest: d, pubkeys: typeof read === "string" ? new Set() : read };

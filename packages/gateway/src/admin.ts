@@ -1,8 +1,8 @@
 /**
  * Operator CLI on the gateway database (no HTTP surface): list, count and delete
- * subscriptions. Safe while the gateway runs (SQLite WAL, busy timeout): the gateway takes a
- * deleted subscription off the relays at its next maintenance run (every 60 s). Output never
- * carries endpoints, keys or tokens.
+ * subscriptions, and purge stored private mutes. Safe while the gateway runs (SQLite WAL, busy
+ * timeout): the gateway takes a deleted subscription off the relays at its next maintenance run
+ * (every 60 s). Output never carries endpoints, keys, tokens or private mutes.
  */
 import { existsSync } from "node:fs";
 import { endpointOrigin } from "@nostr-push/protocol";
@@ -13,9 +13,12 @@ export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
   list [--pubkey <hex>]       one JSON line per subscription
   delete <id>...              delete subscriptions by id
   delete --pubkey <hex>       delete every subscription of a pubkey
+  clear-private-mutes         delete every stored private-mutes payload (prints the count)
 The database is --db, else DB_PATH, else ./nostr-push.sqlite (as the gateway).
 A deleted subscription is gone for good, but a client may register again (the SDK re-creates a
-missing subscription on a repair in the foreground). Use ACCESS=closed to keep someone out.`;
+missing subscription on a repair in the foreground). Use ACCESS=closed to keep someone out.
+Cleared private mutes are sent again by SDK clients that saw the feature off or the gateway key
+change; others only after a signed read of their settings.`;
 
 export interface AdminIo {
   out: (line: string) => void;
@@ -60,7 +63,10 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
     rest.splice(at, 2);
     return v !== undefined && HEX64.test(v) ? v : false;
   };
-  if (command === undefined || !["stats", "list", "delete"].includes(command)) {
+  if (
+    command === undefined ||
+    !["stats", "list", "delete", "clear-private-mutes"].includes(command)
+  ) {
     io.err(ADMIN_USAGE);
     return 2;
   }
@@ -70,7 +76,8 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
     return 2;
   }
   if (
-    (command === "stats" && (pubkey !== undefined || rest.length > 0)) ||
+    ((command === "stats" || command === "clear-private-mutes") &&
+      (pubkey !== undefined || rest.length > 0)) ||
     (command === "list" && rest.length > 0) ||
     (command === "delete" && (pubkey === undefined) === (rest.length === 0))
   ) {
@@ -92,6 +99,10 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
   try {
     if (command === "stats") {
       io.out(JSON.stringify({ ...store.totals(), by_status: store.countByStatus() }));
+      return 0;
+    }
+    if (command === "clear-private-mutes") {
+      io.out(JSON.stringify({ cleared: store.clearPrivateMutes() }));
       return 0;
     }
     if (command === "list") {

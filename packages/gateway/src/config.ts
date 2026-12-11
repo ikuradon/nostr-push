@@ -25,7 +25,10 @@ export interface GatewayConfig {
   port: number;
   name: string;
   contact?: string;
-  /** Gateway Nostr secret key (hex). Used for NIP-42 AUTH and as NIP-44 recipient. */
+  /**
+   * Gateway Nostr secret key (hex). Used for NIP-42 AUTH and as the NIP-44 recipient of
+   * private mutes. Never logged.
+   */
   secretKey: Uint8Array;
   pubkey: string;
   vapid: { publicKey: string; privateKey: string; subject: string };
@@ -51,6 +54,12 @@ export interface GatewayConfig {
   dm: boolean;
   /** Public kinds also read on the privileged connection (mixed-ACL kinds). */
   privilegedPublicKinds: number[];
+  /**
+   * Private mutes (NIP-WP "Mutes"): advertised and applied only when on (`PRIVATE_MUTES=1`,
+   * default off). The operator can read them. Turning it off stops applying them and keeps
+   * stored payloads (`nostr-push-admin clear-private-mutes` purges them).
+   */
+  privateMutes: boolean;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -441,6 +450,7 @@ export const makeConfig = (
     mayRead: c.mayRead ?? { type: "deny" },
     dm: c.dm ?? (c.mayRead ?? { type: "deny" }).type !== "deny",
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
+    privateMutes: c.privateMutes ?? false,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -515,6 +525,7 @@ export const loadConfig = (
     mayRead,
     ...(dm !== undefined ? { dm } : {}),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
+    privateMutes: flag("PRIVATE_MUTES", env.PRIVATE_MUTES, false),
     logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",

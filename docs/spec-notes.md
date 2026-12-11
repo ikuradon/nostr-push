@@ -48,8 +48,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 
 ## Gateway (`packages/gateway`)
 
-12. **`private_mutes` when not advertised.** The gateway advertises `private_mutes: false` and
-    answers `400 preference` to a create or PATCH that sets a ciphertext. The NIP does not name
+12. **`private_mutes` when not advertised.** Unless `PRIVATE_MUTES=1`, the gateway advertises
+    `private_mutes: false` and answers `400 preference` to a create or PATCH that sets a
+    ciphertext (PATCH `null` still clears). See 36 for the enabled behaviour. The NIP does not name
     the error for an unadvertised optional field; `preference` was chosen because the field is
     a preference.
 13. **Re-create body.** A create that matches a live subscription (same pubkey and endpoint)
@@ -230,3 +231,14 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     a relay's AUTH is failed or unanswered, merged privileged REQs whose `EOSE` did not count
     are not rebuilt, so a new subscription may wait for room until the AUTH `OK` or a
     reconnect.
+36. **Private mutes.** The NIP says only "a NIP-44 payload to the gateway `pubkey`". Readings
+    the gateway picks: the sender is the subscriber (the conversation key is the gateway key
+    with the subscription's pubkey; NIP-44 carries no sender, so no other reading works
+    without a wire change); the payload is checked when it is set (v2 only, at most 87,472
+    characters, a JSON array of string arrays), else `400 bad_request` with a fixed message;
+    more `p` tags with a valid pubkey than `max_mute_entries` is `400 too_many`; `p` tags
+    apply while only `pubkeys` is advertised, other tags (and invalid `p`) are ignored. Private
+    mutes apply whether or not `public_mute_list` is set. A re-create ignores the field like the
+    other settings (13). When the gateway key changes, stored payloads no longer decrypt and are
+    cleared at startup (`has_private_mutes` turns `false`); turning the feature off keeps them
+    unapplied, and an operator command deletes them.

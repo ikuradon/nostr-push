@@ -39,6 +39,9 @@ importers:
       '@nostr-push/protocol':
         specifier: workspace:*
         version: link:../protocol
+      nostr-tools:
+        specifier: ^2.26.1
+        version: 2.26.1(typescript@7.0.2)
       ws:
         specifier: ^8.23.1
         version: 8.23.1

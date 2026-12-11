@@ -21,6 +21,7 @@ import type { GatewayConfig } from "./config.ts";
 import type { ConnRole, Store, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
+import type { PrivateMuteCache } from "./private-mutes.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
 
 const TWO_DAYS = 2 * 86400;
@@ -97,6 +98,8 @@ export interface IntakeDeps {
   /** Called after a push was queued. */
   onQueued: () => void;
   now: () => number;
+  /** Decrypted private mutes; applied only while `config.privateMutes` is on. */
+  privateMutes?: PrivateMuteCache;
 }
 
 export class Intake {
@@ -266,7 +269,7 @@ export class Intake {
   }
 
   #muted(sub: SubscriptionRow, event: NostrEvent): boolean {
-    // Only the advertised mute type (`pubkeys`) applies.
+    // Only the advertised mute type (`pubkeys`) applies: `p` tags of every list.
     if (sub.preferences.mutes.pubkeys?.includes(event.pubkey)) {
       return true;
     }
@@ -276,7 +279,13 @@ export class Intake {
         return true;
       }
     }
-    return false;
+    // Private mutes add to both, whatever `public_mute_list` says. The payload is read live:
+    // the watcher's row snapshot is not refreshed by a PATCH of `private_mutes` alone.
+    const { privateMutes, config, store } = this.#d;
+    return (
+      config.privateMutes &&
+      privateMutes?.has(sub.id, sub.pubkey, store.getPrivateMutes(sub.id), event.pubkey) === true
+    );
   }
 
   /** Seen id, storm accounting, queued push and live checkpoint in one transaction. */

@@ -20,8 +20,12 @@ import { createServer } from "./http/server.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
+import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
+
+/** `meta` key: the gateway pubkey the stored private mutes are encrypted to. */
+export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
 
 /** Diagnostics message for a stored `dm` preference while DM notifications are off. */
 export const DM_OFF_MESSAGE = "dm notifications are not offered by this gateway";
@@ -43,6 +47,8 @@ export class Gateway {
   readonly policy: ReadPolicy;
   readonly sender: Sender;
   readonly intake: Intake;
+  /** Decrypted private mutes, in memory only (never logged). */
+  readonly privateMutes: PrivateMuteCache;
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
@@ -56,6 +62,9 @@ export class Gateway {
     this.logger = opts.logger ?? createLogger({ level: config.logLevel, salt: config.logSalt });
     this.store = new Store(config.dbPath);
     this.policy = opts.policy ?? policyFromConfig(config.mayRead);
+    this.privateMutes = new PrivateMuteCache(config.secretKey, {
+      onError: () => this.metrics.inc("nostr_push_private_mutes_unreadable_total"),
+    });
     this.sender = new Sender({
       store: this.store,
       config,
@@ -75,6 +84,7 @@ export class Gateway {
       logger: this.logger,
       onQueued: () => this.sender.kick(),
       now: this.now,
+      privateMutes: this.privateMutes,
     });
     this.watchers = config.attachedRelays.map(
       (url) =>
@@ -98,8 +108,9 @@ export class Gateway {
       bridge,
       now: this.now,
       metadata: () => this.metadata(),
+      privateMutes: this.privateMutes,
       onChanged: (sub) => this.#forEachWatcher((w) => w.setSubscription(sub)),
-      onRemoved: (id) => this.#forEachWatcher((w) => w.removeSubscription(id)),
+      onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.#forEachWatcher((w) => w.refreshSubscription(sub)),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
       diagnostics: (sub) => this.diagnostics(sub),
@@ -124,6 +135,34 @@ export class Gateway {
       "nostr_push_http_requests_total",
       "HTTP requests by registered route, method and status (429: rate limited or a limit)",
     );
+    this.metrics.describe(
+      "nostr_push_private_mutes_unreadable_total",
+      "Stored private mutes that no longer decrypt (applied as none)",
+    );
+  }
+
+  /** A subscription that is no longer stored: off the relays, out of the private-mute cache. */
+  #removed(id: string): void {
+    this.#forEachWatcher((w) => w.removeSubscription(id));
+    this.privateMutes.forget(id);
+  }
+
+  /**
+   * Stored private mutes are encrypted to the gateway pubkey: after a key change none of them
+   * decrypts, so all are cleared (clients see `has_private_mutes: false` and the pubkey change,
+   * and send them again). Runs before anything reads them.
+   */
+  #sweepPrivateMutes(): void {
+    const cleared = this.store.tx(() => {
+      const was = this.store.getMeta(PRIVATE_MUTES_KEY);
+      const n =
+        was !== undefined && was !== this.config.pubkey ? this.store.clearPrivateMutes() : 0;
+      this.store.setMeta(PRIVATE_MUTES_KEY, this.config.pubkey);
+      return n;
+    });
+    if (cleared > 0) {
+      this.logger.info("private mutes cleared after a gateway key change", { count: cleared });
+    }
   }
 
   #forEachWatcher(fn: (w: RelayWatcher) => void): void {
@@ -134,6 +173,7 @@ export class Gateway {
 
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
+    this.#sweepPrivateMutes();
     for (const sub of this.store.listSubscriptions("active")) {
       this.#forEachWatcher((w) => w.setSubscription(sub));
     }
@@ -197,7 +237,7 @@ export class Gateway {
         categories: [...(c.dm ? (["dm"] as const) : []), "reply", "mention", "repost", "reaction"],
         from: ["all", "follows", "none"],
         mutes: ["pubkeys"],
-        private_mutes: false,
+        private_mutes: c.privateMutes,
       },
       features: [],
       ...(c.contact ? { contact: c.contact } : {}),
@@ -234,6 +274,7 @@ export class Gateway {
       for (const id of w.subscriptionIds()) {
         if (!active.has(id)) {
           w.removeSubscription(id);
+          this.privateMutes.forget(id);
           this.logger.info("subscription no longer stored", { sub: id });
         }
       }
@@ -241,7 +282,7 @@ export class Gateway {
     for (const sub of subs) {
       if (sub.expires_at <= now) {
         this.store.deleteSubscription(sub.id);
-        this.#forEachWatcher((w) => w.removeSubscription(sub.id));
+        this.#removed(sub.id);
         this.logger.info("subscription expired", { sub: sub.id });
         continue;
       }

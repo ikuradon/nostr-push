@@ -49,6 +49,7 @@ import type { GatewayConfig } from "../config.ts";
 import type { Store, SubscriptionRow } from "../db.ts";
 import type { Logger } from "../log.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
+import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
 import { ApiError, badRequest, notFound } from "./errors.ts";
 import { type Request, type Response, Router } from "./server.ts";
 
@@ -59,6 +60,8 @@ export interface ApiContext {
   bridge: BridgeVerifier;
   now(): number;
   metadata(): GatewayMetadata;
+  /** Decrypted private mutes (a cleared payload is dropped at once). */
+  privateMutes?: PrivateMuteCache;
   /** Subscription created, changed, revived or activated: refresh relay REQs. */
   onChanged(sub: SubscriptionRow): void;
   /** Subscription deleted: drop REQs. */
@@ -277,6 +280,34 @@ export const buildRouter = (ctx: ApiContext): Router => {
     lists: store.listRefs(sub.id),
   });
 
+  /**
+   * A private-mutes payload from `pubkey`, checked by decrypting it (in memory only). The
+   * messages are fixed: nothing of the payload or its plaintext is echoed or logged.
+   */
+  const checkPrivateMutes = (pubkey: string, payload: unknown): string | undefined => {
+    if (typeof payload !== "string") {
+      return undefined;
+    }
+    if (!ctx.metadata().preferences.private_mutes) {
+      throw new ApiError(400, "preference", "private_mutes not advertised");
+    }
+    const read = readPrivateMutes(
+      config.secretKey,
+      pubkey,
+      payload,
+      config.limits.max_mute_entries,
+    );
+    if (read === "too_many") {
+      throw new ApiError(400, "too_many", "too many private mutes");
+    }
+    if (read === "malformed") {
+      throw badRequest(
+        "private_mutes must be a NIP-44 payload from the user to the gateway pubkey holding a JSON array of tags",
+      );
+    }
+    return payload;
+  };
+
   const ok = (body?: unknown, status = 200): Response =>
     body === undefined ? { status } : { status, body };
 
@@ -301,9 +332,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     checkAccess(pubkey);
     const vapidKey = checkVapid(body.vapid_public_key);
     const keys = checkKeys(body.keys);
-    if (body.private_mutes !== undefined && !ctx.metadata().preferences.private_mutes) {
-      throw new ApiError(400, "preference", "private_mutes not advertised");
-    }
+    // Checked on every create, also a re-create, which then ignores it (stored settings stay).
+    const privateMutes = checkPrivateMutes(pubkey, body.private_mutes);
     checkPrefs(body);
     const { activation } = await checkEndpoint(
       body.endpoint,
@@ -383,7 +413,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       expires_at: grantExpiry(body.expires_at),
       preferences: fillPreferences(body.preferences, meta.preferences),
       relays: offeredRelays(fillRelays(body.relays), unsupported),
-      private_mutes: null,
+      private_mutes: privateMutes ?? null,
       token_hash: hashToken(token),
       last_delivery_at: null,
       expiring_sent: 0,
@@ -434,9 +464,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (body.generation !== sub.generation + 1) {
       throw new ApiError(409, "generation", "stale generation", { generation: sub.generation });
     }
-    if (typeof body.private_mutes === "string" && !ctx.metadata().preferences.private_mutes) {
-      throw new ApiError(400, "preference", "private_mutes not advertised");
-    }
+    const privateMutes = checkPrivateMutes(sub.pubkey, body.private_mutes);
     checkPrefs(body);
     const lists = checkLists(sub.pubkey, body.lists);
     const meta = ctx.metadata();
@@ -451,8 +479,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (body.label !== undefined) {
       fields.label = body.label;
     }
-    if (body.private_mutes === null) {
-      fields.private_mutes = null;
+    if (body.private_mutes === null || privateMutes !== undefined) {
+      fields.private_mutes = privateMutes ?? null;
     }
     store.tx(() => {
       store.updateSubscription(sub.id, fields);
@@ -461,6 +489,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
       }
     });
     const updated = store.getSubscription(sub.id) as SubscriptionRow;
+    if (body.private_mutes === null) {
+      ctx.privateMutes?.forget(sub.id);
+    }
     if (body.preferences || body.relays) {
       ctx.onChanged(updated);
     }

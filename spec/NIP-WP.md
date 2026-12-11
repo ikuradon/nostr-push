@@ -102,7 +102,7 @@ JSON over HTTPS, paths relative to `api`. Times are integer Unix seconds. `vapid
 
 - Required: `endpoint`, `keys`, `vapid_public_key`, which MUST be a key the gateway accepts for new subscriptions. `bridge_proof` is required for a proof-required origin.
 - `create_id` (optional): client-generated, at least 128 random bits, unpadded base64url. Stored from the first create and returned in Settings; a re-create does not change it.
-- Arrays over `max_extra_relays`, `max_mute_entries` or `max_suppress_ids` get `400 too_many`. A category, `from` value or mute type not advertised in `preferences` gets `400 preference`.
+- Arrays over `max_extra_relays`, `max_mute_entries` or `max_suppress_ids` get `400 too_many`. A category, `from` value or mute type not advertised in `preferences` gets `400 preference`. Before this check, a gateway MAY translate a sender filter from an earlier draft into equivalent current preferences.
 - Defaults: a present `preferences` or `relays` object (in create or PATCH) replaces the stored one as a whole; members it omits take defaults. `categories`: all advertised except `dm`; `from`: `"all"`; `mutes`: none; `public_mute_list`: `true`; `attached`: `true`; other sources off or empty; `label`: `null`; `expires_at`: the maximum.
 - `lists`: complete signed event objects (NIP-01) by the user, of kinds `3`, `10000`, `10002`, `10050` (and `0` for zaps). The gateway verifies them (`400` on failure) and keeps the newest per kind.
 - `refetch` is consent for the gateway to fetch a missing callback event anonymously from that relay.

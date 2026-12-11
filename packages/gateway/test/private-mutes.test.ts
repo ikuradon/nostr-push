@@ -16,7 +16,13 @@ import { runAdmin } from "../src/admin.ts";
 import { loadConfig, makeConfig } from "../src/config.ts";
 import { PRIVATE_MUTES_KEY } from "../src/gateway.ts";
 import { MAX_PAYLOAD_CHARS, PrivateMuteCache, readPrivateMutes } from "../src/private-mutes.ts";
-import { createHarness, type Harness, note, waitFor } from "./support/harness.ts";
+import {
+  createHarness,
+  type Harness,
+  note,
+  TEST_METRICS_TOKEN,
+  waitFor,
+} from "./support/harness.ts";
 
 const GATEWAY_PUBKEY = getPublicKey(TEST_SECRET_KEYS.gateway);
 
@@ -150,7 +156,7 @@ describe("private mutes payloads", () => {
 });
 
 describe("PRIVATE_MUTES setting", () => {
-  it("is off unless set to 1", async () => {
+  it("is off unless set to 1, and needs a metrics token", async () => {
     const vapid = await generateVapidKeys();
     const env = (over: Record<string, string>) => ({
       GATEWAY_ORIGIN: "https://push.example.com",
@@ -164,7 +170,23 @@ describe("PRIVATE_MUTES setting", () => {
     });
     expect(loadConfig(env({})).privateMutes).toBe(false);
     expect(loadConfig(env({ PRIVATE_MUTES: "0" })).privateMutes).toBe(false);
-    expect(loadConfig(env({ PRIVATE_MUTES: "1" })).privateMutes).toBe(true);
+    const token = "0123456789abcdef";
+    expect(loadConfig(env({ PRIVATE_MUTES: "1", METRICS_TOKEN: token }))).toMatchObject({
+      privateMutes: true,
+      metricsToken: token,
+    });
+    expect(() => loadConfig(env({ PRIVATE_MUTES: "1" }))).toThrow(/needs METRICS_TOKEN/);
+    expect(() => loadConfig(env({ PRIVATE_MUTES: "1", METRICS_TOKEN: "" }))).toThrow(
+      /needs METRICS_TOKEN/,
+    );
+    expect(() => loadConfig(env({ METRICS_TOKEN: "short" }))).toThrow(/at least 16/);
+    expect(loadConfig(env({})).metricsToken).toBeNull();
+    // The message names the variable, never the value.
+    try {
+      loadConfig(env({ METRICS_TOKEN: "shortsecret" }));
+    } catch (e) {
+      expect(String(e)).not.toContain("shortsecret");
+    }
     expect(() => loadConfig(env({ PRIVATE_MUTES: "yes" }))).toThrow(/PRIVATE_MUTES must be 0 or 1/);
     expect(
       makeConfig({
@@ -201,6 +223,20 @@ describe("gateway with private mutes", () => {
   let sid = "";
 
   const fromOf = () => h.push.for("alice").map((p) => p.from);
+
+  it("with private mutes, /metrics needs the metrics token", async () => {
+    await h.start({ privateMutes: true });
+    const url = `http://127.0.0.1:${h.gateway.port}/metrics`;
+    const get = (auth?: string) => fetch(url, auth ? { headers: { authorization: auth } } : {});
+    const anonymous = await get();
+    expect(anonymous.status).toBe(401);
+    expect(await anonymous.text()).not.toContain("nostr_push_");
+    expect((await get("Bearer wrong-token-of-some-length")).status).toBe(401);
+    expect((await get(TEST_METRICS_TOKEN)).status).toBe(401);
+    const ok = await get(`Bearer ${TEST_METRICS_TOKEN}`);
+    expect(ok.status).toBe(200);
+    expect(await ok.text()).toContain("nostr_push_http_requests_total");
+  });
 
   it("is not advertised by default and a payload is refused", async () => {
     await h.start();

@@ -60,6 +60,11 @@ export interface GatewayConfig {
    * stored payloads (`nostr-push-admin clear-private-mutes` purges them).
    */
   privateMutes: boolean;
+  /**
+   * `METRICS_TOKEN`: when set, `GET /metrics` needs `Authorization: Bearer <token>`. Required
+   * with private mutes: delivery counters on a quiet gateway can reveal a mute decision.
+   */
+  metricsToken: string | null;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -417,6 +422,14 @@ export const makeConfig = (
     throw new Error("max_payload_bytes must be between 256 and 4079");
   }
   const capacity = { maxSubscriptions: 0, maxPubkeys: 0, ...c.capacity };
+  const privateMutes = c.privateMutes ?? false;
+  const metricsToken = c.metricsToken || null;
+  if (metricsToken !== null && metricsToken.length < 16) {
+    throw new Error("METRICS_TOKEN must be at least 16 characters");
+  }
+  if (privateMutes && metricsToken === null) {
+    throw new Error("PRIVATE_MUTES=1 needs METRICS_TOKEN (metrics can reveal mute decisions)");
+  }
   const rateLimitPerMinute = c.rateLimitPerMinute ?? 600;
   if (!Number.isSafeInteger(rateLimitPerMinute) || rateLimitPerMinute < 1) {
     throw new Error("RATE_LIMIT_PER_MINUTE must be a positive integer");
@@ -450,7 +463,8 @@ export const makeConfig = (
     mayRead: c.mayRead ?? { type: "deny" },
     dm: c.dm ?? (c.mayRead ?? { type: "deny" }).type !== "deny",
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
-    privateMutes: c.privateMutes ?? false,
+    privateMutes,
+    metricsToken,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -526,6 +540,7 @@ export const loadConfig = (
     ...(dm !== undefined ? { dm } : {}),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
     privateMutes: flag("PRIVATE_MUTES", env.PRIVATE_MUTES, false),
+    metricsToken: env.METRICS_TOKEN || null,
     logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",

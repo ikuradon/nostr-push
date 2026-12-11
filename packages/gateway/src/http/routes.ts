@@ -323,11 +323,23 @@ export const buildRouter = (ctx: ApiContext): Router => {
     const h = ctx.health();
     return { status: h.ok ? 200 : 503, body: h };
   });
-  r.add("GET", "/metrics", () => ({
-    status: 200,
-    text: ctx.metricsText(),
-    contentType: "text/plain; version=0.0.4",
-  }));
+  /** `METRICS_TOKEN`, compared as SHA-256 digests (constant time, any length). */
+  const metricsAllowed = (req: Request): boolean => {
+    if (config.metricsToken === null) {
+      return true;
+    }
+    const given = createHash("sha256")
+      .update(bearerToken(req) ?? "")
+      .digest();
+    return timingSafeEqual(given, createHash("sha256").update(config.metricsToken).digest());
+  };
+
+  r.add("GET", "/metrics", (req) => {
+    if (!metricsAllowed(req)) {
+      throw new ApiError(401, "invalid_token", "metrics token required");
+    }
+    return { status: 200, text: ctx.metricsText(), contentType: "text/plain; version=0.0.4" };
+  });
 
   // --- subscriptions ----------------------------------------------------------------
 

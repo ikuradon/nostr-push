@@ -196,6 +196,10 @@ available in CI.
   preflights, unknown routes and wrong methods are not counted);
   over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
   every client shares the proxy's address.
+- **Metrics access.** `GET /metrics` is open unless `METRICS_TOKEN` is set (at least 16
+  characters): then it needs `Authorization: Bearer <token>` (compared in constant time, `401`
+  otherwise). `PRIVATE_MUTES=1` refuses to start without it, because on a quiet gateway the
+  delivery counters can show whether one event was muted.
 - **HTTP metrics.** `nostr_push_http_requests_total{route,method,status}`: the route is the
   registered pattern (`/v1/subscriptions/:id`, never an id; `unmatched` for none), so `429`s
   from the rate limit and from limits show per route.
@@ -215,7 +219,7 @@ available in CI.
   their senders, in addition to explicit mutes and the public list, decrypted lazily into a
   bounded in-memory cache. Other tags are ignored. Nothing of a payload or its plaintext is
   logged, echoed, counted per user or shown in diagnostics or `admin list`. Operators can read
-  these lists, so say so in the terms.
+  these lists, so say so in the terms. Needs `METRICS_TOKEN` (see Metrics access).
   - **Key.** The same key as NIP-42 AUTH (the NIP has one gateway `pubkey`). Back it up
     encrypted, apart from database backups: a database copy alone does not reveal private
     mutes. A new key clears every stored payload on the next start (logged as a count); SDK

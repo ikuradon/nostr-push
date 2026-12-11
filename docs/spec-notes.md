@@ -243,4 +243,7 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     other settings (13): only whether the gateway offers private mutes is checked there
     (`400 preference`), not the payload. When the gateway key changes, stored payloads no longer decrypt and are
     cleared at startup (`has_private_mutes` turns `false`); turning the feature off keeps them
-    unapplied, and an operator command deletes them.
+    unapplied, and an operator command deletes them. The gateway refuses to start with private
+    mutes unless `/metrics` needs a token (`METRICS_TOKEN`): its counters move with each
+    delivery decision, so on a quiet gateway a public endpoint could show that one event was
+    muted.

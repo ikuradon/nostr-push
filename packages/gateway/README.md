@@ -213,13 +213,13 @@ available in CI.
 - **Private mutes** (`PRIVATE_MUTES=1`, default off; `src/private-mutes.ts`). The gateway then
   advertises `private_mutes: true` and takes a NIP-44 v2 payload from the user to the gateway
   `pubkey` (the `GATEWAY_SECRET_KEY` key) in create and PATCH (a re-create ignores it). It
-  decrypts it to check it (a JSON
-  array of tags; `400 bad_request` with a fixed message, or `400 too_many` over
-  `max_mute_entries` `p` tags) and stores the ciphertext only. At match time the `p` tags mute
-  their senders, in addition to explicit mutes and the public list, decrypted lazily into a
-  bounded in-memory cache. Other tags are ignored. Nothing of a payload or its plaintext is
-  logged, echoed, counted per user or shown in diagnostics or `admin list`. Operators can read
-  these lists, so say so in the terms. Needs `METRICS_TOKEN` (see Metrics access).
+  decrypts it to check it (a JSON array of tags; `400 bad_request` with a fixed message, or `400
+  too_many` over `max_mute_entries` `p` tags) and stores the ciphertext only. At match time the
+  `p` tags mute their senders, in addition to explicit mutes and the public list, decrypted
+  lazily into a bounded in-memory cache. Other tags are ignored. Nothing of a payload or its
+  plaintext is logged, echoed, counted per user or shown in diagnostics or `admin list`.
+  Operators can read these lists, so say so in the terms. Needs `METRICS_TOKEN` (see Metrics
+  access).
   - **Key.** The same key as NIP-42 AUTH (the NIP has one gateway `pubkey`). Back it up
     encrypted, apart from database backups: a database copy alone does not reveal private
     mutes. A new key clears every stored payload on the next start (logged as a count); SDK

@@ -410,6 +410,17 @@ describe("gateway with private mutes", () => {
     });
     expect(again.id).toBe(sub.id);
     expect(h.gateway.store.getPrivateMutes(sub.id)).toBe(first);
+    // An expired row not yet collected: the payload is checked before anything is deleted.
+    h.gateway.store.updateSubscription(sub.id, { expires_at: h.gateway.now() - 1 });
+    const bad = await h.nip98(alice.sk, "POST", "/subscriptions", {
+      endpoint: dev.endpoint,
+      keys: dev.keys,
+      vapid_public_key: h.vapid.publicKey,
+      private_mutes: "!!!",
+    });
+    expect(bad.status).toBe(400);
+    expect(h.gateway.store.getSubscription(sub.id)).toBeTruthy();
+    h.gateway.store.updateSubscription(sub.id, { expires_at: h.gateway.now() + 3600 });
     // Not even checked: a payload for a retired gateway key renews like any re-create.
     const retired = await h.subscribe(alice.sk, dev, {
       private_mutes: seal(alice.sk, [["p", friend.pk]], getPublicKey(generateSecretKey())),
@@ -439,6 +450,15 @@ describe("gateway with private mutes", () => {
       private_mutes: payload,
     });
     expect(refused.body).toMatchObject({ error: "preference" });
+    // A re-create with a payload too: the token is not renewed.
+    const recreated = await h.nip98(alice.sk, "POST", "/subscriptions", {
+      endpoint: dev.endpoint,
+      keys: dev.keys,
+      vapid_public_key: h.vapid.publicKey,
+      private_mutes: payload,
+    });
+    expect(recreated.body).toMatchObject({ error: "preference" });
+    expect((await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`)).status).toBe(200);
     const clearedOff = await h.nip98(alice.sk, "PATCH", `/subscriptions/${other.id}`, {
       generation: 2,
       private_mutes: null,

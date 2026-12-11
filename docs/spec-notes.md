@@ -233,17 +233,16 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     reconnect.
 36. **Private mutes.** The NIP says only "a NIP-44 payload to the gateway `pubkey`". Readings
     the gateway picks: the sender is the subscriber (the conversation key is the gateway key
-    with the subscription's pubkey; NIP-44 carries no sender, so no other reading works
-    without a wire change); the payload is checked when it is set (v2 only, at most 87,472
-    characters, a JSON array of string arrays), else `400 bad_request` with a fixed message;
-    more `p` tags with a valid pubkey than `max_mute_entries` (repeats counted) is
-    `400 too_many`; `p` tags
+    with the subscription's pubkey; NIP-44 carries no sender, so no other reading works without
+    a wire change); the payload is checked when it is set (v2 only, at most 87,472 characters, a
+    JSON array of string arrays), else `400 bad_request` with a fixed message; more `p` tags
+    with a valid pubkey than `max_mute_entries` (repeats counted) is `400 too_many`; `p` tags
     apply while only `pubkeys` is advertised, other tags (and invalid `p`) are ignored. Private
     mutes apply whether or not `public_mute_list` is set. A re-create ignores the field like the
-    other settings (13): only whether the gateway offers private mutes is checked there
-    (`400 preference`), not the payload. When the gateway key changes, stored payloads no longer decrypt and are
-    cleared at startup (`has_private_mutes` turns `false`); turning the feature off keeps them
-    unapplied, and an operator command deletes them. The gateway refuses to start with private
-    mutes unless `/metrics` needs a token (`METRICS_TOKEN`): its counters move with each
-    delivery decision, so on a quiet gateway a public endpoint could show that one event was
-    muted.
+    other settings (13): only whether the gateway offers private mutes is checked there (`400
+    preference`), not the payload. When the gateway key changes, stored payloads no longer
+    decrypt and are cleared at startup (`has_private_mutes` turns `false`); turning the feature
+    off keeps them unapplied, and an operator command deletes them. The gateway refuses to start
+    with private mutes unless `/metrics` needs a token (`METRICS_TOKEN`): its counters move with
+    each delivery decision, so on a quiet gateway a public endpoint could show that one event
+    was muted.

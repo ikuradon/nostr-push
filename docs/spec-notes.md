@@ -254,5 +254,6 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     `none` without advertising it (`checkPreferences`), and the gateway stores what it meant
     (`dropLegacyOff`: the category leaves `categories`, the entry leaves `from`), so the
     Settings response already shows the category off. Schema 4 rewrites stored rows the same way
-    and keeps `generation`. A transition reading, not a wire value: clients never send it, and a
-    gateway may drop it once no client does.
+    and keeps `generation`. This helps only clients that send `none` without checking metadata;
+    an earlier managed SDK stops sending it once it is not advertised. A transition reading, not
+    a wire value: clients never send it, and a gateway may drop it once no client does.

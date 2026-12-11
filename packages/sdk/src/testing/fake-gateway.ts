@@ -208,6 +208,11 @@ export class FakeGateway {
 
   /** The decrypted `p` pubkeys, or the gateway's error code. */
   #readPrivateMutes(sender: string, payload: unknown): string[] | string {
+    // The NIP-44 v2 payload bounds, checked before decrypting (as the gateway).
+    const n = String(payload).length;
+    if (n < 132 || n > 87472) {
+      return "bad_request";
+    }
     let tags: unknown;
     try {
       tags = JSON.parse((this.decryptPrivateMutes as PrivateMuteDecrypt)(String(payload), sender));
@@ -220,15 +225,12 @@ export class FakeGateway {
     ) {
       return "bad_request";
     }
-    const p = [
-      ...new Set(
-        (tags as string[][])
-          .filter((t) => t[0] === "p" && /^[0-9a-f]{64}$/.test(t[1] ?? ""))
-          .map((t) => t[1] as string),
-      ),
-    ];
+    const valid = (tags as string[][])
+      .filter((t) => t[0] === "p" && /^[0-9a-f]{64}$/.test(t[1] ?? ""))
+      .map((t) => t[1] as string);
+    // Repeats count toward the limit (as the gateway).
     const max = this.meta.limits?.max_mute_entries;
-    return max !== undefined && p.length > max ? "too_many" : p;
+    return max !== undefined && valid.length > max ? "too_many" : [...new Set(valid)];
   }
 
   /**
@@ -236,8 +238,11 @@ export class FakeGateway {
    * `offered`: only whether they are advertised (a re-create, which ignores the payload).
    */
   #privateMutesProblem(sender: string, payload: unknown, offered = false): Response | undefined {
-    if (typeof payload !== "string") {
+    if (payload === undefined || payload === null) {
       return undefined;
+    }
+    if (typeof payload !== "string") {
+      return this.#json(400, { error: "bad_request" });
     }
     if (!this.meta.preferences.private_mutes || !this.decryptPrivateMutes) {
       return this.#json(400, { error: "preference" });
@@ -454,6 +459,9 @@ export class FakeGateway {
         if (refused) {
           return refused;
         }
+        if (!this.#putLists(sub, parsed.lists)) {
+          return this.#json(400, { error: "bad_request" });
+        }
         if (parsed.private_mutes !== undefined) {
           if (parsed.private_mutes === null) {
             delete sub.privateMutes;
@@ -461,9 +469,6 @@ export class FakeGateway {
             sub.privateMutes = parsed.private_mutes;
           }
           sub.settings.has_private_mutes = sub.privateMutes !== undefined;
-        }
-        if (!this.#putLists(sub, parsed.lists)) {
-          return this.#json(400, { error: "bad_request" });
         }
         if (parsed.preferences) {
           sub.settings.preferences = fillPreferences(parsed.preferences, this.meta.preferences);
@@ -578,7 +583,7 @@ export class FakeGateway {
       relays: offeredRelays(fillRelays(b.relays), unsupported),
       callbacks: {},
       unsupported,
-      has_private_mutes: b.private_mutes !== undefined,
+      has_private_mutes: typeof b.private_mutes === "string",
       lists: [],
     };
     const token = randomId(256);
@@ -587,7 +592,7 @@ export class FakeGateway {
       endpoint: b.endpoint,
       token,
       settings,
-      ...(b.private_mutes !== undefined ? { privateMutes: b.private_mutes } : {}),
+      ...(typeof b.private_mutes === "string" ? { privateMutes: b.private_mutes } : {}),
     };
     if (!this.#putLists(sub, b.lists)) {
       return this.#json(400, { error: "bad_request" });

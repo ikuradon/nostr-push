@@ -1350,8 +1350,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
       "repair",
       "repair",
       async () => {
-        const out = await keep.repair(this, { allowSubscribe: true });
         const account = this.#account as string;
+        const out = await keep.repair(this, { allowSubscribe: true });
         // Then a clear or the private mute list the gateway lacks (design 263 §5.3).
         const synced = out.ok
           ? await this.lock(async () =>

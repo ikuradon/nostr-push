@@ -3,7 +3,7 @@ import type { Nip07Signer, Relays, Settings } from "@nostr-push/protocol";
 import type { RoutingRecord } from "@nostr-push/sw/store";
 import { neverSigner } from "../binding.ts";
 import type { CreateResult, NostrPushClient, PushSubscriptionJson } from "../client.ts";
-import { EndpointExistsError } from "../errors.ts";
+import { EndpointExistsError, NostrPushError } from "../errors.ts";
 import { classifyError, type FailOutcome, fail, type Outcome, ok } from "../outcome.ts";
 import { subscribeWithKey, subscriptionJson, subscriptionVapidKey } from "../push.ts";
 import { retryRetiredDeletes } from "../switch.ts";
@@ -363,14 +363,23 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
     const wire = wireOf(wanted, loaded, consent, false);
     const client = ctx.client(signer, loaded, account);
     // The private mute list goes in the create (one encrypt prompt) when opted in here.
-    const privateMutes = await carryPrivateMutes(ctx, account, a, loaded, signer.nip44?.encrypt);
-    let result: CreateResult;
-    try {
-      result = await client.create({
+    let privateMutes = await carryPrivateMutes(ctx, account, a, loaded, signer.nip44);
+    const create = (pm?: string) =>
+      client.create({
         subscription,
         vapidPublicKey: loaded.key,
         preferences: createPreferences(wire),
-        ...(privateMutes ? { privateMutes } : {}),
+        ...(pm ? { privateMutes: pm } : {}),
+      });
+    let result: CreateResult;
+    try {
+      // A gateway refusing the list (`400`) does not stop push: created without it (stale).
+      result = await create(privateMutes).catch((e) => {
+        if (!privateMutes || !(e instanceof NostrPushError && e.status === 400)) {
+          throw e;
+        }
+        privateMutes = undefined;
+        return create();
       });
     } catch (e) {
       const out = classifyError(e);

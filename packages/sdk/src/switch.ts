@@ -187,7 +187,9 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
     const mutes = account.privateMutes && privateList(account.privateMutes);
     const privateMutes =
       mutes && mutes !== "[]" && meta.preferences.private_mutes
-        ? await account.signer.nip44?.encrypt(meta.pubkey, mutes).catch(() => undefined)
+        ? await Promise.resolve()
+            .then(() => account.signer.nip44?.encrypt(meta.pubkey, mutes))
+            .catch(() => undefined)
         : undefined;
     try {
       const result = await client.create({

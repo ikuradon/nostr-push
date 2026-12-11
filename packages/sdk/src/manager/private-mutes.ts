@@ -4,7 +4,7 @@
  * `pubkey` with the signer's `nip44.encrypt` and PATCHes them. Only a salted digest of the list
  * is persisted, never the list.
  */
-import { randomId, sha256Hex } from "@nostr-push/protocol";
+import { type Nip07Signer, randomId, sha256Hex } from "@nostr-push/protocol";
 import { fail, type Outcome, ok } from "../outcome.ts";
 import { privateList } from "../private-list.ts";
 import type { Ctx } from "./context.ts";
@@ -42,12 +42,17 @@ const upToDate = (a: AccountState, gw: LoadedGateway | undefined): boolean => {
   const r = a.privateMutes;
   const sent = r?.sent;
   const want = r?.digest !== null;
+  const held = a.applied?.id === a.sub ? a.applied?.hasPrivateMutes : undefined;
+  // Nothing wanted and none held (e.g. a new subscription): in line without a send.
+  if (!want && held === false) {
+    return true;
+  }
   return (
     sent !== undefined &&
     sent.sub === a.sub &&
     sent.digest === r?.digest &&
     (!gw || sent.pubkey === gw.meta.pubkey) &&
-    (a.applied?.id !== a.sub || (a.applied?.hasPrivateMutes ?? want) === want)
+    (held ?? want) === want
   );
 };
 
@@ -76,13 +81,13 @@ export const carryPrivateMutes = async (
   account: string,
   a: AccountState | undefined,
   gw: LoadedGateway,
-  encrypt: ((pubkey: string, text: string) => Promise<string>) | undefined,
+  nip44: Nip07Signer["nip44"],
 ): Promise<string | undefined> => {
   const r = a?.privateMutes;
   const json = ctx.privateLists.get(account);
   if (
     !r ||
-    !encrypt ||
+    !nip44 ||
     r.gateway !== gw.origin ||
     !gw.info.privateMutes ||
     r.digest === null ||
@@ -91,7 +96,10 @@ export const carryPrivateMutes = async (
   ) {
     return undefined;
   }
-  return encrypt(gw.meta.pubkey, json).catch(() => undefined);
+  // Called as a method; a synchronous throw counts as a refusal too.
+  return Promise.resolve()
+    .then(() => nip44.encrypt(gw.meta.pubkey, json))
+    .catch(() => undefined);
 };
 
 /** `sent` after a create that carried the wanted list (`payload`) and made a new subscription. */
@@ -145,8 +153,8 @@ export const syncPrivateMutes = async (
   if (!signer) {
     return fail("signerUnavailable");
   }
-  const encrypt = signer.nip44?.encrypt;
-  if (!clearing && r.digest !== null && !encrypt) {
+  const nip44 = signer.nip44;
+  if (!clearing && r.digest !== null && !nip44) {
     return fail("signerUnavailable", { detail: "noNip44" });
   }
   let settings: Awaited<ReturnType<ReturnType<Ctx["client"]>["modify"]>>;
@@ -154,7 +162,7 @@ export const syncPrivateMutes = async (
     const payload =
       clearing || r.digest === null
         ? null
-        : await (encrypt as NonNullable<typeof encrypt>)(gw.meta.pubkey, json as string);
+        : await (nip44 as NonNullable<typeof nip44>).encrypt(gw.meta.pubkey, json as string);
     settings = await ctx
       .client(signer, gw, account)
       .modify(live.sub, () => ({ private_mutes: payload }));

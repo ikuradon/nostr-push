@@ -256,7 +256,50 @@ describe("setPrivateMutes", () => {
     expect(t.push.state.privateMutes).toMatchObject({ on: true, held: false, stale: true });
   });
 
-  it("a 200 re-create keeps the gateway's list and sends nothing; a repair re-create sends it again", async () => {
+  it("an encrypt that throws at once (no NIP-44 in the extension): enable and the call still settle", async () => {
+    const { t, signer } = await setup({ enable: false });
+    await t.push.setPrivateMutes([["p", M1]], ACK);
+    signer.nip44.encrypt = () => {
+      throw new Error("signer has no nip44");
+    };
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    expect(t.push.state.privateMutes).toMatchObject({ on: true, stale: true });
+    expect((await t.push.setPrivateMutes([["p", M1]])).ok).toBe(false);
+    expect(patches(t)).toHaveLength(0);
+  });
+
+  it("a gateway refusing the carried list (400): created without it, stale", async () => {
+    const { t, gateway } = await setup({ enable: false });
+    await t.push.setPrivateMutes(
+      [
+        ["p", M1],
+        ["p", M2],
+      ],
+      ACK,
+    );
+    gateway.meta.limits = { ...gateway.meta.limits, max_mute_entries: 1 };
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    expect(t.gateway.bodies("POST", CREATE)).toHaveLength(2);
+    expect(gateway.privateMutes(subId(t))).toBeNull();
+    expect(t.push.state.privateMutes).toMatchObject({ on: true, held: false, stale: true });
+  });
+
+  it("an empty wanted list (only words): in line after enable, nothing to send", async () => {
+    const { t, counts } = await setup({ enable: false });
+    await t.push.setPrivateMutes([["word", "x"]], ACK);
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    expect(t.push.state.privateMutes).toEqual({
+      on: true,
+      held: false,
+      stale: false,
+      clearing: false,
+    });
+    expect(await t.push.repair()).toMatchObject({ ok: true });
+    expect(patches(t)).toHaveLength(0);
+    expect(counts.encrypt).toBe(0);
+  });
+
+  it("a repair re-create (201 after 404) sends the list again", async () => {
     const { t, gateway, counts } = await setup();
     await t.push.setPrivateMutes([["p", M1]], ACK);
     // Lost: the gateway deleted it (404) → repair re-creates (201) and sends the list.
@@ -322,6 +365,11 @@ describe("setPrivateMutes", () => {
     t.gateway.elsewhere = other.fetch;
     expect((await t.push.setGateway(other.origin)).ok).toBe(true);
     expect(await t.push.setPrivateMutes([["p", M1]])).toMatchObject({ detail: "notOptedIn" });
+    // Nor into a create there.
+    expect((await t.push.enable({ categories: ["reply"] })).ok).toBe(true);
+    const body = other.bodies("POST", CREATE).at(-1) as { private_mutes?: string };
+    expect(body).toBeDefined();
+    expect(body.private_mutes).toBeUndefined();
   });
 
   it("cross-tab: the state is shared, the list is not; a tab with an older list sends nothing", async () => {
@@ -364,6 +412,62 @@ describe("setPrivateMutes", () => {
 });
 
 describe("switchGateway with private mutes", () => {
+  it("a gateway without them is a loss and gets no field; a throwing encrypt does not stop the switch", async () => {
+    const from = createFakeGateway({ origin: "https://old.example.com" });
+    const plainTo = createFakeGateway({ origin: "https://new.example.com" });
+    const fetch: typeof globalThis.fetch = (input, init) =>
+      String(input).startsWith(plainTo.origin)
+        ? plainTo.fetch(input, init)
+        : from.fetch(input, init);
+    const store = new MemoryRecordStore();
+    const subscription = {
+      endpoint: "https://push.example.net/old",
+      keys: { p256dh: "BAAA", auth: "AAAA" },
+    };
+    const { signer } = nip44Signer();
+    await new NostrPushClient({ gateway: from.origin, store, signer, fetch }).create({
+      subscription,
+    });
+    let shown: unknown[] = [];
+    const result = await switchGateway({
+      gateway: plainTo.origin,
+      accounts: [{ signer, privateMutes: [["p", M1]] }],
+      store,
+      fetch,
+      confirm: async (losses) => {
+        shown = losses;
+        return true;
+      },
+      obtainEndpoint: async () => ({
+        subscription: { ...subscription, endpoint: "https://push.example.net/new" },
+      }),
+    });
+    expect(result.status).toBe("switched");
+    expect(shown).toEqual([{ pubkey: await signer.getPublicKey(), type: "privateMutes" }]);
+    const body = plainTo.bodies("POST", CREATE).at(-1) as { private_mutes?: string };
+    expect(body.private_mutes).toBeUndefined();
+
+    // A signer whose encrypt throws synchronously: created without them.
+    const to = gatewayWithMutes("https://third.example.com");
+    const fetch2: typeof globalThis.fetch = (input, init) =>
+      String(input).startsWith(to.origin) ? to.fetch(input, init) : fetch(input, init);
+    signer.nip44.encrypt = () => {
+      throw new Error("signer has no nip44");
+    };
+    const again = await switchGateway({
+      gateway: to.origin,
+      accounts: [{ signer, privateMutes: [["p", M1]] }],
+      store,
+      fetch: fetch2,
+      confirm: async () => true,
+      obtainEndpoint: async () => ({
+        subscription: { ...subscription, endpoint: "https://push.example.net/third" },
+      }),
+    });
+    expect(again.status).toBe("switched");
+    expect(again.created[0]?.result.settings.has_private_mutes).toBe(false);
+  });
+
   it("encrypts the list to the new gateway's pubkey; without nip44 it is a loss", async () => {
     const from = createFakeGateway({ origin: "https://old.example.com" });
     const to = gatewayWithMutes("https://new.example.com");
@@ -439,6 +543,19 @@ describe("FakeGateway private mutes", () => {
     const again = await client.create({ subscription, privateMutes: "!!!" });
     expect(again.settings.id).toBe(first.settings.id);
     expect(gateway.privateMutes(first.settings.id)).toEqual([M1]);
+    // Repeated p tags count toward max_mute_entries, as at the gateway.
+    gateway.meta.limits = { ...gateway.meta.limits, max_mute_entries: 2 };
+    const twice = await signer.nip44.encrypt(
+      gateway.meta.pubkey,
+      JSON.stringify([
+        ["p", M1],
+        ["p", M1],
+        ["p", M1],
+      ]),
+    );
+    await expect(
+      client.modify(first.settings.id, () => ({ private_mutes: twice })),
+    ).rejects.toMatchObject({ status: 400, code: "too_many" });
     const cleared = await client.modify(first.settings.id, () => ({ private_mutes: null }));
     expect(cleared.has_private_mutes).toBe(false);
     expect(gateway.privateMutes(first.settings.id)).toBeNull();

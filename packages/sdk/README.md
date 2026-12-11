@@ -280,7 +280,9 @@ never stores them: only a salted digest is persisted, the list is kept in memory
   `null` call retries it. An empty list (`[]`) clears at the gateway but stays opted in.
 - **Outcomes.** `refused` with `notOffered` (the gateway does not offer them; never for
   `null`), `notOptedIn`, or `tooLarge` (over 65,535 bytes, about 900 accounts);
-  `signerUnavailable` with `noNip44` for a signer without `nip44`. `value` is the settings
+  `signerUnavailable` with `noNip44` for a signer object without `nip44` (with
+  `windowNostrSigner()` an extension without NIP-44 fails at the encrypt instead:
+  `signerUnavailable` or `refused`, as a refused prompt). `value` is the settings
   after a PATCH, `null` when nothing was sent.
 - **Kept in step.** `state.privateMutes.stale` is `true` while the gateway lacks the current
   list (after a failed send, a re-create, the gateway turning the feature off and on, or a new
@@ -876,8 +878,10 @@ the push server has), and
 ### Private mute list
 
 The app decrypts its own `kind:10000` (it does so anyway to hide muted accounts in its
-timeline) and passes the tags; content written with NIP-04 has `?iv=`. The opt-in comes from a
-settings toggle that showed `PRIVATE_MUTES_STATEMENTS`; the list load needs no `ack` after it.
+timeline) and passes the tags; content written with NIP-04 has `?iv=`. When it cannot decrypt
+(a refused prompt, a signer without that scheme), it passes nothing: an empty list would clear
+the user's private mutes at the gateway. The opt-in comes from a settings toggle that showed
+`PRIVATE_MUTES_STATEMENTS`; the list load needs no `ack` after it.
 
 ```ts
 // file: private-mutes.ts
@@ -885,24 +889,32 @@ import type { NostrEvent } from "@nostr-push/protocol";
 import { PRIVATE_MUTES_STATEMENTS } from "@nostr-push/sdk/manager";
 import { push } from "./push";
 
-/** The signer's decrypt functions (NIP-07 shape; NDK and nostr-tools signers have both). */
+/** The decrypt methods of the app's signer (NIP-07 `window.nostr` has this shape). */
 interface Decrypter {
   nip44?: { decrypt(pubkey: string, content: string): Promise<string> };
   nip04?: { decrypt(pubkey: string, content: string): Promise<string> };
 }
 
-/** The private tags of the user's own `kind:10000`, `[]` when it has none or cannot decrypt. */
-export const privateTags = async (signer: Decrypter, list: NostrEvent): Promise<string[][]> => {
+/**
+ * The private tags of the user's own `kind:10000`: `[]` when it has none, `undefined` when
+ * they cannot be read (then send nothing).
+ */
+export const privateTags = async (
+  signer: Decrypter,
+  list: NostrEvent,
+): Promise<string[][] | undefined> => {
   if (!list.content) {
     return [];
   }
-  const legacy = list.content.includes("?iv=");
-  const decrypt = legacy ? signer.nip04?.decrypt : signer.nip44?.decrypt;
   try {
-    const tags: unknown = JSON.parse((await decrypt?.(list.pubkey, list.content)) ?? "[]");
-    return Array.isArray(tags) ? (tags as string[][]) : [];
+    // Called as methods: a class-based signer needs its `this`.
+    const text = list.content.includes("?iv=")
+      ? await signer.nip04?.decrypt(list.pubkey, list.content)
+      : await signer.nip44?.decrypt(list.pubkey, list.content);
+    const tags: unknown = text === undefined ? undefined : JSON.parse(text);
+    return Array.isArray(tags) ? (tags as string[][]) : undefined;
   } catch {
-    return [];
+    return undefined;
   }
 };
 
@@ -915,17 +927,21 @@ export const togglePrivateMutes = async (
   signer: Decrypter,
   list: NostrEvent,
 ): Promise<boolean> => {
-  const r = on
-    ? await push.setPrivateMutes(await privateTags(signer, list), { operatorReads: true })
-    : await push.setPrivateMutes(null);
-  return r.ok;
+  if (!on) {
+    return (await push.setPrivateMutes(null)).ok;
+  }
+  const tags = await privateTags(signer, list);
+  return tags !== undefined && (await push.setPrivateMutes(tags, { operatorReads: true })).ok;
 };
 
 /** Every `kind:10000` the app loads, also from other clients: sent only when it changed. */
 export const onMuteList = async (signer: Decrypter, list: NostrEvent): Promise<void> => {
   await push.updateLists([list]).catch(() => {});
   if (push.state.privateMutes?.on) {
-    await push.setPrivateMutes(await privateTags(signer, list));
+    const tags = await privateTags(signer, list);
+    if (tags !== undefined) {
+      await push.setPrivateMutes(tags);
+    }
   }
 };
 ```

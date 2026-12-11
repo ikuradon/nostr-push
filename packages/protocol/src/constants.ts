@@ -30,9 +30,17 @@ export type Category = (typeof CATEGORIES)[number];
 /** Payload-only category value (exempt from the advertised vocabulary). */
 export const TEST_CATEGORY = "test";
 
-export const FROM_VALUES = ["all", "follows", "none"] as const;
-/** `followers` is reserved by the NIP. */
+/**
+ * `followers` is reserved by the NIP. The legacy `none` (category off, dropped from NIP-WP) is
+ * no value: see `LEGACY_FROM_OFF`.
+ */
+export const FROM_VALUES = ["all", "follows"] as const;
 export type FromValue = (typeof FROM_VALUES)[number] | "followers";
+/**
+ * A sender filter value older clients send for "category off". Gateways accept it without
+ * advertising it and store the category as left out of `categories` (GUIDE §1.3).
+ */
+export const LEGACY_FROM_OFF = "none";
 
 export const MUTE_TYPES = ["pubkeys", "words", "threads"] as const;
 export type MuteType = (typeof MUTE_TYPES)[number];

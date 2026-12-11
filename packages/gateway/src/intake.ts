@@ -250,10 +250,9 @@ export class Intake {
       // pubkey mutes (direct and public list) still apply there.
       return event.kind === KIND.dm && this.#muted(sub, event) ? "muted" : undefined;
     }
+    // `all` or `follows`: anything else (`followers`, and a legacy `none` that predates the
+    // database upgrade) lets nothing through.
     const from = fromFor(prefs, category);
-    if (from === "none") {
-      return "filtered";
-    }
     if (from === "follows") {
       const contacts = store.getList(sub.id, KIND.contacts);
       if (!contacts || !tagValues(contacts, "p").includes(event.pubkey)) {

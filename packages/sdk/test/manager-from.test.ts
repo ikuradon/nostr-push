@@ -2,6 +2,7 @@
 import { sampleMetadata } from "@nostr-push/protocol/fixtures";
 import { createTestPush, FakeGateway, type TestPush } from "@nostr-push/sdk/testing";
 import { describe, expect, it } from "vitest";
+import { normalize, STATE_KEY } from "../src/manager/state.ts";
 
 const CREATE = /^\/v1\/subscriptions$/;
 const ONE = /^\/v1\/subscriptions\/[^/]+$/;
@@ -30,9 +31,11 @@ const subOf = (t: TestPush) => {
 type Prefs = { preferences: { from?: unknown; categories?: string[]; mutes?: unknown } };
 
 describe("setFrom", () => {
-  it("throws TypeError for values outside all/follows/none and for dm or unknown keys", async () => {
+  it("throws TypeError for values outside all/follows (also none) and for dm or unknown keys", async () => {
     const t = await ready();
     for (const bad of [
+      "none",
+      { reply: "none" },
       "followers",
       "x",
       1,
@@ -44,6 +47,8 @@ describe("setFrom", () => {
       expect(() => t.push.setFrom(bad as never)).toThrow(TypeError);
     }
     expect(() => t.push.enable({ from: "nobody" as never })).toThrow(TypeError);
+    expect(() => t.push.enable({ from: { reaction: "none" } as never })).toThrow(TypeError);
+    expect(t.push.state.gateway?.fromValues).toEqual(["all", "follows"]);
   });
 
   it("while on: PATCH sends the map and keeps the other members", async () => {
@@ -106,13 +111,14 @@ describe("setFrom", () => {
 
   it("the same filter again sends no PATCH", async () => {
     const t = await on();
-    await t.push.setFrom({ reply: "none" });
+    await t.push.setFrom({ reply: "follows" });
     const n = t.gateway.bodies("PATCH", ONE).length;
-    expect((await t.push.setFrom({ reply: "none" })).ok).toBe(true);
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(true);
     expect(t.gateway.bodies("PATCH", ONE).length).toBe(n);
   });
 
   it("a value the gateway does not offer is refused (notOffered), nothing stored or sent", async () => {
+    // An older gateway still advertising `none`: the SDK never offers it.
     const gateway = new FakeGateway(undefined, {
       preferences: { ...sampleMetadata.preferences, from: ["all", "none"] },
     });
@@ -125,7 +131,8 @@ describe("setFrom", () => {
     });
     expect(t.gateway.seen.length).toBe(n);
     expect(t.push.state.desired?.from).toBeUndefined();
-    expect((await t.push.setFrom({ reply: "none" })).ok).toBe(true);
+    expect(t.push.state.gateway?.fromValues).toEqual(["all"]);
+    expect((await t.push.setFrom({ reply: "all" })).ok).toBe(true);
   });
 
   it("while off: stored locally (value null); enable sends it in the create", async () => {
@@ -155,9 +162,9 @@ describe("setFrom", () => {
 
   it("enable({ from }) while already on is an edit (PATCH)", async () => {
     const t = await on();
-    expect((await t.push.enable({ from: { reply: "none" } })).ok).toBe(true);
+    expect((await t.push.enable({ from: { reply: "follows" } })).ok).toBe(true);
     expect((t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences.from).toEqual({
-      reply: "none",
+      reply: "follows",
     });
   });
 
@@ -195,5 +202,100 @@ describe("setFrom", () => {
     expect((await t.push.repair()).ok).toBe(true);
     const body = t.gateway.bodies("POST", CREATE).at(-1) as Prefs;
     expect(body.preferences.from).toEqual({ reply: "follows" });
+  });
+
+  it("a legacy none an older gateway holds reads as the category off, and stays off on edits", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.from = { reaction: "none" as never };
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.applied).toMatchObject({ categories: ["reply"] });
+    expect(t.push.state.applied?.from).toBeUndefined();
+    expect((await t.push.setFrom({ reply: "follows" })).ok).toBe(true);
+    expect((t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences).toMatchObject({
+      categories: ["reply"],
+      from: { reply: "follows" },
+    });
+  });
+});
+
+describe("a legacy none stored by an earlier SDK", () => {
+  const ACCOUNT = "a".repeat(64);
+  const load = (account: Record<string, unknown>) =>
+    normalize({ accounts: { [ACCOUNT]: account } }).accounts[ACCOUNT];
+
+  it("becomes the category off: left out of the chosen categories, its entry dropped", () => {
+    expect(
+      load({
+        enabled: true,
+        desired: {
+          categories: ["reply", "reaction"],
+          dm: false,
+          from: { reaction: "none", reply: "follows" },
+        },
+        applied: {
+          id: "s",
+          categories: ["reply", "reaction"],
+          dm: false,
+          from: { reaction: "none" },
+        },
+      }),
+    ).toMatchObject({
+      desired: { categories: ["reply"], dm: false, from: { reply: "follows" } },
+      applied: { categories: ["reply"] },
+    });
+  });
+
+  it("without chosen categories: what the gateway holds (else every public one) minus the off ones", () => {
+    expect(
+      load({
+        enabled: true,
+        desired: { dm: false, from: { reply: "none" } },
+        applied: { id: "s", categories: ["reply"], dm: false },
+      })?.desired,
+    ).toEqual({ categories: [], dm: false, from: {} });
+    expect(
+      load({ enabled: false, desired: { dm: false, from: { zap: "none" } } })?.desired,
+    ).toEqual({
+      categories: ["reply", "mention", "repost", "reaction"],
+      dm: false,
+      from: {},
+    });
+  });
+
+  it("an edit of the filter not yet accepted sends the categories too", () => {
+    expect(
+      load({
+        enabled: true,
+        desired: { dm: false, from: { mention: "none" } },
+        applied: { id: "s", categories: ["reply", "mention"], dm: false },
+        pending: { kind: "edit", fields: ["from"] },
+      }),
+    ).toMatchObject({
+      desired: { categories: ["reply"], from: {} },
+      pending: { kind: "edit", fields: ["from", "categories"] },
+    });
+  });
+
+  it("the next page applies it: the pending edit turns the category off at the gateway", async () => {
+    const t = await on();
+    const stored = (await t.store.getValue(STATE_KEY)) as {
+      accounts: Record<string, Record<string, unknown>>;
+    };
+    const account = stored.accounts[t.signer.pubkey] as Record<string, unknown>;
+    account.desired = { categories: ["reply", "reaction"], dm: false, from: { reaction: "none" } };
+    account.pending = { kind: "edit", fields: ["from"] };
+    account.attention = "pending";
+    await t.store.setValue(STATE_KEY, stored);
+    const t2 = createTestPush({
+      gateway: t.gateway,
+      store: t.store,
+      pushManager: t.pushManager,
+      signer: t.signer,
+    });
+    await t2.push.start();
+    await t2.push.setAccount(t2.signer.pubkey);
+    expect((await t2.push.repair()).ok).toBe(true);
+    expect(subOf(t2).settings.preferences).toMatchObject({ categories: ["reply"], from: "all" });
+    expect(t2.push.state).toMatchObject({ attention: null, desired: { categories: ["reply"] } });
   });
 });

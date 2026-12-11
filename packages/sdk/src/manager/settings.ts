@@ -2,6 +2,7 @@
 import {
   type Category,
   canonicalBase64url,
+  FROM_VALUES,
   type GatewayMetadata,
   type Settings,
 } from "@nostr-push/protocol";
@@ -38,7 +39,9 @@ export const gatewayInfo = (origin: string, meta: GatewayMetadata): GatewayInfo 
   access: meta.access,
   categories: meta.preferences.categories.filter(isPublicCategory),
   dmOffered: meta.preferences.categories.includes("dm"),
-  fromValues: [...meta.preferences.from],
+  fromValues: meta.preferences.from.filter((v): v is FromValue =>
+    (FROM_VALUES as readonly string[]).includes(v),
+  ),
   privateMutes: meta.preferences.private_mutes === true,
   attachedRelays: [],
 });
@@ -117,7 +120,7 @@ export const wireOf = (
     from = {};
     for (const [c, v] of Object.entries(desired.from) as [PublicCategory, string][]) {
       // Only advertised categories and values: the gateway refuses others (`400 preference`).
-      if (gw.info.categories.includes(c) && gw.info.fromValues.includes(v)) {
+      if (gw.info.categories.includes(c) && gw.info.fromValues.includes(v as FromValue)) {
         from[c] = v as FromValue;
       }
     }

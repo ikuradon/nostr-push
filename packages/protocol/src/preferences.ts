@@ -1,5 +1,11 @@
 /** Preference/relay defaults and checks against advertised metadata (NIP-WP "Create"). */
-import { CATEGORIES, type Category, type FromValue, type SourceName } from "./constants.ts";
+import {
+  CATEGORIES,
+  type Category,
+  type FromValue,
+  LEGACY_FROM_OFF,
+  type SourceName,
+} from "./constants.ts";
 import { normalizeRelayUrl } from "./relay-url.ts";
 import type {
   AdvertisedPreferences,
@@ -27,6 +33,35 @@ export const fillPreferences = (
   public_mute_list: input?.public_mute_list ?? true,
 });
 
+/**
+ * The legacy `from` value `none` ("category off") as NIP-WP says it now: every public category
+ * it names leaves `categories` and its entry leaves `from` (a single `none` becomes `all`).
+ * `dm` takes no sender filter, so a `none` for it is dropped and `dm` stays. Preferences
+ * without `none` come back unchanged (the same object). A gateway stores
+ * `dropLegacyOff(fillPreferences(...))`; clients never send `none`.
+ */
+export const dropLegacyOff = (prefs: Preferences): Preferences => {
+  const from: unknown = prefs.from;
+  const map = typeof from === "object" && from !== null ? (from as Record<string, unknown>) : null;
+  if (
+    !Array.isArray(prefs.categories) ||
+    (map ? !Object.values(map).includes(LEGACY_FROM_OFF) : from !== LEGACY_FROM_OFF)
+  ) {
+    return prefs;
+  }
+  return {
+    ...prefs,
+    categories: prefs.categories.filter(
+      (c) => c === "dm" || (map ? map[c] : from) !== LEGACY_FROM_OFF,
+    ),
+    from: map
+      ? (Object.fromEntries(
+          Object.entries(map).filter(([, v]) => v !== LEGACY_FROM_OFF),
+        ) as Preferences["from"])
+      : "all",
+  };
+};
+
 /** Fills defaults: `attached` true, other sources off or empty. */
 export const fillRelays = (input: RelaysInput | undefined): Relays => ({
   attached: input?.attached ?? true,
@@ -47,7 +82,11 @@ export const fromFor = (prefs: Pick<Preferences, "from">, category: Category): F
 
 export type PreferenceProblem = { error: "preference" | "too_many" | "relay"; message: string };
 
-/** Checks a preferences/relays input against advertised vocabulary and limits. */
+/**
+ * Checks a preferences/relays input against advertised vocabulary and limits. The legacy `from`
+ * value `none` is accepted without being advertised (`dropLegacyOff` turns it into a category
+ * left out).
+ */
 export const checkPreferences = (
   prefs: PreferencesInput | undefined,
   relays: RelaysInput | undefined,
@@ -65,7 +104,7 @@ export const checkPreferences = (
     const entries =
       typeof prefs.from === "string" ? [["*", prefs.from]] : Object.entries(prefs.from);
     for (const [cat, v] of entries) {
-      if (typeof v !== "string" || !advertised.from.includes(v)) {
+      if (typeof v !== "string" || (v !== LEGACY_FROM_OFF && !advertised.from.includes(v))) {
         return { error: "preference", message: "from value not advertised" };
       }
       if (cat !== "*" && !advertised.categories.includes(cat as string)) {

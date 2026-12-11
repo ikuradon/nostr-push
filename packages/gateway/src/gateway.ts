@@ -235,7 +235,7 @@ export class Gateway {
         // never deliver is not offered, so creating or changing a subscription with it gets
         // `400 preference`.
         categories: [...(c.dm ? (["dm"] as const) : []), "reply", "mention", "repost", "reaction"],
-        from: ["all", "follows", "none"],
+        from: ["all", "follows"],
         mutes: ["pubkeys"],
         private_mutes: c.privateMutes,
       },

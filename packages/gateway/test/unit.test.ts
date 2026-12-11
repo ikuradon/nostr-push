@@ -159,6 +159,20 @@ describe("intake", () => {
     expect(await intake.process(ctx(), followed)).toBe("queued");
   });
 
+  it("a legacy from none still in a row (before the upgrade) lets nothing through", async () => {
+    const { intake, ctx } = setup(
+      subRow({
+        preferences: {
+          categories: ["reply", "mention"],
+          from: { mention: "none" as never },
+          mutes: {},
+          public_mute_list: false,
+        },
+      }),
+    );
+    expect(await intake.process(ctx(), ev(TEST_SECRET_KEYS.bob, 1, [["p", A]]))).toBe("filtered");
+  });
+
   it("applies the public mute list and suppress ids", async () => {
     const { store, intake, ctx } = setup();
     store.putList("sub-1", ev(TEST_SECRET_KEYS.alice, 10000, [["p", TEST_PUBKEYS.bob]]));

@@ -4,7 +4,13 @@
  * and NIP-98 replay ids (GUIDE §1.4 rule 8).
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import type { NostrEvent, Preferences, Relays, SubscriptionStatus } from "@nostr-push/protocol";
+import {
+  dropLegacyOff,
+  type NostrEvent,
+  type Preferences,
+  type Relays,
+  type SubscriptionStatus,
+} from "@nostr-push/protocol";
 
 export interface SubscriptionRow {
   id: string;
@@ -69,7 +75,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -193,6 +199,9 @@ export class Store {
    * unless a boundary is already recorded. Once the relay challenges, the REQ then replays
    * from that boundary (clamped to the seen retention, reported as a `gap`), and gift wraps
    * it cannot date are reported as a DM `gap`.
+   * 3 → 4: stored preferences lose the legacy `from` value `none` (category off): the
+   * categories it names leave `categories` (`dropLegacyOff`), as a create or PATCH now stores
+   * it. Same behaviour, so `generation` stays.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -242,6 +251,19 @@ export class Store {
             DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint);
           DELETE FROM checkpoints WHERE conn = 'priv';
         `);
+      }
+      if (version < 4) {
+        const put = this.db.prepare("UPDATE subscriptions SET preferences = ? WHERE id = ?");
+        for (const r of this.db.prepare("SELECT id, preferences FROM subscriptions").all() as {
+          id: string;
+          preferences: string;
+        }[]) {
+          const stored = JSON.parse(r.preferences) as Preferences;
+          const prefs = dropLegacyOff(stored);
+          if (prefs !== stored) {
+            put.run(JSON.stringify(prefs), r.id);
+          }
+        }
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });

@@ -50,6 +50,8 @@ describe("discovery and CORS", () => {
       attached_relays: [h.relay.url],
       features: [],
     });
+    // `none` is no longer a sender filter value (a category is off by leaving it out).
+    expect((meta.preferences as { from: string[] }).from).toEqual(["all", "follows"]);
   });
 
   it("answers preflight on every route without auth", async () => {
@@ -161,6 +163,43 @@ describe("registration", () => {
     for (const e of (list.body?.subscriptions ?? []) as unknown[]) {
       expect(validate(entrySchema, e).ok).toBe(true);
     }
+  });
+
+  it("accepts the legacy from none from older clients as category off", async () => {
+    allowPushOrigin();
+    const dev = await h.push.device("api-none");
+    const created = await h.nip98(alice, "POST", "/subscriptions", {
+      endpoint: dev.endpoint,
+      keys: dev.keys,
+      vapid_public_key: h.vapid.publicKey,
+      preferences: {
+        categories: ["reply", "reaction"],
+        from: { reaction: "none", reply: "follows" },
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body?.preferences).toEqual({
+      categories: ["reply"],
+      from: { reply: "follows" },
+      mutes: {},
+      public_mute_list: true,
+    });
+    const id = created.body?.id as string;
+    const patched = await h.nip98(alice, "PATCH", `/subscriptions/${id}`, {
+      generation: 2,
+      preferences: { categories: ["dm", "mention", "repost"], from: "none" },
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.body?.preferences).toMatchObject({ categories: ["dm"], from: "all" });
+    expect(validate(settingsSchema, patched.body).ok).toBe(true);
+    const reserved = await h.nip98(alice, "PATCH", `/subscriptions/${id}`, {
+      generation: 3,
+      preferences: { from: "followers" },
+    });
+    expect([reserved.status, reserved.body?.error]).toEqual([400, "preference"]);
+    expect(
+      (await h.bearer(created.body?.token as string, "DELETE", `/subscriptions/${id}`)).status,
+    ).toBe(204);
   });
 
   it("rejects bad requests with the NIP's error codes", async () => {

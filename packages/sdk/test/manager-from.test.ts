@@ -216,6 +216,51 @@ describe("setFrom", () => {
       from: { reply: "follows" },
     });
   });
+
+  it("checking a category an older gateway holds with a legacy none turns it on", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.from = { reaction: "none" as never, reply: "follows" };
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.applied?.categories).toEqual(["reply"]);
+    const n = t.gateway.bodies("PATCH", ONE).length;
+    expect((await t.push.setCategories(["reply", "reaction"])).ok).toBe(true);
+    const sent = t.gateway.bodies("PATCH", ONE);
+    expect(sent.length).toBe(n + 1);
+    expect((sent.at(-1) as Prefs).preferences).toMatchObject({
+      categories: ["reply", "reaction"],
+      from: { reply: "follows" },
+    });
+    expect(t.push.state.applied).toMatchObject({ categories: ["reply", "reaction"] });
+  });
+
+  it("never sends a legacy none back: another category edit and a repair re-create", async () => {
+    const t = await on();
+    subOf(t).settings.preferences.from = { reaction: "none" as never };
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect((await t.push.setCategories(["reply", "mention"])).ok).toBe(true);
+    const patch = (t.gateway.bodies("PATCH", ONE).at(-1) as Prefs).preferences;
+    expect(patch).toMatchObject({ categories: ["reply", "mention"], from: {} });
+    subOf(t).settings.preferences.from = { mention: "none" as never };
+    expect((await t.push.refresh()).ok).toBe(true);
+    expect(t.push.state.applied?.categories).toEqual(["reply"]);
+    t.gateway.subs.clear();
+    expect((await t.push.repair()).ok).toBe(true);
+    const created = (t.gateway.bodies("POST", CREATE).at(-1) as Prefs).preferences;
+    expect(JSON.stringify(created)).not.toContain("none");
+    expect(created.categories).not.toContain("mention");
+  });
+
+  it("FakeGateway, like the gateway, stores a legacy none sent in a PATCH as the category off", async () => {
+    const t = await on();
+    const sub = subOf(t);
+    const res = await t.push.withClient((client) =>
+      client.modify(sub.settings.id, (cur) => ({
+        preferences: { ...cur.preferences, from: { reaction: "none" as never } },
+      })),
+    );
+    expect(res.ok).toBe(true);
+    expect(subOf(t).settings.preferences).toMatchObject({ categories: ["reply"], from: {} });
+  });
 });
 
 describe("a legacy none stored by an earlier SDK", () => {

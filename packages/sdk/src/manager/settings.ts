@@ -2,6 +2,7 @@
 import {
   type Category,
   canonicalBase64url,
+  dropLegacyOff,
   FROM_VALUES,
   type GatewayMetadata,
   type Settings,
@@ -145,16 +146,19 @@ export const preferencesChange = (
   wire: Wire,
 ): { preferences: Settings["preferences"] } | undefined => {
   const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  // A legacy `none` an older gateway holds is read and sent back as what it meant (the
+  // category left out), so turning that category on is a change and `none` is never sent.
+  const prefs = dropLegacyOff(current.preferences);
   const from = wire.from;
   if (
-    same([...current.preferences.categories].sort(), [...wire.categories].sort()) &&
-    (!from || same(fromMapOf(current.preferences.from), from))
+    same([...prefs.categories].sort(), [...wire.categories].sort()) &&
+    (!from || same(fromMapOf(prefs.from), from))
   ) {
     return undefined;
   }
   return {
     preferences: {
-      ...current.preferences,
+      ...prefs,
       categories: [...wire.categories],
       ...(from ? { from: Object.keys(from).length > 0 ? from : "all" } : {}),
     },

@@ -61,11 +61,16 @@ see [From your own low-level code to the managed API](#from-your-own-low-level-c
   `setCategories` instead, and drop any "nobody" choice from the UI (see README, Sender filter).
   `state.gateway.fromValues` never lists `none`, also where an older gateway still advertises
   it. A `"none"` stored by an earlier build keeps its meaning when the state is loaded: the
-  category leaves `desired.categories` (taken from `applied.categories` when the user had
-  chosen none, else every public category), the entry leaves `desired.from`, and an edit of the
-  filter not yet accepted sends the categories too. A `"none"` an older gateway holds reads as
-  the category off in `applied` and in the next edit. Gateways keep accepting `none` from
-  older clients as category off and store it as the category left out.
+  category leaves `desired.categories` (where no categories were chosen: from
+  `applied.categories`, or from every public category if nothing is applied), the entry leaves
+  `desired.from`, and an edit of the filter not yet accepted sends the categories too. A
+  `"none"` an older gateway holds reads as the category off in `applied`, and the next edit
+  replaces it (checking that category again turns it on). The reference gateway still accepts
+  a `none` sent to it and stores the category as left out, but an earlier managed build does
+  not send it once the gateway stops advertising it: its `setFrom` with `none` is `refused`
+  (`notOffered`) and it drops a stored `none`, so its next categories edit or re-create turns
+  that category on for everyone. Ship this release to apps before, or together with, the
+  gateway upgrade.
 - **Requests time out after 30 s** per attempt (`timeoutMs` on the client; NIP-98 signing is not
   timed). Set a larger `timeoutMs` if you used slow custom `fetch` functions.
 - **VAPID keys are sent and stored unpadded.** A padded `vapidPublicKey` (or metadata key) is
@@ -90,6 +95,9 @@ see [From your own low-level code to the managed API](#from-your-own-low-level-c
 - `BearerApi.replaceEndpoint` may return `id` (from `409 endpoint_exists`).
 - `FromValue` (managed API) is `"all" | "follows"`; `GatewayInfo.fromValues` is `FromValue[]`
   (was `string[]`): code that tests it with `includes` on a `string` needs a narrower type.
+- `@nostr-push/protocol`: `FROM_VALUES` is `["all", "follows"]`, and `FromValue` (so also
+  `PreferencesInput.from` and `Preferences.from` of the low-level client) no longer has
+  `"none"`; leave the category out of `categories` instead.
 - `RoutingRecord` gains optional `endpoint`, `vapidPublicKey` and `preferences`.
 - `CreateResult` gains `incomplete`; `ReconcileResult` gains `recreated`.
 

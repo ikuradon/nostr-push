@@ -219,7 +219,8 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
   filter other than `"all"` (absent: `"all"` everywhere); a filter set by another client is read
   into that form by `refresh()` (state stored by an SDK before `setFrom` shows no filter until a
   `refresh()` or an edit reads the gateway's settings). A `"none"` an older gateway or an earlier
-  SDK holds reads as the category off: it is left out of `categories` (see MIGRATION).
+  SDK holds reads as the category off: it is left out of `categories`, and the next edit
+  replaces it (see MIGRATION).
 - `"follows"` matches nobody until the gateway holds the user's follow list (`kind:3`):
   pass it to `updateLists` (`state.lists.missing` shows `3` until then).
 

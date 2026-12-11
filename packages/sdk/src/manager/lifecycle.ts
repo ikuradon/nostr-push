@@ -404,7 +404,10 @@ export const enable = async (ctx: Ctx, input: EnableInput): Promise<Outcome<Push
           desired: adopted.desired,
           applied: appliedOf(adopted.settings),
           ...(adopted.pending ? { pending: adopted.pending } : {}),
-          ...(privateMutes && result.created
+          // A new subscription holds the carried list, or none when nothing is wanted.
+          ...(result.created &&
+          (privateMutes ||
+            (cur.privateMutes?.digest === null && cur.privateMutes.gateway === loaded.origin))
             ? sentAfterCreate(cur.privateMutes, adopted.settings.id, loaded)
             : {}),
           ...(fromToken

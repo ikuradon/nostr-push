@@ -284,6 +284,18 @@ describe("setPrivateMutes", () => {
     expect(t.push.state.privateMutes).toMatchObject({ on: true, held: false, stale: true });
   });
 
+  it("a PATCH applied with its response lost: emptying the list still clears at the gateway", async () => {
+    const { t, gateway } = await setup();
+    await t.push.setPrivateMutes([["word", "x"]], ACK);
+    gateway.failNext("loseResponse", { method: "PATCH" });
+    expect((await t.push.setPrivateMutes([["p", M1]])).ok).toBe(false);
+    expect(gateway.privateMutes(subId(t))).toEqual([M1]);
+    expect(t.push.state.privateMutes?.stale).toBe(true);
+    expect((await t.push.setPrivateMutes([])).ok).toBe(true);
+    expect(gateway.privateMutes(subId(t))).toBeNull();
+    expect(t.push.state.privateMutes?.stale).toBe(false);
+  });
+
   it("an empty wanted list (only words): in line after enable, nothing to send", async () => {
     const { t, counts } = await setup({ enable: false });
     await t.push.setPrivateMutes([["word", "x"]], ACK);

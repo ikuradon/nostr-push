@@ -282,7 +282,7 @@ never stores them: only a salted digest is persisted, the list is kept in memory
   `null`), `notOptedIn`, or `tooLarge` (over 65,535 bytes, about 900 accounts);
   `signerUnavailable` with `noNip44` for a signer object without `nip44` (with
   `windowNostrSigner()` an extension without NIP-44 fails at the encrypt instead:
-  `signerUnavailable` or `refused`, as a refused prompt). `value` is the settings
+  `signerUnavailable`, as a refused prompt). `value` is the settings
   after a PATCH, `null` when nothing was sent.
 - **Kept in step.** `state.privateMutes.stale` is `true` while the gateway lacks the current
   list (after a failed send, a re-create, the gateway turning the feature off and on, or a new

@@ -42,17 +42,12 @@ const upToDate = (a: AccountState, gw: LoadedGateway | undefined): boolean => {
   const r = a.privateMutes;
   const sent = r?.sent;
   const want = r?.digest !== null;
-  const held = a.applied?.id === a.sub ? a.applied?.hasPrivateMutes : undefined;
-  // Nothing wanted and none held (e.g. a new subscription): in line without a send.
-  if (!want && held === false) {
-    return true;
-  }
   return (
     sent !== undefined &&
     sent.sub === a.sub &&
     sent.digest === r?.digest &&
     (!gw || sent.pubkey === gw.meta.pubkey) &&
-    (held ?? want) === want
+    (a.applied?.id !== a.sub || (a.applied?.hasPrivateMutes ?? want) === want)
   );
 };
 
@@ -230,12 +225,15 @@ export const setPrivateMutes = (
         return fail("refused", { detail: "tooLarge" });
       }
       ctx.privateLists.set(account, json);
-      // Opting in again drops a pending clear: it must not wipe the new list.
+      const digest = digestOf(salt, json);
+      // Opting in again drops a pending clear: it must not wipe the new list. `sent` stays only
+      // for the same list: once another one is sent, the gateway's list is known only from
+      // the answer (a lost one leaves it unknown, so the next call sends again).
       next = {
-        ...(r?.sent ? { sent: r.sent } : {}),
+        ...(r?.sent?.digest === digest ? { sent: r.sent } : {}),
         gateway: gw.origin,
         salt,
-        digest: digestOf(salt, json),
+        digest,
       };
     }
     if (!(await ctx.commit(account, epoch, mode, (cur) => ({ ...cur, privateMutes: next })))) {

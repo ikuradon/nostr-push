@@ -42,7 +42,7 @@ node --env-file=.env packages/gateway/dist/main.js
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
   timeouts deny without marking the event seen (a later copy is evaluated again).
 - **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, pubkey
-  mutes (explicit and public `kind:10000`), suppress ids, freshness by gateway clock, and one
+  mutes (explicit, public `kind:10000` and private mutes, see below), suppress ids, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
   privileged ones are verified (authenticated), unverified (a relay that never challenged)
@@ -196,16 +196,38 @@ available in CI.
   preflights, unknown routes and wrong methods are not counted);
   over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
   every client shares the proxy's address.
+- **Metrics access.** `GET /metrics` is open unless `METRICS_TOKEN` is set (at least 16
+  characters): then it needs `Authorization: Bearer <token>` (compared in constant time, `401`
+  otherwise). `PRIVATE_MUTES=1` refuses to start without it, because on a quiet gateway the
+  delivery counters can show whether one event was muted.
 - **HTTP metrics.** `nostr_push_http_requests_total{route,method,status}`: the route is the
   registered pattern (`/v1/subscriptions/:id`, never an id; `unmatched` for none), so `429`s
   from the rate limit and from limits show per route.
 - **Admin CLI** (`nostr-push-admin`, `dist/admin-main.js`; no HTTP admin surface): `stats`,
-  `list [--pubkey <hex>]` (one JSON line each, endpoint origin only) and `delete <id>...` or
-  `delete --pubkey <hex>`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
+  `list [--pubkey <hex>]` (one JSON line each, endpoint origin only), `delete <id>...` or
+  `delete --pubkey <hex>`, and `clear-private-mutes`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
   WAL, busy timeout): a deleted subscription answers `404` at once and is taken off the relays
   at the next maintenance run (60 s). Deleting does not keep anyone out: a client re-creates a
   missing subscription in the foreground (the SDK's `repair()`, or `upkeep.autoRepair`); use
   `ACCESS=closed` for that.
+- **Private mutes** (`PRIVATE_MUTES=1`, default off; `src/private-mutes.ts`). The gateway then
+  advertises `private_mutes: true` and takes a NIP-44 v2 payload from the user to the gateway
+  `pubkey` (the `GATEWAY_SECRET_KEY` key) in create and PATCH (a re-create ignores it). It
+  decrypts it to check it (a JSON array of tags; `400 bad_request` with a fixed message, or `400
+  too_many` over `max_mute_entries` `p` tags) and stores the ciphertext only. At match time the
+  `p` tags mute their senders, in addition to explicit mutes and the public list, decrypted
+  lazily into a bounded in-memory cache. Other tags are ignored. Nothing of a payload or its
+  plaintext is logged, echoed, counted per user or shown in diagnostics or `admin list`.
+  Operators can read these lists, so say so in the terms. Needs `METRICS_TOKEN` (see Metrics
+  access).
+  - **Key.** The same key as NIP-42 AUTH (the NIP has one gateway `pubkey`). Back it up
+    encrypted, apart from database backups: a database copy alone does not reveal private
+    mutes. A new key clears every stored payload on the next start (logged as a count); SDK
+    clients see the new `pubkey` and send theirs again.
+  - **Turning it off** (`PRIVATE_MUTES=0`) stops advertising and applying them and keeps the
+    payloads, so turning it on again restores them. `nostr-push-admin clear-private-mutes`
+    deletes them all (prints the count). SDK clients send theirs again after they have seen the
+    feature off or the key change; others only after a signed read of their settings.
 - **Docker.** `packages/gateway/Dockerfile`, built from the repository root:
 
   ```sh
@@ -233,7 +255,7 @@ available in CI.
 
 ## Not in stage 1
 
-NIP-9A callbacks, external relays, zaps, private mutes, word/thread mutes, `/suppress`
+NIP-9A callbacks, external relays, zaps, word/thread mutes (also in private mutes), `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

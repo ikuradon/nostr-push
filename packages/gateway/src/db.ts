@@ -406,6 +406,25 @@ export class Store {
     });
   }
 
+  // --- private mutes ---------------------------------------------------------------------
+
+  /** The stored NIP-44 payload (ciphertext only), read live: a PATCH changes it at once. */
+  getPrivateMutes(subId: string): string | null {
+    const r = this.db.prepare("SELECT private_mutes FROM subscriptions WHERE id = ?").get(subId) as
+      | { private_mutes: string | null }
+      | undefined;
+    return r?.private_mutes ?? null;
+  }
+
+  /** Clears every stored payload; returns how many there were. */
+  clearPrivateMutes(): number {
+    return Number(
+      this.db
+        .prepare("UPDATE subscriptions SET private_mutes = NULL WHERE private_mutes IS NOT NULL")
+        .run().changes,
+    );
+  }
+
   // --- lists ---------------------------------------------------------------------------
 
   /** Newest per kind (`created_at`, ties by lowest id); older events are ignored. */

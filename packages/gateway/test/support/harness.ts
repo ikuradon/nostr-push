@@ -40,6 +40,9 @@ export const waitFor = async <T>(
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** The metrics token the harness sets with private mutes (test value). */
+export const TEST_METRICS_TOKEN = "test-metrics-token-not-secret";
+
 export interface Harness {
   relay: TestRelay;
   push: PushService;
@@ -124,6 +127,8 @@ export const createHarness = async (): Promise<Harness> => {
         logLevel: "debug",
         // The harness injects a read policy (`opts.policy`) instead of `MAY_READ`.
         dm: true,
+        // Private mutes need a metrics token.
+        ...(over.privateMutes ? { metricsToken: TEST_METRICS_TOKEN } : {}),
         ...over,
         timing: {
           burstLimit: 100,

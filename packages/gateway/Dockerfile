@@ -19,9 +19,15 @@ RUN pnpm install --frozen-lockfile --filter @nostr-push/gateway...
 COPY packages/protocol packages/protocol
 COPY packages/gateway packages/gateway
 # protocol's dist must exist before deploy: deploy copies the files its package.json lists.
+# nostr-tools names typescript as a peer, so pnpm deploys a compiler the gateway never loads:
+# it is removed (and links left dangling by that) to keep it out of the image.
 RUN pnpm --filter @nostr-push/gateway... run build \
   && pnpm --filter @nostr-push/gateway deploy --legacy --prod /out \
-  && test -f /out/node_modules/@nostr-push/protocol/dist/index.js
+  && test -f /out/node_modules/@nostr-push/protocol/dist/index.js \
+  && rm -rf /out/node_modules/.pnpm/typescript@* /out/node_modules/.pnpm/@typescript+* \
+    /out/node_modules/.pnpm/node_modules/typescript /out/node_modules/.pnpm/node_modules/@typescript \
+  && find /out/node_modules -xtype l -delete \
+  && ! find /out/node_modules -maxdepth 4 \( -name typescript -o -name "@typescript" \) | grep -q .
 
 FROM node:${NODE_VERSION}-slim
 ENV NODE_ENV=production \

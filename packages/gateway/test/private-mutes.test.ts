@@ -84,7 +84,7 @@ describe("private mutes payloads", () => {
     expect(readPrivateMutes(gw, u.pk, seal(u.sk, tags, gwPk), 3)).toBeInstanceOf(Set);
   });
 
-  it("caches per payload, bounded by total pubkeys, and forgets", () => {
+  it("caches per payload, bounded by entries plus pubkeys, and forgets", () => {
     const errors: number[] = [];
     const cache = new PrivateMuteCache(gw, { maxCached: 3, onError: () => errors.push(1) });
     const a = seal(
@@ -97,7 +97,7 @@ describe("private mutes payloads", () => {
     );
     expect(cache.has("s1", u.pk, a, m1)).toBe(true);
     expect(cache.has("s1", u.pk, a, user().pk)).toBe(false);
-    expect(cache.size).toEqual({ entries: 1, pubkeys: 2 });
+    expect(cache.size).toEqual({ entries: 1, weight: 3 });
     const v = user();
     const b = seal(
       v.sk,
@@ -109,12 +109,12 @@ describe("private mutes payloads", () => {
     );
     // Over the bound: the least recently used entry goes.
     expect(cache.has("s2", v.pk, b, m2)).toBe(true);
-    expect(cache.size).toEqual({ entries: 1, pubkeys: 2 });
+    expect(cache.size).toEqual({ entries: 1, weight: 3 });
     // A changed payload replaces the entry; a cleared one drops it.
     const c = seal(v.sk, [["p", m1]], gwPk);
     expect(cache.has("s2", v.pk, c, m2)).toBe(false);
     expect(cache.has("s2", v.pk, null, m1)).toBe(false);
-    expect(cache.size).toEqual({ entries: 0, pubkeys: 0 });
+    expect(cache.size).toEqual({ entries: 0, weight: 0 });
     // A stored payload that no longer decrypts applies as none and is counted once.
     const stale = seal(v.sk, [["p", m1]]);
     expect(cache.has("s3", v.pk, stale, m1)).toBe(false);
@@ -122,6 +122,24 @@ describe("private mutes payloads", () => {
     expect(errors).toHaveLength(1);
     cache.forget("s3");
     expect(cache.size.entries).toBe(0);
+  });
+
+  it("entries without p tags count toward the bound; retain drops what is no longer stored", () => {
+    const cache = new PrivateMuteCache(gw, { maxCached: 3 });
+    const words = seal(u.sk, [["word", "x"]], gwPk);
+    for (const id of ["a", "b", "c", "d"]) {
+      expect(cache.has(id, u.pk, words, m1)).toBe(false);
+    }
+    expect(cache.size).toEqual({ entries: 3, weight: 3 });
+    cache.retain(new Set(["c", "x"]));
+    expect(cache.size).toEqual({ entries: 1, weight: 1 });
+  });
+
+  it("checks the length before decrypting (the extended format over 65,535 bytes)", () => {
+    const big = Array.from({ length: 1000 }, () => ["p", user().pk]);
+    const payload = seal(u.sk, big, gwPk);
+    expect(payload.length).toBeGreaterThan(MAX_PAYLOAD_CHARS);
+    expect(readPrivateMutes(gw, u.pk, payload, 5000)).toBe("malformed");
   });
 });
 
@@ -199,8 +217,11 @@ describe("gateway with private mutes", () => {
       preferences: { private_mutes: true },
     });
     const dev = await h.push.device("alice");
+    // `silent` never sends, so its pubkey appears nowhere in the gateway but in the payload.
+    const silent = user().pk;
     const payload = seal(alice.sk, [
       ["p", muted.pk],
+      ["p", silent],
       ["word", "secretword"],
     ]);
     // public_mute_list off: private mutes still apply.
@@ -224,6 +245,10 @@ describe("gateway with private mutes", () => {
       .prepare("SELECT private_mutes FROM subscriptions WHERE id = ?")
       .get(sub.id) as { private_mutes: string };
     expect(row.private_mutes).toBe(payload);
+    h.gateway.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const file = readFileSync(h.dbPath).toString("latin1");
+    expect(file).not.toContain(silent);
+    expect(file).not.toContain("secretword");
 
     // PATCH to another list: applies at once (the cache follows the stored payload).
     const patched = await h.nip98(alice.sk, "PATCH", `/subscriptions/${sub.id}`, {
@@ -259,12 +284,9 @@ describe("gateway with private mutes", () => {
       h.gateway.metricsText(),
       ...out,
     ].join("\n");
-    for (const secret of [muted.pk, "secretword", payload]) {
+    for (const secret of [muted.pk, silent, "secretword", payload]) {
       expect(seen).not.toContain(secret);
     }
-    // Not in the database file either, but for the pubkeys that are users or senders there.
-    h.gateway.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    expect(readFileSync(h.dbPath).toString("latin1")).not.toContain("secretword");
   });
 
   it("applies to a kind 4 DM sender too", async () => {
@@ -395,6 +417,38 @@ describe("gateway with private mutes", () => {
     );
     const read = await h.nip98(alice.sk, "GET", `/subscriptions/${sub.id}`);
     expect(read.body).toMatchObject({ has_private_mutes: false });
+  });
+
+  it("decrypted lists leave memory on delete, expiry and an operator purge", async () => {
+    await h.start({ privateMutes: true });
+    const ids: string[] = [];
+    let token = "";
+    for (const name of ["a1", "a2", "a3"]) {
+      const dev = await h.push.device(name);
+      const s = await h.subscribe(alice.sk, dev, {
+        private_mutes: seal(alice.sk, [["p", muted.pk]]),
+      });
+      ids.push(s.id);
+      token ||= s.token;
+    }
+    const [s1, s2, s3] = ids as [string, string, string];
+    const cache = h.gateway.privateMutes;
+    for (const id of ids) {
+      expect(cache.has(id, alice.pk, h.gateway.store.getPrivateMutes(id), muted.pk)).toBe(true);
+    }
+    expect(cache.size.entries).toBe(3);
+    // Deleted through the API.
+    expect((await h.bearer(token, "DELETE", `/subscriptions/${s1}`)).status).toBe(204);
+    expect(cache.size.entries).toBe(2);
+    // Expired (maintenance deletes it).
+    h.gateway.store.updateSubscription(s2, { expires_at: h.gateway.now() - 1 });
+    h.gateway.maintenance();
+    expect(cache.size.entries).toBe(1);
+    // Purged by the operator from another process, noticed by maintenance.
+    runAdmin(["--db", h.dbPath, "clear-private-mutes"], { out: () => {}, err: () => {}, env: {} });
+    expect(h.gateway.store.getPrivateMutes(s3)).toBeNull();
+    h.gateway.maintenance();
+    expect(cache.size.entries).toBe(0);
   });
 
   it("admin clear-private-mutes purges them", async () => {

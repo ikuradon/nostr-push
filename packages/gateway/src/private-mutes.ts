@@ -5,6 +5,7 @@
  * Nothing here may reach a log, a metric label, an error message or a response: the parse and
  * decrypt errors are dropped and replaced by fixed codes.
  */
+import { createHash } from "node:crypto";
 import { decrypt, getConversationKey } from "nostr-tools/nip44";
 
 /**
@@ -55,19 +56,28 @@ export const readPrivateMutes = (
   return pubkeys.size > maxEntries ? "too_many" : pubkeys;
 };
 
+/** The cache's weight of a set: one per entry and one per pubkey. */
+const weight = (pubkeys: Set<string>): number => 1 + pubkeys.size;
+
+const digest = (payload: string): string => createHash("sha256").update(payload).digest("hex");
+
 /**
- * Decrypted sets per subscription, least recently used first, bounded by the total number of
- * cached pubkeys. An entry is valid only for the exact stored payload it came from, so a change
- * or a clear needs no hook; `forget` drops an entry at once (clear, delete, expiry).
+ * Decrypted sets per subscription, least recently used first, bounded by their weight (one per
+ * entry plus one per pubkey). An entry is valid only for the exact stored payload it came from
+ * (kept as a SHA-256, not the payload), so a change or a clear needs no hook; `forget` and
+ * `retain` drop entries at once (clear, delete, expiry, an operator purge).
  */
 export class PrivateMuteCache {
-  readonly #entries = new Map<string, { payload: string; pubkeys: Set<string> }>();
+  readonly #entries = new Map<string, { digest: string; pubkeys: Set<string> }>();
   readonly #secretKey: Uint8Array;
   readonly #maxCached: number;
   readonly #onError: () => void;
   #total = 0;
 
-  /** `onError` is called when a stored payload no longer decrypts (no user data passed). */
+  /**
+   * `maxCached`: the weight bound (default 100,000, a few MB). `onError` is called when a
+   * stored payload no longer decrypts (no user data passed).
+   */
   constructor(secretKey: Uint8Array, opts: { maxCached?: number; onError?: () => void } = {}) {
     this.#secretKey = secretKey;
     this.#maxCached = opts.maxCached ?? 100_000;
@@ -81,7 +91,8 @@ export class PrivateMuteCache {
       return false;
     }
     let entry = this.#entries.get(subId);
-    if (entry?.payload !== payload) {
+    const d = digest(payload);
+    if (entry?.digest !== d) {
       this.forget(subId);
       // The entry limit was checked when the payload was accepted.
       const read = readPrivateMutes(this.#secretKey, owner, payload, Number.POSITIVE_INFINITY);
@@ -90,8 +101,8 @@ export class PrivateMuteCache {
         // as no private mutes, and remembered, so it is counted once.
         this.#onError();
       }
-      entry = { payload, pubkeys: typeof read === "string" ? new Set() : read };
-      this.#total += entry.pubkeys.size;
+      entry = { digest: d, pubkeys: typeof read === "string" ? new Set() : read };
+      this.#total += weight(entry.pubkeys);
     } else {
       this.#entries.delete(subId); // re-inserted below: most recently used
     }
@@ -108,13 +119,22 @@ export class PrivateMuteCache {
   forget(subId: string): void {
     const e = this.#entries.get(subId);
     if (e) {
-      this.#total -= e.pubkeys.size;
+      this.#total -= weight(e.pubkeys);
       this.#entries.delete(subId);
     }
   }
 
-  /** Cached subscriptions and pubkeys (tests). */
-  get size(): { entries: number; pubkeys: number } {
-    return { entries: this.#entries.size, pubkeys: this.#total };
+  /** Drops every entry whose subscription is not in `stored` (those still holding a payload). */
+  retain(stored: Set<string>): void {
+    for (const id of [...this.#entries.keys()]) {
+      if (!stored.has(id)) {
+        this.forget(id);
+      }
+    }
+  }
+
+  /** Cached subscriptions and their weight (tests). */
+  get size(): { entries: number; weight: number } {
+    return { entries: this.#entries.size, weight: this.#total };
   }
 }

@@ -270,6 +270,10 @@ export class Gateway {
     const { timing } = this.config;
     const subs = this.store.listSubscriptions();
     const active = new Set(subs.filter((s) => s.status === "active").map((s) => s.id));
+    // Decrypted lists of deleted or cleared subscriptions (admin delete or purge) go too.
+    this.privateMutes.retain(
+      new Set(subs.filter((s) => s.private_mutes !== null).map((s) => s.id)),
+    );
     for (const w of this.watchers) {
       for (const id of w.subscriptionIds()) {
         if (!active.has(id)) {

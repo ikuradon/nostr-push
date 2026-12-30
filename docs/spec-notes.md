@@ -477,7 +477,9 @@ The draft was read once more before this was written: PR #2194 still stands at `
 66. **The version stands in `blind`.** A proof has no field for its version: `blind` is there or it is
     not. A member that says `2` could contradict it. A gateway from before version 2 ignores
     the unknown member, computes the array of version 1 and answers `422 bridge_proof`, so nothing
-    is taken by mistake; apps look at `features` first.
+    is taken by mistake; apps look at `features` first. The reference gateway names
+    `blinded_proof` there only if it asks for proofs at all: where it does not, its document stays as
+    it was, to the byte.
 67. **What the hash is made of.** Two values of 32 bytes each, so a plain SHA-256 over both has no
     ambiguity, and 256 random bits leave nothing to try out, although every pubkey is known. The
     app draws `blind` anew for each proof: the same one twice would show the bridge that two proofs

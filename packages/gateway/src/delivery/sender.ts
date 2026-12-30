@@ -251,7 +251,9 @@ export class Sender {
   ): void {
     const { store, config, metrics, logger } = this.#d;
     const s = res.status;
-    const proofOrigin = matchPushOrigin(sub.endpoint, config.pushOrigins ?? [])?.proof === true;
+    const entry = matchPushOrigin(sub.endpoint, config.pushOrigins ?? []);
+    // What no entry names came with a proof (`ACCEPT_BRIDGES`).
+    const proofOrigin = entry ? entry.proof === true : config.acceptBridges;
     if (s >= 200 && s < 300) {
       metrics.inc("nostr_push_pushes_total", { result: "accepted" });
       store.tx(() => {

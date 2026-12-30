@@ -34,6 +34,15 @@ export interface GatewayConfig {
   vapid: { publicKey: string; privateKey: string; subject: string };
   attachedRelays: string[];
   pushOrigins: PushOrigin[] | undefined;
+  /**
+   * `ACCEPT_BRIDGES`: also take a bridge that `pushOrigins` does not name, if it serves a key
+   * document and the proof holds (NIP-WP "Bridges"). Off by default.
+   */
+  acceptBridges: boolean;
+  /** Hosts, each with all below it, whose endpoints are refused unless `pushOrigins` names them. */
+  refusedHosts: string[];
+  /** Activation pushes of an hour that may be unanswered at one bridge nobody listed. */
+  maxPendingPerBridge: number;
   access: "open" | "closed";
   /** Pubkeys approved when `access` is `closed`. */
   approvedPubkeys: Set<string>;
@@ -384,6 +393,20 @@ const vapidKeyBytes = (key: string, which: "public" | "private"): Uint8Array => 
   }
 };
 
+/** A host name as it stands in a URL. */
+const refusedHost = (name: string): string => {
+  let u: URL | undefined;
+  try {
+    u = new URL(`https://${name}`);
+  } catch {
+    // The same message.
+  }
+  if (!u || u.href !== `https://${u.hostname}/` || u.hostname.includes("*")) {
+    throw new Error("REFUSED_HOSTS takes host names (all below them are refused too)");
+  }
+  return u.hostname.replace(/\.$/, "");
+};
+
 export interface ConfigInput
   extends Partial<Omit<GatewayConfig, "timing" | "limits" | "reqPlanning" | "capacity">> {
   timing?: Partial<GatewayTiming>;
@@ -447,6 +470,14 @@ export const makeConfig = (
   if (acceptNip9a && !origin.startsWith("https:") && !c.allowInsecureEndpoints) {
     throw new Error("ACCEPT_NIP9A=1 needs an https: GATEWAY_ORIGIN (relays call only https:)");
   }
+  const acceptBridges = c.acceptBridges ?? false;
+  if (acceptBridges && !c.pushOrigins) {
+    throw new Error("ACCEPT_BRIDGES=1 needs PUSH_ORIGINS (without it every origin is accepted)");
+  }
+  const maxPendingPerBridge = c.maxPendingPerBridge ?? 300;
+  if (!Number.isSafeInteger(maxPendingPerBridge) || maxPendingPerBridge < 1) {
+    throw new Error("MAX_PENDING_PER_BRIDGE must be a positive integer");
+  }
   const rateLimitPerMinute = c.rateLimitPerMinute ?? 600;
   if (!Number.isSafeInteger(rateLimitPerMinute) || rateLimitPerMinute < 1) {
     throw new Error("RATE_LIMIT_PER_MINUTE must be a positive integer");
@@ -471,6 +502,9 @@ export const makeConfig = (
     vapid,
     attachedRelays,
     pushOrigins: c.pushOrigins,
+    acceptBridges,
+    refusedHosts: (c.refusedHosts ?? []).map(refusedHost),
+    maxPendingPerBridge,
     access: c.access ?? "open",
     approvedPubkeys: c.approvedPubkeys ?? new Set(),
     limits,
@@ -548,6 +582,9 @@ export const loadConfig = (
     },
     attachedRelays,
     pushOrigins,
+    acceptBridges: flag("ACCEPT_BRIDGES", env.ACCEPT_BRIDGES, false),
+    refusedHosts: list(env.REFUSED_HOSTS),
+    maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
     access: env.ACCESS === "closed" ? "closed" : "open",
     approvedPubkeys: new Set(list(env.APPROVED_PUBKEYS)),
     limits: {

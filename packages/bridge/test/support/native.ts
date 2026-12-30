@@ -192,6 +192,7 @@ const gatewayDocument = async (): Promise<unknown> => {
       vapid: { ...vapid(1), subject: "mailto:admin@example.com" },
       attachedRelays: [RELAY],
       pushOrigins: [{ origin: "https://*.push.apple.com" }, { origin: BRIDGE, proof: true }],
+      acceptBridges: true,
       dm: true,
       acceptNip9a: true,
       dbPath: ":memory:",

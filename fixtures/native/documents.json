@@ -69,7 +69,11 @@
         ],
         "private_mutes": false
       },
-      "features": [],
+      "features": [
+        "activation",
+        "bridges",
+        "blinded_proof"
+      ],
       "contact": "mailto:admin@example.com"
     }
   },

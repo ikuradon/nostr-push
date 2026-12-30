@@ -471,3 +471,24 @@ The draft was read once more before this was written: PR #2194 still stands at `
 65. **The time in Apple's `410`.** Apple names the moment at which it last knew the token as invalid,
     and says that an app may get the same token again. A token the app has given after that moment is
     kept: `503`, and the gateway repeats.
+
+## Every gateway, and no names
+
+66. **The version stands in `blind`.** A proof has no field for its version: `blind` is there or it is
+    not. A member that says `2` could contradict it. A gateway from before version 2 ignores
+    the unknown member, computes the array of version 1 and answers `422 bridge_proof`, so nothing
+    is taken by mistake; apps look at `features` first.
+67. **What the hash is made of.** Two values of 32 bytes each, so a plain SHA-256 over both has no
+    ambiguity, and 256 random bits leave nothing to try out, although every pubkey is known. The
+    app draws `blind` anew for each proof: the same one twice would show the bridge that two proofs
+    are for the same person.
+68. **A bridge nobody listed is bound to a proof, not to its document alone.** Without a
+    `bridge_proof` the answer stays `422 endpoint`, as for a browser's unknown push service, and no
+    document is asked for. Where a gateway has no `push_origins` at all every origin is
+    accepted already, so the reference gateway refuses `ACCEPT_BRIDGES=1` there.
+69. **One answer for all that is no document.** The NIP says `503 bridge_unavailable` if the document
+    cannot be fetched. For a host nobody listed a `404` could just as well be a final `422`; it is
+    `503` too, because the differences would tell whoever asks what a name resolves to inside
+    the gateway's network, and which ports are open.
+70. **What waits for an activation** is counted as pushes of the last hour that no activation
+    followed, not as rows: a subscription that was created and deleted again has sent its push.

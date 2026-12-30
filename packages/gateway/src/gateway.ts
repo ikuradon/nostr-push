@@ -11,10 +11,17 @@ import {
   type FilterGroup,
   type GatewayMetadata,
   MUTE_TYPES,
+  matchPushOrigin,
   type Readiness,
   WIRE_VERSION,
 } from "@nostr-push/protocol";
-import { BridgeVerifier, httpKeyFetcher, type KeyFetcher } from "./bridge.ts";
+import {
+  atHost,
+  BridgeVerifier,
+  httpKeyFetcher,
+  type KeyFetcher,
+  OpenActivations,
+} from "./bridge.ts";
 import { Callbacks } from "./callbacks.ts";
 import type { GatewayConfig } from "./config.ts";
 import { type CallbackFault, type ConnRole, Store, type SubscriptionRow } from "./db.ts";
@@ -153,6 +160,7 @@ export class Gateway {
       store: this.store,
       logger: this.logger,
       bridge,
+      activations: new OpenActivations(config.maxPendingPerBridge),
       callbacks: this.callbacks,
       inbox: this.inbox,
       now: this.now,
@@ -233,9 +241,30 @@ export class Gateway {
     }
   }
 
+  /**
+   * A host the operator refuses gets nothing any more, also for the subscriptions that are there:
+   * their clients see `gone`, and are refused when they come back.
+   */
+  #leaveRefusedHosts(): void {
+    const { refusedHosts, pushOrigins = [] } = this.config;
+    if (refusedHosts.length === 0) {
+      return;
+    }
+    for (const sub of this.store.listSubscriptions()) {
+      if (
+        sub.status !== "gone" &&
+        atHost(sub.endpoint, refusedHosts) &&
+        !matchPushOrigin(sub.endpoint, pushOrigins)
+      ) {
+        this.sender.markGone(sub);
+      }
+    }
+  }
+
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
     this.#sweepAfterKeyChange();
+    this.#leaveRefusedHosts();
     for (const sub of this.store.listSubscriptions("active")) {
       this.#forEachWatcher((w) => w.setSubscription(sub));
     }
@@ -321,7 +350,11 @@ export class Gateway {
         mutes: [...MUTE_TYPES],
         private_mutes: c.privateMutes,
       },
-      features: [],
+      features: [
+        ...(c.acceptBridges ? ["activation", "bridges"] : []),
+        // Of no meaning where no proof is asked for.
+        ...(c.acceptBridges || c.pushOrigins?.some((o) => o.proof) ? ["blinded_proof"] : []),
+      ],
       ...(c.contact ? { contact: c.contact } : {}),
     };
   }

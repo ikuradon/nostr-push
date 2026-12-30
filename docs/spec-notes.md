@@ -142,26 +142,24 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 22. **kind:4 and mutes.** `dm` takes no sender filter, but a pubkey mute (public mute list or
     `mutes.pubkeys`) still drops a legacy kind:4 DM, whose author is visible. Gift wraps
     (kind:1059) cannot be muted by sender because the sender is hidden.
-## APNs bridge (`examples/apns-bridge`)
+## APNs bridge (`packages/bridge`)
 
 23. **Unknown handle.** The NIP fixes `401`/`403` before forwarding and `410` for a revoked
-    handle after authentication, but not the answer for a handle the bridge never issued (or
-    a path whose environment differs). The example answers `404` after VAPID verification,
-    which gateways treat like `410` (`gone`).
+    handle after authentication, but not the answer for a handle the bridge never issued. It was
+    `404`, which gateways treat like `410` (`gone`), and it told every stranger which handles exist.
+    See 61.
 24. **Per-handle `429`.** GUIDE §3 asks bridges to "scope `Retry-After` to that handle so
     host-wide backoff does not stall unrelated phones", but RFC 8030 `429` carries no scope and
-    the NIP tells gateways to back off per push host. The example answers `429` with
+    the NIP tells gateways to back off per push host. The bridge answers `429` with
     `Retry-After` and remembers the backoff for that handle; a gateway still backs off the
     whole bridge origin. A distinct signal (for example `503` with `Retry-After` for
     per-subscription throttling) would need to be specified.
-25. **VAPID failure codes.** The NIP allows `401` or `403`. The example uses `401` for a missing,
-    malformed, badly signed, wrong-audience or expired JWT and `403` for a valid JWT by another
-    key, matching RFC 8292 §4.2.
-26. **Handle issuance API.** The NIP leaves the app ↔ bridge API private; the example's
-    `POST /v1/handles`, the device-possession challenge (`verify`) and the proof re-issue
-    for additional accounts on one device are its own design. Handles from before the challenge
-    existed are grandfathered as verified on upgrade: answering `404` for them would make
-    their gateways mark every subscription `gone`.
+25. **VAPID failure codes.** The NIP allows `401` or `403`. RFC 8292 §4.2 has `403` for a valid JWT
+    by another key; the bridge answers `401` there too, because the difference tells a stranger
+    that the handle exists (61).
+26. **Handle issuance API.** The NIP leaves the app ↔ bridge API private; `POST /v1/handles`, the
+    device-possession challenge (`verify`) and the proof re-issue for additional accounts on one
+    device are the bridge's own design.
 27. **Recovery after a bridge `410`.** A token change keeps the bridge endpoint, but the
     gateway already marked the subscription `gone`. The NIP's revive paths (`PUT /endpoint`
     or a re-create) both need a fresh `bridge_proof`; nothing in the NIP lets a bridge tell
@@ -449,3 +447,55 @@ The draft was read once more before this was written: PR #2194 still stands at `
 60. **What a relay says.** `OK false` comes with a text, and the likely one quotes the address that
     did not answer. The text is shown unless it holds eight characters in a row of the secret. What
     the app's own `publish` throws is not passed on at all: libraries put the event into it.
+
+## The bridge as a package (`packages/bridge`)
+
+61. **One answer for strangers.** An unknown handle, one that is not confirmed, one of the other
+    environment and a valid JWT by another key all get `401` with the same body. A gateway never
+    reads it as `gone`, so a bridge that lost its table does not end the subscriptions behind it:
+    the app finds out at its next start, when it gives its device token, and registers anew.
+    Whoever holds the right key learns that a handle is over for 30 days (`410`); after that the
+    lease is over too.
+62. **Limits that do not tell.** Three codes an hour for each device token, and a `429` beyond them,
+    would tell a stranger who knows a token that its phone registered in the last hour. So the
+    `429` counts what this client address asked for; when others used the token's codes up, the
+    answer is `201` as usual, after the time a push takes, and none is sent. An app has to live with a
+    code that does not come anyway: iOS may drop background pushes.
+63. **Ten handles for each device token** are counted when the code comes back, not at issuance, for
+    the same reason. The code stays good, so the app can revoke a handle it no longer needs and
+    send the code again. What is not confirmed is bounded by the codes, three an hour for an hour.
+64. **Not used for 90 days.** Used is a push that Apple took or a word from the app. The app gives its
+    device token at each start (`PUT …/token`, answered `200` without a push if nothing changed), so
+    a quiet account on a phone in use keeps its handle. One that is over answers `410` for 30 days
+    like the others; without that its gateway would go on sending into nothing.
+65. **The time in Apple's `410`.** Apple names the moment at which it last knew the token as invalid,
+    and says that an app may get the same token again. A token the app has given after that moment is
+    kept: `503`, and the gateway repeats.
+
+## Every gateway, and no names
+
+66. **The version stands in `blind`.** A proof has no field for its version: `blind` is there or it is
+    not. A member that says `2` could contradict it. A gateway from before version 2 ignores
+    the unknown member, computes the array of version 1 and answers `422 bridge_proof`, so nothing
+    is taken by mistake; apps look at `features` first. The reference gateway names
+    `blinded_proof` there only if it asks for proofs at all: where it does not, its document stays as
+    it was, to the byte.
+67. **What the hash is made of.** Two values of 32 bytes each, so a plain SHA-256 over both has no
+    ambiguity, and 256 random bits leave nothing to try out, although every pubkey is known. The
+    app draws `blind` anew for each proof: the same one twice would show the bridge that two proofs
+    are for the same person.
+68. **A bridge nobody listed is bound to a proof, not to its document alone.** Without a
+    `bridge_proof` the answer stays `422 endpoint`, as for a browser's unknown push service, and no
+    document is asked for. Where a gateway has no `push_origins` at all every origin is
+    accepted already, so the reference gateway refuses `ACCEPT_BRIDGES=1` there.
+69. **One answer for all that is no document.** The NIP says `503 bridge_unavailable` if the document
+    cannot be fetched. For a host nobody listed a `404` could just as well be a final `422`; it is
+    `503` too, because the differences would tell whoever asks what a name resolves to inside
+    the gateway's network, and which ports are open.
+70. **What waits for an activation** is counted as pushes of the last hour that no activation
+    followed, not as rows: a subscription that was created and deleted again has sent its push.
+71. **A bridge stays one.** The NIP forbids `gone` on `401`/`403` from a bridge. What a bridge is
+    could be read from the configuration, but that changes: the operator turns `ACCEPT_BRIDGES`
+    off, or takes an entry away. So the subscription keeps that a proof held for its endpoint.
+    The other way round, a browser's push service that is taken out of `PUSH_ORIGINS` does not
+    become a bridge.

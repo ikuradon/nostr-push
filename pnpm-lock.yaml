@@ -24,15 +24,15 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@types/node@26.6.11)(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2))
 
-  examples/apns-bridge:
+  packages/bridge:
     dependencies:
       '@nostr-push/protocol':
         specifier: workspace:*
-        version: link:../../packages/protocol
+        version: link:../protocol
     devDependencies:
       '@nostr-push/gateway':
         specifier: workspace:*
-        version: link:../../packages/gateway
+        version: link:../gateway
 
   packages/gateway:
     dependencies:

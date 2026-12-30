@@ -5,12 +5,14 @@
  * push-service host, never `gone` on `401/403` from a bridge.
  *
  * Concurrency: a pool of independent sends (each completes on its own) with a cap per push
- * host, so one slow or tarpitting host cannot stall deliveries to the others.
+ * host, so one slow or tarpitting host cannot stall deliveries to the others, and one for all
+ * hosts nobody listed together, because whoever has one has a thousand.
  */
 import { base64urlDecode, matchPushOrigin, utf8Encode, wakePayload } from "@nostr-push/protocol";
 import { encryptAes128gcm, paddedLength, vapidAuthorization } from "@nostr-push/protocol/webpush";
+import { isUnlisted } from "../bridge.ts";
 import type { GatewayConfig } from "../config.ts";
-import type { QueueRow, Store, SubscriptionRow } from "../db.ts";
+import type { DueRow, QueueRow, Store, SubscriptionRow } from "../db.ts";
 import { endpointHost, type Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
 import { retryAfterSeconds, safeRequest } from "../net.ts";
@@ -48,14 +50,20 @@ export interface SenderDeps {
 const MAX_AUTH_FAILURES = 3;
 const DEFAULT_CONCURRENCY = 32;
 const DEFAULT_PER_HOST = 4;
+/** Of the places, for all hosts together that `PUSH_ORIGINS` does not name. */
+const UNLISTED_PLACES = 8;
+/** How many times as long as it took to look through the queue the sender leaves to the others. */
+const REST = 9;
 
 export class Sender {
   readonly #d: SenderDeps;
-  readonly #inFlight = new Map<number, { host: string; done: Promise<void> }>();
+  readonly #inFlight = new Map<number, { host: string; unlisted: boolean; done: Promise<void> }>();
   readonly #hostBackoff = new Map<string, number>();
   readonly #concurrency: number;
   readonly #perHost: number;
   #timer: NodeJS.Timeout | undefined;
+  /** Not before then is the queue looked through again (`performance.now()`). */
+  #restUntil = 0;
   #stopped = true;
 
   constructor(deps: SenderDeps & { concurrency?: number; perHost?: number }) {
@@ -93,7 +101,7 @@ export class Sender {
 
   #schedule(ms: number): void {
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => this.#pump(), ms);
+    this.#timer = setTimeout(() => this.#pump(), Math.max(ms, this.#restUntil - performance.now()));
     this.#timer.unref();
   }
 
@@ -103,33 +111,46 @@ export class Sender {
       return;
     }
     try {
-      const { store } = this.#d;
+      const { store, config } = this.#d;
       const perHost = this.inFlightHosts();
-      let free = this.#concurrency - this.#inFlight.size;
+      let unlisted = [...this.#inFlight.values()].filter((f) => f.unlisted).length;
+      const free = this.#concurrency - this.#inFlight.size;
+      const isStranger = (q: DueRow) =>
+        q.endpoint !== null && isUnlisted(q.endpoint, config.pushOrigins);
       if (free > 0) {
         const saturated = [...perHost].filter(([, n]) => n >= this.#perHost).map(([h]) => h);
+        const began = performance.now();
         const due = store.dueQueueFair(
           this.#d.now(),
           free,
           this.#perHost,
           [...this.#inFlight.keys()],
           saturated,
+          (q) => {
+            const n = perHost.get(q.host) ?? 0;
+            if (q.host !== "" && n >= this.#perHost) {
+              return false;
+            }
+            if (isStranger(q)) {
+              if (unlisted >= UNLISTED_PLACES) {
+                return false;
+              }
+              unlisted++;
+            }
+            perHost.set(q.host, n + 1);
+            return true;
+          },
         );
+        // Each registration and each push that ends asks for the next look. With tens of thousands
+        // of rows waiting for hosts that never answer, nothing else would get its turn.
+        const ended = performance.now();
+        this.#restUntil = ended + REST * (ended - began);
         for (const q of due) {
-          if (free <= 0) {
-            break;
-          }
-          const n = perHost.get(q.host) ?? 0;
-          if (q.host !== "" && n >= this.#perHost) {
-            continue;
-          }
-          perHost.set(q.host, n + 1);
-          free--;
           const done = this.#sendOne(q).finally(() => {
             this.#inFlight.delete(q.id);
             this.kick();
           });
-          this.#inFlight.set(q.id, { host: q.host, done });
+          this.#inFlight.set(q.id, { host: q.host, unlisted: isStranger(q), done });
         }
       }
     } catch (e) {
@@ -251,7 +272,9 @@ export class Sender {
   ): void {
     const { store, config, metrics, logger } = this.#d;
     const s = res.status;
-    const proofOrigin = matchPushOrigin(sub.endpoint, config.pushOrigins ?? [])?.proof === true;
+    // It stays a bridge when the operator turns `ACCEPT_BRIDGES` off or takes its entry away.
+    const isBridge =
+      sub.proven === 1 || matchPushOrigin(sub.endpoint, config.pushOrigins ?? [])?.proof === true;
     if (s >= 200 && s < 300) {
       metrics.inc("nostr_push_pushes_total", { result: "accepted" });
       store.tx(() => {
@@ -281,7 +304,7 @@ export class Sender {
     }
     if (s === 429) {
       const wait = res.retryAfter ?? Math.min(3600, 5 * 2 ** q.attempts);
-      if (!proofOrigin) {
+      if (!isBridge) {
         this.#hostBackoff.set(host, now + wait);
       }
       logger.warn("push rate limited", { host, ms: wait * 1000 });
@@ -291,7 +314,7 @@ export class Sender {
     if (s === 400 || s === 401 || s === 403) {
       metrics.inc("nostr_push_pushes_total", { result: "rejected" });
       store.deleteQueue(q.id);
-      if (proofOrigin && s !== 400) {
+      if (isBridge && s !== 400) {
         // A bridge's 401/403 means a VAPID problem, never `gone`.
         logger.warn("bridge refused delivery", { host, status: s });
         return;

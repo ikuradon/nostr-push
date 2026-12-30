@@ -66,8 +66,10 @@ node --env-file=.env packages/gateway/dist/main.js
   backoff per push host, never `gone` on `401/403` from a proof-required bridge, storm
   coalescing into one counted wake-only push for each of two classes, what somebody said and
   what they tapped, so that reactions never hold back a reply (GUIDE §1.8; the count is fixed
-  in the queue row, so retries and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
-  picked host by host in SQL, so a slow host's backlog never hides another host's rows.
+  in the queue row, so retries and restarts keep it). Up to 32 sends in flight, at most 4 per push host
+  and 8 to all hosts together that `PUSH_ORIGINS` does not name; due rows are picked host by host in SQL,
+  so a slow host's backlog never hides another host's rows. Looking for them takes at most a tenth
+  of the gateway's time, however long the queue is.
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it; a privileged connection that
@@ -82,7 +84,8 @@ node --env-file=.env packages/gateway/dist/main.js
   endpoints; pubkeys as salted hashes (`LOG_SALT` is required).
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
   against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
-  5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules.
+  5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules, also those
+  of a bridge nobody listed (see **Bridges of phone apps**).
 
 ## DM notifications
 
@@ -194,6 +197,51 @@ bring; whether one calls at all it cannot know. A gateway with an attached relay
 relays keep the registrations; Settings name `nip9a` in `unsupported`. Turned on, all of them work
 as before. **A new `GATEWAY_SECRET_KEY`** gives every callback a new address: the old ones answer
 `404`, and pushes from those relays come back when the user's client has registered the new ones.
+
+## Bridges of phone apps
+
+A phone app gets its pushes through the [bridge](../bridge/README.md) of whoever publishes it. A
+bridge named in `PUSH_ORIGINS` with `"proof": true` is taken as it is: each registration carries a
+`bridge_proof`, which the gateway checks against the bridge's key document. It takes both versions of
+the proof (`blinded_proof` in `features`); with version 2 the bridge does not learn whose phone it is.
+
+`ACCEPT_BRIDGES=1` also takes bridges that no entry names, so that an app can offer this gateway
+without asking you first (`bridges` in `features`). It is off by default, and needs `PUSH_ORIGINS`:
+without that every origin is accepted already. Turned on:
+
+- **What gets in.** An endpoint on the default port whose host serves
+  `/.well-known/nostr-push-bridge.json`, with a proof by a key of that document for this very endpoint,
+  gateway, person and phone. Without a proof an unknown origin gets `422 endpoint` as before, so for
+  browsers nothing changes. The subscription starts as `pending_activation`: nothing but the
+  activation push goes out until the app has sent its code back.
+- **What a stranger can do with it.** They can have the gateway ask a host they name for this one
+  document. It goes to public addresses only, follows no redirect, reads 16 KiB, waits 15 seconds,
+  and looks at 10 new hosts a minute for each client address and 60 in all. A host that did not
+  answer is left alone for a minute. Whatever was wrong there, the answer is
+  `503 bridge_unavailable`, so nobody learns from it what is in your network. Nothing is pushed to a
+  host without the document.
+- **What they can hold up.** Whoever owns a domain has any number of hosts, and each can take a push
+  and be slow to answer. So all hosts that `PUSH_ORIGINS` does not name share 8 of the 32 pushes on
+  their way at once: the pushes of browsers and of the bridges you listed always have the rest. The
+  other bridges nobody listed do wait behind such hosts. Put the domain into `REFUSED_HOSTS`, and the
+  bridges you know into `PUSH_ORIGINS`.
+- **What is bounded.** 300 activation pushes an hour may be unanswered at one bridge
+  (`MAX_PENDING_PER_BRIDGE`), and 5 at one endpoint; more get `429 rate` with `Retry-After`. The
+  numbers are kept in memory. How many people register in all is what `MAX_SUBSCRIPTIONS_TOTAL` caps.
+- **Which ones came** stands in the log (`subscription created` with `host`) and in
+  `nostr-push-admin list`. To keep one out put its host into `REFUSED_HOSTS`; everything below that name
+  is refused as well, and at the next start the subscriptions there become `gone`. The list holds
+  for every endpoint that `PUSH_ORIGINS` does not name, also with the switch off.
+- **Turned off again**, new registrations are refused and those that exist go on as before, also when
+  their bridge refuses the gateway's key for a while. `REFUSED_HOSTS` ends them.
+
+**If you run a bridge as well.** The gateway knows person and handle (it stands in the endpoint), the
+bridge handle and phone. Whoever has both tables can join them by the handle; a blinded proof only
+helps against a bridge that somebody else runs. So keep them apart, and say it to your users: a
+process, database, secret key, `LOG_SALT`, `METRICS_TOKEN` and backup of its own for each, and **no access
+log in front of either**, because a phone that registers talks to both within seconds, from one
+address. The [bridge's README](../bridge/README.md#what-it-learns-and-running-a-gateway-as-well) has the
+list, and words for the users.
 
 ## REQ batching
 

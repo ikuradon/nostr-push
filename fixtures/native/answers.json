@@ -1,0 +1,297 @@
+{
+  "gateway": [
+    {
+      "when": "registered",
+      "request": "POST /v1/subscriptions",
+      "status": 201,
+      "body": {
+        "id": "IHpnQwxL8iTR63g8K_wqxg",
+        "label": "Phone",
+        "status": "active",
+        "generation": 1,
+        "create_id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "expires_at": 1767312000,
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "endpoint_origin": "https://bridge.example.org",
+        "preferences": {
+          "categories": [
+            "dm",
+            "reply",
+            "mention"
+          ],
+          "from": {
+            "reaction": "follows"
+          },
+          "mutes": {
+            "pubkeys": [
+              "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"
+            ]
+          },
+          "public_mute_list": true
+        },
+        "relays": {
+          "attached": true,
+          "nip65_read": false,
+          "dm_relays": false,
+          "extra": [],
+          "fallback": false,
+          "nip9a": []
+        },
+        "callbacks": {},
+        "unsupported": [],
+        "has_private_mutes": false,
+        "lists": [
+          {
+            "kind": 3,
+            "id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "created_at": 1764719000
+          }
+        ],
+        "token": "PEaenWxYddN6Q_NT1PiOYfz4EsZu7jRXRlpAsNpBU-A"
+      }
+    },
+    {
+      "when": "registered, not activated yet",
+      "request": "POST /v1/subscriptions",
+      "status": 201,
+      "body": {
+        "id": "IHpnQwxL8iTR63g8K_wqxg",
+        "label": "Phone",
+        "status": "pending_activation",
+        "generation": 1,
+        "create_id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "expires_at": 1767312000,
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "endpoint_origin": "https://bridge.example.org",
+        "preferences": {
+          "categories": [
+            "dm",
+            "reply",
+            "mention"
+          ],
+          "from": {
+            "reaction": "follows"
+          },
+          "mutes": {
+            "pubkeys": [
+              "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"
+            ]
+          },
+          "public_mute_list": true
+        },
+        "relays": {
+          "attached": true,
+          "nip65_read": false,
+          "dm_relays": false,
+          "extra": [],
+          "fallback": false,
+          "nip9a": []
+        },
+        "callbacks": {},
+        "unsupported": [],
+        "has_private_mutes": false,
+        "lists": [
+          {
+            "kind": 3,
+            "id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "created_at": 1764719000
+          }
+        ],
+        "token": "PEaenWxYddN6Q_NT1PiOYfz4EsZu7jRXRlpAsNpBU-A"
+      }
+    },
+    {
+      "when": "all of an account",
+      "request": "GET /v1/subscriptions",
+      "status": 200,
+      "body": {
+        "subscriptions": [
+          {
+            "id": "IHpnQwxL8iTR63g8K_wqxg",
+            "label": "Phone",
+            "endpoint_origin": "https://bridge.example.org",
+            "status": "active",
+            "generation": 1,
+            "expires_at": 1767312000,
+            "created_at": 1764719000,
+            "last_delivery_at": null
+          }
+        ]
+      }
+    },
+    {
+      "when": "its settings",
+      "request": "GET /v1/subscriptions/IHpnQwxL8iTR63g8K_wqxg",
+      "status": 200,
+      "body": {
+        "id": "IHpnQwxL8iTR63g8K_wqxg",
+        "label": "Phone",
+        "status": "active",
+        "generation": 1,
+        "create_id": "AAAAAAAAAAAAAAAAAAAAAA",
+        "expires_at": 1767312000,
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "endpoint_origin": "https://bridge.example.org",
+        "preferences": {
+          "categories": [
+            "dm",
+            "reply",
+            "mention"
+          ],
+          "from": {
+            "reaction": "follows"
+          },
+          "mutes": {
+            "pubkeys": [
+              "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"
+            ]
+          },
+          "public_mute_list": true
+        },
+        "relays": {
+          "attached": true,
+          "nip65_read": false,
+          "dm_relays": false,
+          "extra": [],
+          "fallback": false,
+          "nip9a": []
+        },
+        "callbacks": {},
+        "unsupported": [],
+        "has_private_mutes": false,
+        "lists": [
+          {
+            "kind": 3,
+            "id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "created_at": 1764719000
+          }
+        ]
+      }
+    },
+    {
+      "when": "renewed",
+      "request": "POST /v1/subscriptions/IHpnQwxL8iTR63g8K_wqxg/renew",
+      "status": 200,
+      "body": {
+        "expires_at": 1767312000
+      }
+    },
+    {
+      "when": "another address, or gone and back",
+      "request": "PUT /v1/subscriptions/IHpnQwxL8iTR63g8K_wqxg/endpoint",
+      "status": 200,
+      "body": {
+        "status": "active",
+        "expires_at": 1767312000
+      }
+    },
+    {
+      "when": "a new token",
+      "request": "POST /v1/subscriptions/IHpnQwxL8iTR63g8K_wqxg/token",
+      "status": 200,
+      "body": {
+        "token": "PEaenWxYddN6Q_NT1PiOYfz4EsZu7jRXRlpAsNpBU-A"
+      }
+    },
+    {
+      "when": "what is watched",
+      "request": "GET /v1/subscriptions/IHpnQwxL8iTR63g8K_wqxg/relays",
+      "status": 200,
+      "body": {
+        "readiness": {
+          "public": "ok",
+          "dm": "ok"
+        },
+        "missing_lists": [],
+        "gap": null,
+        "relays": [
+          {
+            "url": "wss://relay.example.com/",
+            "sources": [
+              "attached"
+            ],
+            "state": {
+              "public": "caught-up",
+              "dm": "quiet"
+            },
+            "message": null
+          }
+        ]
+      }
+    }
+  ],
+  "bridge": [
+    {
+      "when": "asked for a handle: a code is on its way",
+      "request": "POST /v1/handles",
+      "status": 201,
+      "body": {
+        "handle": "h-test-0001",
+        "handle_secret": "j9MMkUi_dVLai7NnNbTIWlAfpIvtcZlYNiX4BJHy5s0",
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "verification": "pending"
+      }
+    },
+    {
+      "when": "the code came back",
+      "request": "POST /v1/handles/h-test-0001/verify",
+      "status": 200,
+      "body": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "bridge_proof": {
+          "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+          "expires_at": 1764720600,
+          "sig": "02e5af4fcb78c5e7f06b16e16dba2802962bd221ee0d4bd5273fa905da5aad23aab52727cde4337590ebd2cff1ae0b8a8fbbb87c0c0fc588a9715cfac6ccee48"
+        }
+      }
+    },
+    {
+      "when": "a proof for another account",
+      "request": "POST /v1/handles/h-test-0001/proof",
+      "status": 200,
+      "body": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "bridge_proof": {
+          "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+          "expires_at": 1764720600,
+          "sig": "fa76df06be83fe839ccdc21f872307975c25ed79b2d59de1663242d40d0b91e955eed8aabcb780cdd55af33bdb545fd0ec930cd490b75a1b6d17a8b9b65288b9"
+        }
+      }
+    },
+    {
+      "when": "a proof that names the person, for a gateway without blinded_proof",
+      "request": "POST /v1/handles/h-test-0001/proof",
+      "status": 200,
+      "body": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "bridge_proof": {
+          "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+          "expires_at": 1764720600,
+          "sig": "f368a24b410c631749e0bfb3ae3581ff6d9c6ce0cc246f527602791ad2dd565c6264942b38ce6c3c0668402ac7d11aa69f4441707e7095a0de7dfc6ed7ffbc2c"
+        }
+      }
+    },
+    {
+      "when": "at each start: the same device token",
+      "request": "PUT /v1/handles/h-test-0001/token",
+      "status": 200,
+      "body": {
+        "verification": "verified"
+      }
+    },
+    {
+      "when": "a new device token: a code is on its way",
+      "request": "PUT /v1/handles/h-test-0001/token",
+      "status": 202,
+      "body": {
+        "verification": "pending"
+      }
+    },
+    {
+      "when": "given up",
+      "request": "DELETE /v1/handles/h-test-0001",
+      "status": 204
+    }
+  ]
+}

@@ -15,6 +15,25 @@ const base = {
 };
 const pad = (s: string) => s + "=".repeat((4 - (s.length % 4)) % 4);
 
+describe("bridges nobody listed", () => {
+  const make = (over: Partial<Parameters<typeof makeConfig>[0]>) => () =>
+    makeConfig({ ...base, vapid: { ...vapid, subject: "mailto:admin@example.com" }, ...over });
+
+  it("ACCEPT_BRIDGES needs a list to go beyond", () => {
+    expect(make({ acceptBridges: true })).toThrow("needs PUSH_ORIGINS");
+    expect(make({ acceptBridges: true, pushOrigins: [] })).not.toThrow();
+  });
+
+  it("REFUSED_HOSTS takes names, not addresses of the web", () => {
+    expect(make({ refusedHosts: ["Bridge.Example.net."] })().refusedHosts).toEqual([
+      "bridge.example.net",
+    ]);
+    for (const wrong of ["https://a.example", "a.example:8443", "a.example/x", "*.a.example"]) {
+      expect(make({ refusedHosts: [wrong] }), wrong).toThrow("REFUSED_HOSTS takes host names");
+    }
+  });
+});
+
 describe("VAPID keys", () => {
   it("accepts padded keys and stores and publishes them unpadded", () => {
     expect(pad(vapid.publicKey)).not.toBe(vapid.publicKey);

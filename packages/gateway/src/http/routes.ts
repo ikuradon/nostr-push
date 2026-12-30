@@ -49,18 +49,19 @@ import {
   verifyNip98,
   WELL_KNOWN_PATH,
 } from "@nostr-push/protocol";
-import type { BridgeVerifier } from "../bridge.ts";
+import { atHost, type BridgeVerifier, isUnlisted, type OpenActivations } from "../bridge.ts";
 import type { Callbacks } from "../callbacks.ts";
 import type { GatewayConfig } from "../config.ts";
 import type { CallbackRow, Store, SubscriptionRow } from "../db.ts";
 import { CALLBACK_RATE, type Inbox, MAX_CALLBACK_BODY } from "../inbox.ts";
-import type { Logger } from "../log.ts";
+import { endpointHost, type Logger } from "../log.ts";
 import { foldWords, MAX_MUTED_WORD } from "../mutes.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
 import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
 import { ApiError, badRequest, notFound, tooLarge } from "./errors.ts";
 import {
   type Admission,
+  clientKey,
   declaredBytes,
   type Request,
   type Response,
@@ -73,6 +74,8 @@ export interface ApiContext {
   store: Store;
   logger: Logger;
   bridge: BridgeVerifier;
+  /** What waits for an activation at bridges nobody listed. */
+  activations: OpenActivations;
   callbacks: Callbacks;
   inbox: Inbox;
   now(): number;
@@ -210,33 +213,40 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
   };
 
-  /** Endpoint rules, push_origins and bridge proof. Returns whether activation is needed. */
+  /**
+   * Endpoint rules, push_origins and bridge proof. Returns whether activation is needed, and
+   * whether a proof was asked for and held.
+   */
   const checkEndpoint = async (
+    client: string,
     endpoint: string,
     recipient: string,
     vapidKey: string,
     p256dh: string,
     proof: BridgeProof | undefined,
-  ): Promise<{ activation: boolean }> => {
+  ): Promise<{ activation: boolean; proven: boolean }> => {
     try {
       checkUrl(endpoint, { allowInsecure: config.allowInsecureEndpoints });
     } catch (e) {
       throw new ApiError(422, "endpoint", e instanceof EndpointRefused ? e.message : "refused");
     }
-    if (!config.pushOrigins) {
-      return { activation: true };
-    }
-    const entry = matchPushOrigin(endpoint, config.pushOrigins);
-    if (!entry) {
+    const entry = matchPushOrigin(endpoint, config.pushOrigins ?? []);
+    // Without the default port anybody could have the gateway knock at the ports of others.
+    const bridge =
+      !entry &&
+      config.acceptBridges &&
+      proof !== undefined &&
+      (new URL(endpoint).port === "" || config.allowInsecureEndpoints);
+    if (!entry && (atHost(endpoint, config.refusedHosts) || (config.pushOrigins && !bridge))) {
       throw new ApiError(422, "endpoint", "endpoint origin refused");
     }
-    if (entry.proof) {
-      const res = await ctx.bridge.check(proof, {
-        endpoint,
-        vapidPublicKey: vapidKey,
-        recipient,
-        p256dh,
-      });
+    const proven = bridge || entry?.proof === true;
+    if (proven) {
+      const res = await ctx.bridge.check(
+        proof,
+        { endpoint, vapidPublicKey: vapidKey, recipient, p256dh },
+        bridge ? client : undefined,
+      );
       if (!res.ok) {
         throw res.status === 503
           ? new ApiError(
@@ -249,7 +259,18 @@ export const buildRouter = (ctx: ApiContext): Router => {
           : new ApiError(422, "bridge_proof", "bridge proof missing or invalid");
       }
     }
-    return { activation: false };
+    return { activation: !entry, proven };
+  };
+
+  /** Room for one more activation push to a bridge nobody listed; run before anything is stored. */
+  const admitActivation = (endpoint: string): void => {
+    const wait = isUnlisted(endpoint, config.pushOrigins)
+      ? ctx.activations.open(endpoint, ctx.now())
+      : 0;
+    if (wait > 0) {
+      ctx.logger.warn("too many activations are open", { host: endpointHost(endpoint) });
+      throw new ApiError(429, "rate", "too many activations are open at this bridge", {}, wait);
+    }
   };
 
   const checkLists = (owner: string, lists: NostrEvent[] | undefined): NostrEvent[] => {
@@ -399,7 +420,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     offerPrivateMutes(body.private_mutes);
     checkPrefs(body);
     const nip9a = nip9aOf(body.relays?.nip9a);
-    const { activation } = await checkEndpoint(
+    const { activation, proven } = await checkEndpoint(
+      clientKey(req.ip),
       body.endpoint,
       pubkey,
       vapidKey,
@@ -427,6 +449,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         auth_failures: 0,
         status,
         ...(revived ? { activation_code: null } : {}),
+        ...(proven ? { proven: 1 } : {}),
       });
       const sub = store.getSubscription(existing.id) as SubscriptionRow;
       if (revived) {
@@ -460,6 +483,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
         throw new ApiError(503, "capacity", "gateway pubkey capacity reached", {}, 3600);
       }
     }
+    if (activation) {
+      admitActivation(body.endpoint);
+    }
     const meta = ctx.metadata();
     const unsupported = unsupportedSources(body.relays, meta);
     const sub: SubscriptionRow = {
@@ -485,6 +511,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       activation_code: activation ? randomId(96) : null,
       auth_failures: 0,
       last_test_at: null,
+      proven: proven ? 1 : 0,
     };
     store.tx(() => {
       store.insertSubscription(sub);
@@ -496,7 +523,12 @@ export const buildRouter = (ctx: ApiContext): Router => {
         store.putList(sub.id, l);
       }
     });
-    ctx.logger.info("subscription created", { sub: sub.id, user: ctx.logger.user(pubkey) });
+    ctx.logger.info("subscription created", {
+      sub: sub.id,
+      user: ctx.logger.user(pubkey),
+      // For `REFUSED_HOSTS`: a bridge the operator did not name.
+      ...(isUnlisted(sub.endpoint, config.pushOrigins) ? { host: endpointHost(sub.endpoint) } : {}),
+    });
     if (activation && sub.activation_code) {
       ctx.enqueueControl(sub, activationPayload(sub.pubkey, sub.id, sub.activation_code));
     } else {
@@ -620,7 +652,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     const vapidKey = checkVapid(body.vapid_public_key);
     const keys = checkKeys(body.keys);
     // May wait on a bridge key document fetch.
-    const { activation } = await checkEndpoint(
+    const { activation, proven } = await checkEndpoint(
+      clientKey(req.ip),
       body.endpoint,
       snapshot.pubkey,
       vapidKey,
@@ -645,6 +678,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
       if (other && other.id !== cur.id) {
         throw new ApiError(409, "endpoint_exists", "endpoint already registered", { id: other.id });
       }
+      if (activation) {
+        admitActivation(body.endpoint);
+      }
       store.updateSubscription(cur.id, {
         endpoint: body.endpoint,
         p256dh: keys.p256dh,
@@ -654,6 +690,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         status: activation ? "pending_activation" : "active",
         auth_failures: 0,
         activation_code: activation ? randomId(96) : null,
+        proven: proven ? 1 : 0,
       });
       return { updated: store.getSubscription(cur.id) as SubscriptionRow, was: cur };
     });
@@ -680,6 +717,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         throw badRequest("wrong activation code");
       }
       store.updateSubscription(sub.id, { status: "active", activation_code: null });
+      ctx.activations.close(sub.endpoint);
       ctx.onChanged(store.getSubscription(sub.id) as SubscriptionRow);
     }
     return ok(undefined, 204);
@@ -699,6 +737,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
     if (sub.status === "gone") {
       throw new ApiError(409, "gone", "subscription is gone");
+    }
+    if (sub.status === "pending_activation") {
+      admitActivation(sub.endpoint);
     }
     store.updateSubscription(sub.id, { last_test_at: now });
     ctx.enqueueControl(

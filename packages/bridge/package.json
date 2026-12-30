@@ -1,0 +1,35 @@
+{
+  "name": "@nostr-push/bridge",
+  "version": "0.1.0",
+  "description": "Blind Web Push to APNs bridge for the publisher of an app (NIP-WP \"Bridges\")",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "nostr-push-bridge": "./dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "@nostr-push/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "dev": "node --conditions=@nostr-push/source src/main.ts",
+    "apple": "node --conditions=@nostr-push/source test/commands/apple.ts",
+    "fixtures": "node --conditions=@nostr-push/source test/commands/fixtures.ts"
+  },
+  "dependencies": {
+    "@nostr-push/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@nostr-push/gateway": "workspace:*"
+  }
+}

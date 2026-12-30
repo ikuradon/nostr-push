@@ -11,8 +11,9 @@ Packages (pnpm workspace, TypeScript, Node LTS):
 - `packages/sdk` — library-agnostic client SDK (NIP-07-shaped signer; NDK, nostr-tools and rx-nostr adapters).
 - `packages/sw` — dependency-free Service Worker module (`importScripts` and ESM).
 - `packages/gateway` — relay-attached reference gateway (HTTP API, SQLite, NIP-42 privileged reader, NIP-9A callbacks, Web Push delivery) with integration tests against an in-process relay.
+- `packages/bridge` — blind Web Push → APNs bridge for whoever publishes an app: one instance for one app, for every gateway (handles bound to a gateway VAPID key, device-possession check, `bridge_proof`, response mapping, notes for the notification extension).
 
-- `examples/apns-bridge` — example Web Push → APNs blind bridge (handles bound to a gateway VAPID key, `bridge_proof`, response mapping, NSE notes).
+`fixtures/native` holds what an app behind a bridge meets, as JSON files its tests can use.
 
 Spec ambiguities found while implementing are tracked in `docs/spec-notes.md`.
 
@@ -24,6 +25,7 @@ pnpm lint        # Biome (lint + format check)
 pnpm typecheck
 pnpm test        # Vitest
 pnpm build
+pnpm fixtures    # writes fixtures/native anew, when a test says they are not current
 ```
 
 Status: draft, pilot in progress. Feedback welcome via issues.

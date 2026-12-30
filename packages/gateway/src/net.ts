@@ -181,6 +181,7 @@ export interface RequestOptions {
   body?: Uint8Array;
   connectTimeoutMs?: number;
   totalTimeoutMs?: number;
+  /** The connection ends there, and the answer has what came until then (default 64 KiB). */
   maxResponseBytes?: number;
 }
 
@@ -216,20 +217,25 @@ export const safeRequest = (
         const chunks: Buffer[] = [];
         let size = 0;
         const max = opts.maxResponseBytes ?? 64 * 1024;
-        res.on("data", (c: Buffer) => {
-          size += c.length;
-          if (size <= max) {
-            chunks.push(c);
-          }
-        });
-        res.on("end", () => {
+        const finish = () => {
           clearTimeout(total);
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
             body: Buffer.concat(chunks),
           });
+        };
+        res.on("data", (c: Buffer) => {
+          size += c.length;
+          if (size <= max) {
+            chunks.push(c);
+            return;
+          }
+          // Whoever sends more than was asked for is not listened to any longer.
+          finish();
+          req.destroy();
         });
+        res.on("end", finish);
         res.on("error", (e) => {
           clearTimeout(total);
           reject(e);

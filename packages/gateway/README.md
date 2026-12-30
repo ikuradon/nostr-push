@@ -244,11 +244,14 @@ Manners towards the operators of these relays:
 - **A no is heeded.** After HTTP `403` or `429`, an answer with `Retry-After`, the close codes `1008` and
   `1013`, or `blocked`, `rate-limited` or `restricted` in a `CLOSED` or `NOTICE`, the gateway waits 30
   seconds, then twice as long each time up to an hour, and as long as `Retry-After` says, up to a day.
-  After ten refusals in a row it asks once a day. The users of the relay see `rejected` with its words.
+  After ten refusals in a row it asks once a day. While it waits it asks nothing new there, not even
+  whether the relay is alive. The users of the relay see `rejected` with its words. A relay that refuses only
+  the question for messages (`EXTERNAL_DM`) is still read for posts.
   These waits are kept in memory: a restart begins anew.
 - **`auth_required` or `payment_required`** in a relay's description: it is not connected to, and its
   users see `auth-required` at once.
-- **`BLOCKED_RELAYS`** are never asked, whoever names them ("this relay does not want to be watched").
+- **`BLOCKED_RELAYS`** are never asked, whoever names them ("this relay does not want to be watched"),
+  also in another spelling of the address.
 - **A relay that is away** is tried less and less often, at the latest every hour, and after three days
   once a day; then its users see `not-covered`.
 - **At most five connections** go to one host or network address, whatever names lead there. Relays that
@@ -266,8 +269,10 @@ What strangers can do is bounded, since a key costs them nothing:
   that does not answer like a relay three times is left alone for a day.
 - **Floods**: a relay may bring 50 events and 1 MB a second, and 256 KiB in one event. What nobody asked for
   is dropped before its signature is checked. A relay that brings too much is read more slowly, and one
-  that keeps it up for a minute is left alone as after a refusal. What answers a question counts by its
-  size only. So a real rush of more than 50 posts a second from one relay comes late, but it comes.
+  that keeps it up for a minute is left alone as after a refusal. Answers to questions have a bound of
+  their own, or an outage could not be caught up with: 30,000 events at once, and after them 50 a second
+  too. So a real rush of more than that from one relay comes late, but it comes, and a relay that never
+  ends its answer brings no more than any other: at most about 4 million events a day, or 1 GB.
 
 One relay that floods, measured next to a relay that brings a post every 50 ms (ten seconds each, from
 the relay's sending to the push at the push service, on a laptop that had other work as well):
@@ -311,7 +316,8 @@ does not bring it back. `nostr_push_outside_relays{state}` counts them (`caught_
 and `/healthz` has the same numbers under `outside`, beside an answer they do not change.
 `nostr_push_outside_unplaced_reqs` counts the registrations that wait at full relays,
 `nostr_push_outside_events_received_total` and `nostr_push_outside_events_dropped_total{reason}` what
-came and what was thrown away at once (`too_long`, `unasked`, `invalid`). The other relay metrics have
+came and what was thrown away at once (`too_long`, `late` for a question closed meanwhile, `unasked`,
+`invalid`). The other relay metrics have
 one label, `external`, for all relays that users name, and the log names none of them; fallback relays
 appear by name.
 

@@ -232,7 +232,7 @@ Data reaches a gateway in one hop: from the relay, or from the relay's own NIP-9
   {"url": "wss://dm.example.org/", "sources": ["dm_relays"], "state": {"dm": "auth-required"}, "message": "auth-required: sign in"}]}
 ```
 
-Each relay entry has a `state` object with one value per filter group the relay serves for this subscription: `public` (non-DM REQ), `dm` (DM REQ), `callback` (NIP-9A). `sources` values: `attached`, `nip65_read`, `dm_relays`, `extra`, `fallback`, `nip9a`. `message` is the relay's own text, or with `callback-degraded` and `not-covered` the gateway's, which says what was wrong. `missing_lists` names list kinds the gateway needs but has not seen. `gap` is the latest window the gateway could not cover, or `null`. While a gateway does not accept callbacks, it lists no relay for them; their addresses stay valid.
+Each relay entry has a `state` object with one value per filter group the relay serves for this subscription: `public` (non-DM REQ), `dm` (DM REQ), `callback` (NIP-9A). `sources` values: `attached`, `nip65_read`, `dm_relays`, `extra`, `fallback`, `nip9a`. `message` says why a state is what it is: the relay's own text if it gave one, otherwise the gateway's, and always the gateway's with `callback-degraded` and `not-covered`. The two look alike, so clients SHOULD NOT show it as the relay's words. `missing_lists` names list kinds the gateway needs but has not seen. `gap` is the latest window the gateway could not cover, or `null`. While a gateway does not accept callbacks, it lists no relay for them; their addresses stay valid.
 
 | State | Groups | Meaning |
 | --- | --- | --- |
@@ -240,7 +240,8 @@ Each relay entry has a `state` object with one value per filter group the relay 
 | `caught-up` | public, dm | `EOSE` received, live; for `dm` only once a DM event was delivered on this connection |
 | `quiet` | dm | Connection authenticated with the read grant, `EOSE` received, no DM yet; covered |
 | `unverified` | dm | Unauthenticated, no `AUTH` challenge, `EOSE` but no DM yet; coverage unknown |
-| `auth-required` | public, dm | The relay answered the REQ with `CLOSED` prefixed `auth-required:`, or sent an `AUTH` challenge that the gateway left unanswered or that failed, and has delivered no event of the group since. A public REQ that reached `EOSE` was answered without a sign-in: a challenge alone does not make it `auth-required` |
+| `auth-required` | public, dm | The relay answered the REQ with `CLOSED` prefixed `auth-required:`, or sent an `AUTH` challenge that the gateway left unanswered or that failed, and has delivered no event of the group since. A public REQ that reached `EOSE` was answered without a sign-in: a challenge alone does not make it `auth-required`. Also a relay outside the gateway's own whose NIP-11 `limitation` has `auth_required` or `payment_required`, which the gateway therefore did not ask |
+| `rejected` | public, dm | The relay refused the connection or the REQ for another reason than a missing sign-in, or its address may not be opened; not covered |
 | `not-covered` | public, dm | In the user's lists but covered by no source of this gateway, beyond what it can watch, or left alone by it for the time being; `message` then says why |
 | `callback-pending` | callback | Callback issued, challenge not yet fetched |
 | `callback-verified` | callback | Relay fetched the challenge |

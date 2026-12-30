@@ -557,8 +557,8 @@ The draft was read once more before this was written: PR #2194 still stands at `
     for a day. The operator's fallback relays count as known.
 85. **A budget for live events.** 50 a second would turn each longer outage into a refusal of the gateway's
     own: a relay with 3,000 users brings thousands of events when it is asked what was missed.
-    They were asked for, so they cost their size only. Everything else counts: events that are new,
-    unasked, forged or too long.
+    They were asked for, so they have a bound of their own (89). Everything else counts: events that are
+    new, unasked, forged or too long.
 86. **Checkpoints move every ten minutes** on a quiet outside relay, although GUIDE §1.4 says with each
     probe. Ten thousand people at six relays are 60,000 rows a minute otherwise. After a crash a
     catch-up reads ten minutes more, and the seen ids sort out what was told.
@@ -566,3 +566,21 @@ The draft was read once more before this was written: PR #2194 still stands at `
     change. A site that turns it on would otherwise make each of its users sign on their next visit.
 88. **A click does not open the operator's relays.** An event that only a fallback relay has is not found by
     the SDK, which reads relays the user or the app approved. The app can name them in `relays`.
+89. **An answer without an end.** If answers cost nothing, anybody can name a relay that never sends `EOSE`
+    and fill the disk with it. Per relay 30,000 answered events may come at once, ten minutes' worth of the
+    50 a second, and then those 50. Over that the relay is read slowly and not left: its checkpoint is
+    frozen until the `EOSE`, so to come back later would mean to read the same events again.
+90. **When a question has failed.** GUIDE §1.1 says after 15 seconds. That is meant for silence. A relay that
+    still brings the answer to the question before is not silent, and asked again it brings everything
+    twice. Only events from before the question extend its time: new posts come also at a relay that
+    has lost the question.
+91. **What was never owed.** An event from before the registration is dropped as stale (GUIDE §1.4 rule 5), and
+    drops after a disconnection were a `gap`. With the margin of an hour, each reconnect in the first
+    hour could find one, and a `gap` never clears. It is none now, on attached relays as well. On outside
+    relays a catch-up also stops at the time from which the relay was wanted (75).
+92. **A refusal of messages only.** "Restricted" in answer to a question for closed messages is the usual
+    rule of such relays, and says nothing about posts. Where both are asked for, only messages wait.
+    Where a relay is asked for messages alone, it is left as a whole as before.
+93. **`message` and `rejected` in the NIP.** The NIP had `message` as the relay's text except with two
+    states, but a refused connection or a NIP-11 document has no text to quote. It now says that
+    either may speak. `rejected` was an extension of the reference gateway and is in the table now.

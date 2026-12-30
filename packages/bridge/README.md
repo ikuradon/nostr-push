@@ -176,10 +176,13 @@ Anybody can ask for a handle. There is no password in the app, because every cop
   | each device token | 3 codes an hour, 10 confirmed handles |
   | the whole bridge | 60 codes a minute |
 
-  They are kept in memory, but for the handles. Mobile networks put many phones behind one IPv4
-  address: raise the first one when the log often says `registration refused` with `address`. Three
-  codes an hour also mean that a phone at a fourth gateway waits for its handle there; iOS would
-  drop more background pushes anyway.
+  They are kept in memory, but for the handles. A code that Apple did not take, because it was away
+  or refused the bridge, does not count for the phone or its address, so an app may ask again as
+  `Retry-After` says. Only device tokens that Apple refuses count for the address that brings them.
+
+  Mobile networks put many phones behind one IPv4 address: raise the first one when the log often
+  says `registration refused` with `address`. Three codes an hour also mean that a phone at a fourth
+  gateway waits for its handle there; iOS would drop more background pushes anyway.
 - **Strangers learn nothing.** A delivery without the right key gets the same `401` whether or not the
   handle exists. Whoever asks for a code to a device token that others have used up is told the
   usual, and no push goes out.

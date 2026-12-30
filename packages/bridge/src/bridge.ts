@@ -54,6 +54,9 @@ const NOT_THE_KEY: BridgeResult = {
 export const CHALLENGE_TTL_SECONDS = 600;
 export const CHALLENGE_MAX_ATTEMPTS = 5;
 
+/** What Apple says when it is the device token it does not take; `410` is one more. */
+const ABOUT_THE_TOKEN = ["BadDeviceToken", "DeviceTokenNotForTopic", "TooManyRequests"];
+
 /** The longest APNs keeps a push for a phone that is off. */
 const APNS_KEEPS_SECONDS = 30 * 86400;
 
@@ -234,12 +237,26 @@ export class Bridge {
   }
 
   /**
+   * Apple did not take the code, so the phone may ask again. The address gets its place back too,
+   * unless Apple's answer was about the device token: invented ones are what its limit is for.
+   */
+  #giveBack(address: string, deviceToken: string, res?: ApnsResponse): void {
+    const client = clientKey(address);
+    this.#byDevice.giveBack(deviceToken);
+    this.#byAddressAndDevice.giveBack(`${client} ${deviceToken}`);
+    if (res?.status !== 410 && !ABOUT_THE_TOKEN.includes(res?.reason ?? "")) {
+      this.#byAddress.giveBack(client);
+    }
+  }
+
+  /**
    * Device-possession check: a background (silent) push carrying a one-time code goes to
    * `deviceToken`; only an app instance that receives it can complete `verify`. A background
    * push shows nothing, so an unverified token never sees an alert from this bridge.
    */
   async #challenge(
     row: Pick<HandleRow, "handle" | "environment">,
+    address: string,
     deviceToken: string,
     admitted: "send" | "quiet",
   ): Promise<BridgeResult | undefined> {
@@ -271,7 +288,7 @@ export class Bridge {
         payload: JSON.stringify({ aps: { "content-available": 1 }, np_challenge: code }),
       });
     } catch (e) {
-      this.#byDevice.giveBack(deviceToken);
+      this.#giveBack(address, deviceToken);
       this.#unreachable("code", row, e);
       return error(503, "vendor_unavailable", { "retry-after": "30" });
     }
@@ -280,7 +297,7 @@ export class Bridge {
       this.#codeMs = ms;
       return undefined;
     }
-    this.#byDevice.giveBack(deviceToken);
+    this.#giveBack(address, deviceToken, res);
     const out =
       res.status === 410 || (res.status === 400 && res.reason === "BadDeviceToken")
         ? error(400, "device_token")
@@ -368,7 +385,7 @@ export class Bridge {
       now: this.#now(),
     };
     this.#store.insert(row);
-    const failed = await this.#challenge(row, deviceToken, admitted);
+    const failed = await this.#challenge(row, address, deviceToken, admitted);
     if (failed) {
       this.#store.delete(row.handle);
       return failed;
@@ -489,7 +506,7 @@ export class Bridge {
     if (typeof admitted !== "string") {
       return admitted;
     }
-    const failed = await this.#challenge(row, token, admitted);
+    const failed = await this.#challenge(row, address, token, admitted);
     return failed ?? { status: 202, body: { verification: "pending" } };
   }
 

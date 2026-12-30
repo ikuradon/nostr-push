@@ -101,13 +101,35 @@ describe("limits", () => {
     expect((await verify(ctx, h, {}, code)).status).toBe(200);
   });
 
-  it("does not count codes Apple never took", async () => {
-    ctx.apns.answers.push(new Error("away"), { status: 503 }, { status: 503 });
-    for (let i = 0; i < 3; i++) {
-      expect((await ask(`192.0.2.${i}`, DEVICE_TOKEN)).status).toBe(503);
+  it("does not count codes Apple never took, however often the phone asks again", async () => {
+    const h = await issue(ctx);
+    const next = phone();
+    for (let i = 0; i < 25; i++) {
+      // Apple is away, then it refuses the bridge itself.
+      const [answer, status] = (
+        [
+          [new Error("away"), 503],
+          [{ status: 503 }, 503],
+          [{ status: 403, reason: "InvalidProviderToken" }, 502],
+        ] as const
+      )[i % 3] as [Error | { status: number }, number];
+      ctx.apns.answers.push(answer, answer);
+      expect((await ask("192.0.2.1", DEVICE_TOKEN)).status).toBe(status);
+      expect((await giveToken(h, next)).status).toBe(status);
+      ctx.now.t += 30;
     }
-    expect((await ask("192.0.2.9", DEVICE_TOKEN)).status).toBe(201);
-    expect(ctx.apns.sent).toHaveLength(4);
+    expect((await ask("192.0.2.1", DEVICE_TOKEN)).status).toBe(201);
+    expect((await giveToken(h, next)).status).toBe(202);
+  });
+
+  it("counts invented device tokens for the address that brings them", async () => {
+    for (let i = 0; i < 20; i++) {
+      const reason = i % 2 ? "BadDeviceToken" : "DeviceTokenNotForTopic";
+      ctx.apns.answers.push({ status: 400, reason });
+      expect((await ask("192.0.2.1")).status).toBe(i % 2 ? 400 : 502);
+    }
+    expect((await ask("192.0.2.1")).status).toBe(429);
+    expect(ctx.apns.sent).toHaveLength(20);
   });
 
   it("sends 60 codes a minute at most, all phones together", async () => {

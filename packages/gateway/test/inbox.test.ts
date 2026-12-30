@@ -248,6 +248,39 @@ describe("a stored body", () => {
     await h.restart(on, { now });
   });
 
+  it("waits while a new address at the push service is not confirmed, and rings there", async () => {
+    const p = await phone();
+    const name = `${p.name}-moved`;
+    const { id, token } = p.settings;
+    const [before, meanwhile] = [toAlice(), toAlice()] as [NostrEvent, NostrEvent];
+    // Accepted, and not judged yet when the browser changes the address.
+    await h.gateway.inbox.stop();
+    await p.relay.publish(before);
+    // Without `PUSH_ORIGINS` the gateway pushes a code there first, which the client sends back.
+    h.gateway.config.pushOrigins = undefined;
+    const { endpoint, keys } = await h.push.device(name);
+    const moved = await h.bearer(token, "PUT", `/subscriptions/${id}/endpoint`, {
+      endpoint,
+      keys,
+      vapid_public_key: h.vapid.publicKey,
+    });
+    expect(moved.body?.status).toBe("pending_activation");
+    await h.restart(on, { now });
+    await p.relay.publish(meanwhile);
+    expect(p.relay.answers).toEqual([200, 200]);
+    h.gateway.maintenance();
+    const [{ activation } = {}] = await waitFor(() => {
+      const pushes = h.push.for(name);
+      return pushes.length > 0 && pushes;
+    });
+    expect(h.push.for(name)).toHaveLength(1);
+    await h.bearer(token, "POST", `/subscriptions/${id}/activate`, { code: activation });
+    await waitFor(() => h.push.for(name).length === 3);
+    await settled();
+    const rang = h.push.for(name).flatMap((x) => (x.id ? [x.id as string] : []));
+    expect(rang.sort()).toEqual(ids(before, meanwhile));
+  });
+
   it("is not told after an hour: the time shows as a gap", async () => {
     const p = await phone();
     await h.gateway.inbox.stop();

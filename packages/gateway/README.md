@@ -168,17 +168,20 @@ as it is. Turned on:
   registration with such relays shows that time as a `gap`: what relays send again by then is too
   late to be told.
 - Limits: 256 KiB for a body (`413`); 60 a minute for each address, 120 at once (`429` with
-  `Retry-After`); 64 MiB waiting in all, after which, or when the disk is full, relays get `503` and
-  come again.
+  `Retry-After`); 1 MiB waiting for each subscription, after which, or when the disk is full, its
+  relays get `503` and come again. Nobody can use up the room of others. What all may take together
+  follows from the number of subscriptions, which `MAX_SUBSCRIPTIONS_TOTAL` caps.
+- Where `PUSH_ORIGINS` is not set, a browser's new push address has to be confirmed first
+  (`pending_activation`). What relays bring until then waits and rings afterwards.
 - **Metrics**: `nostr_push_callback_bodies_received_total` counts what came,
   `nostr_push_callback_bodies_stored_total` what was taken in, and
   `nostr_push_callback_bodies_waiting` what is stored and not worked off yet: more than a handful
-  for minutes means a fault, which the log names, or a relay that leaves its events out and does not
-  answer. `nostr_push_callback_bodies_dropped_total` counts by `reason` what was dropped before
-  settings and mutes were looked at: `other_relay` (the body names another relay), `inactive` (the
-  subscription is `gone` or not activated yet), `no_event`, `invalid` (id or signature wrong),
-  `not_addressed` (no `p` tag for the user), `too_old` (it waited for 50 minutes). None names a relay
-  or a person.
+  for minutes means a fault, which the log names, a relay that leaves its events out and does not
+  answer, or a subscription that is not activated. `nostr_push_callback_bodies_dropped_total` counts
+  by `reason` what was dropped before settings and mutes were looked at: `other_relay` (the body
+  names another relay), `inactive` (the subscription is `gone`), `no_event`, `invalid` (id or
+  signature wrong), `not_addressed` (no `p` tag for the user), `too_old` (it waited for 50 minutes).
+  None names a relay or a person.
 
 **Without an attached relay.** With the switch on, `ATTACHED_RELAYS` may be empty: the gateway then
 opens no connection to a relay but for the questions above. Direct messages need

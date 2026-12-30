@@ -158,7 +158,10 @@ export class Gateway {
       now: this.now,
       metadata: () => this.metadata(),
       privateMutes: this.privateMutes,
-      onChanged: (sub) => this.#forEachWatcher((w) => w.setSubscription(sub)),
+      onChanged: (sub) => {
+        this.#forEachWatcher((w) => w.setSubscription(sub));
+        this.inbox.resume(sub.id);
+      },
       onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.#forEachWatcher((w) => w.refreshSubscription(sub)),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),

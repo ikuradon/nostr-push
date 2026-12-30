@@ -908,14 +908,26 @@ export class Store {
     this.db.prepare("DELETE FROM callback_bodies WHERE id = ?").run(id);
   }
 
+  /** Whether a body still waits: it goes with its relay and with its subscription. */
+  hasCallbackBody(id: number): boolean {
+    return this.db.prepare("SELECT 1 FROM callback_bodies WHERE id = ?").get(id) !== undefined;
+  }
+
   /** The bodies that wait, by callback. */
-  waitingCallbackBodies(): { sub_id: string; relay: string; count: number; bytes: number }[] {
+  waitingCallbackBodies(): { sub_id: string; relay: string; count: number }[] {
     return this.db
       .prepare(
-        `SELECT sub_id, relay, COUNT(*) AS count, SUM(octet_length(body)) AS bytes
-         FROM callback_bodies GROUP BY sub_id, relay`,
+        "SELECT sub_id, relay, COUNT(*) AS count FROM callback_bodies GROUP BY sub_id, relay",
       )
-      .all() as { sub_id: string; relay: string; count: number; bytes: number }[];
+      .all() as { sub_id: string; relay: string; count: number }[];
+  }
+
+  /** The room that waiting bodies take for a subscription, `each` more for every one of them. */
+  callbackBytes(subId: string, each: number): number {
+    const r = this.db
+      .prepare("SELECT SUM(octet_length(body) + ?) AS bytes FROM callback_bodies WHERE sub_id = ?")
+      .get(each, subId) as { bytes: number | null };
+    return r.bytes ?? 0;
   }
 
   /** Every subscription that relays call missed what came between `from` and `until`. */

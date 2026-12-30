@@ -221,7 +221,89 @@ describe("an event the relay left out", () => {
   });
 });
 
+describe("what the user does while the question is open", () => {
+  /** Two phones that wait for the relay's answer: to name the sender, and for the event itself. */
+  const asking = async () => {
+    const url = await serve();
+    const phones = [await phone(url, true), await phone(url, true)] as [Phone, Phone];
+    phones[1].relay.leavesOut = true;
+    served.holdReqs = () => true;
+    const events = [toAlice(), toAlice()] as [NostrEvent, NostrEvent];
+    await post(phones[0], events[0]);
+    await post(phones[1], events[1]);
+    await waitFor(() => served.held.length === 2);
+    return phones.map((p, i) => ({ ...p, event: events[i] as NostrEvent }));
+  };
+  const answered = async () => {
+    served.holdReqs = undefined;
+    served.releaseHeld();
+    await h.gateway.inbox.stop();
+  };
+
+  it("a relay that is taken away rings no more, not even for that event", async () => {
+    const phones = await asking();
+    for (const { settings } of phones) {
+      const relays = { attached: false, nip9a: [] };
+      const path = `/subscriptions/${settings.id}`;
+      expect((await h.nip98(alice, "PATCH", path, { generation: 2, relays })).status).toBe(200);
+    }
+    await answered();
+    expect(h.gateway.store.queueDepth()).toBe(0);
+    expect(phones.map((p) => p.rang())).toEqual([[], []]);
+    await h.restart(on);
+  });
+
+  it("a new address at the push service gets the event once it is confirmed", async () => {
+    const phones = await asking();
+    for (const { name, settings } of phones) {
+      h.gateway.store.updateSubscription(settings.id, {
+        status: "pending_activation",
+        activation_code: name,
+      });
+    }
+    await answered();
+    expect(phones.map((p) => p.rang())).toEqual([[], []]);
+    await h.restart(on);
+    for (const { name, settings, event, rang } of phones) {
+      const path = `/subscriptions/${settings.id}/activate`;
+      expect((await h.bearer(settings.token, "POST", path, { code: name })).status).toBe(204);
+      await waitFor(() => rang().length > 0);
+      expect(rang()).toEqual([expect.objectContaining({ id: event.id, from: B })]);
+    }
+  });
+});
+
 describe("the relays that are asked", () => {
+  it("what waits for them takes only the room of the one it is for", async () => {
+    const url = await serve();
+    served.silent = true;
+    const urls = Array.from({ length: 10 }, (_, i) => `${url}${i}`);
+    const loud = await phone(urls[0] as string, true, {
+      nip9a: urls.map((u) => ({ url: u, d: u, refetch: true })),
+    });
+    const calm = await phone(url, false);
+    loud.relay.tries = 1;
+    const call = (relay: string, body: object) =>
+      loud.relay.post(loud.settings.callbacks[relay] as string, { relay, ...body });
+    // Of a call without its event the id is kept, not what else stands there.
+    for (const relay of urls) {
+      const id = (++n).toString(16).padStart(64, "0");
+      expect(await call(relay, { id, padding: "x".repeat(250_000) })).toBe(200);
+    }
+    // Events that are as large do wait: a megabyte of them, whatever the number of relays.
+    const large = [];
+    for (const relay of urls) {
+      const e = toAlice("x".repeat(200_000));
+      large.push(await call(relay, { id: e.id, event: e }));
+    }
+    expect(large).toEqual([...Array(5).fill(200), ...Array(5).fill(503)]);
+    const e = toAlice();
+    await calm.relay.publish(e);
+    await waitFor(() => calm.rang().length === 1);
+    expect(calm.relay.answers).toEqual([200]);
+    await h.bearer(loud.settings.token, "DELETE", `/subscriptions/${loud.settings.id}`);
+  });
+
   it("one that says nothing costs one wait, not one for each event", async () => {
     await h.restart({ ...on, timing: { ...quick, anonymousLingerMs: 30_000 } });
     const p = await phone(await serve(), true);

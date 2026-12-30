@@ -42,6 +42,8 @@ export interface IntakeContext {
   conn: "anon" | "priv" | "callback";
   /** Of a callback's event: whether everybody may read it; `ask` the relay that called. */
   isPublic?: boolean | "ask";
+  /** The stored body it came in. Taken away with its relay, the event is not told any more. */
+  body?: number;
   /**
    * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
    * after a failed commit on the REQ, which keeps the checkpoint frozen. A function is
@@ -77,7 +79,7 @@ export type Outcome =
   | "stale"
   /** Past its NIP-40 expiration. */
   | "event-expired"
-  /** The subscription is no longer active. */
+  /** The subscription is no longer active, or the relay that called was taken away. */
   | "expired"
   /** The read policy could not answer: not seen, the REQ's checkpoint must stay frozen. */
   | "deferred"
@@ -365,8 +367,10 @@ export class Intake {
       // The lease, status and endpoint revision come from the live row, never from the
       // watcher's snapshot: a renew, re-create or endpoint replacement may have changed them.
       const sub = store.getSubscription(ctx.sub.id);
-      if (sub?.status !== "active" || sub.expires_at <= now) {
-        if (sub) {
+      const kept = ctx.body === undefined || store.hasCallbackBody(ctx.body);
+      if (sub?.status !== "active" || sub.expires_at <= now || !kept) {
+        // Not a callback's: its body may be judged again.
+        if (sub && ctx.body === undefined) {
           store.markSeen(sub.id, eventId, now);
         }
         return "expired";

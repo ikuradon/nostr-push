@@ -25,8 +25,14 @@ export const MAX_CALLBACK_BODY = 256 * 1024;
 export const CALLBACK_RATE = { perMinute: 60, burst: 120 };
 /** With a look every minute none lies here for an hour: private events are among them. */
 const KEEP_SECONDS = 50 * 60;
-/** For all callbacks together. Above it relays wait, so that they cannot fill the disk. */
-const MAX_WAITING_BYTES = 64 * 1024 * 1024;
+/**
+ * What may wait for one subscription. Above it its relays wait. There is no limit for all of them
+ * together, because whoever used that up would silence everybody else; how many subscriptions
+ * there are is the operator's to limit, and each may keep more than this in its lists.
+ */
+const MAX_WAITING_BYTES = 1024 * 1024;
+/** What a body counts beside its length: the smallest one is stored and looked at too. */
+const BYTES_EACH = 1024;
 
 export interface InboxDeps {
   store: Store;
@@ -66,7 +72,6 @@ export class Inbox {
   readonly #d: InboxDeps;
   /** Callbacks whose bodies are being worked off, by subscription and relay. */
   readonly #lanes = new Map<string, Promise<void>>();
-  #waitingBytes = 0;
   #stopped = false;
 
   constructor(deps: InboxDeps) {
@@ -89,20 +94,21 @@ export class Inbox {
   take(callback: CallbackRow, text: string | undefined): void {
     const { store, metrics, logger, now } = this.#d;
     metrics.inc("nostr_push_callback_bodies_received_total");
-    const { relay } = parseDelivery(text);
+    const { id, relay, event } = parseDelivery(text);
     if (tryNormalizeRelayUrl(relay) !== callback.relay) {
       this.#faulty(callback, "other_relay");
       return;
     }
-    if (callback.status !== "active") {
+    if (callback.status === "gone") {
       store.missedWhileGone(callback.sub_id, now());
       this.#drop("inactive");
       return;
     }
-    const body = text as string;
-    const bytes = Buffer.byteLength(body);
+    // Without its event a call may wait long, and whatever else stands in it is of no use.
+    const body = event == null ? JSON.stringify({ id, relay: callback.relay }) : (text as string);
+    const bytes = Buffer.byteLength(body) + BYTES_EACH;
     const later = () => new ApiError(503, "unavailable", "cannot store it now", {}, 60);
-    if (this.#waitingBytes + bytes > MAX_WAITING_BYTES) {
+    if (store.callbackBytes(callback.sub_id, BYTES_EACH) + bytes > MAX_WAITING_BYTES) {
       throw later();
     }
     try {
@@ -112,7 +118,6 @@ export class Inbox {
       logger.error("callback body not stored", { sub: callback.sub_id, error: e });
       throw later();
     }
-    this.#waitingBytes += bytes;
     metrics.inc("nostr_push_callback_bodies_stored_total");
     this.#work(callback.sub_id, callback.relay);
   }
@@ -125,10 +130,15 @@ export class Inbox {
     const { store, now } = this.#d;
     const old = store.dropCallbackBodies(now() - KEEP_SECONDS, now());
     this.#drop("too_old", old);
-    const waiting = store.waitingCallbackBodies();
-    this.#waitingBytes = waiting.reduce((n, w) => n + w.bytes, 0);
-    for (const { sub_id, relay } of waiting) {
+    for (const { sub_id, relay } of store.waitingCallbackBodies()) {
       this.#work(sub_id, relay);
+    }
+  }
+
+  /** A subscription is active again, or changed: what waits for it need not wait for the sweep. */
+  resume(subId: string): void {
+    for (const { relay } of this.#d.store.listCallbacks(subId)) {
+      this.#work(subId, relay);
     }
   }
 
@@ -156,7 +166,9 @@ export class Inbox {
    */
   #work(subId: string, relay: string): void {
     const key = `${subId} ${relay}`;
-    if (this.#lanes.has(key)) {
+    const { status } = this.#d.store.getSubscription(subId) ?? {};
+    // Before the activation nothing can be told; `resume` comes with it.
+    if (this.#lanes.has(key) || status === "pending_activation") {
       return;
     }
     const lane = new Promise((resolve) => setImmediate(resolve))
@@ -173,7 +185,6 @@ export class Inbox {
             // What is not settled stays for the next sweep, and the others go on.
             if (await this.#judge(row)) {
               store.deleteCallbackBody(row.id);
-              this.#waitingBytes -= Buffer.byteLength(row.body);
             }
           } catch (e) {
             logger.error("callback body not worked off", { sub: row.sub_id, error: e });
@@ -219,9 +230,7 @@ export class Inbox {
       sub = this.#active(row);
     }
     if (!sub) {
-      store.missedWhileGone(row.sub_id, row.received_at);
-      this.#drop("inactive");
-      return true;
+      return this.#untold(row);
     }
     if ((event as Partial<NostrEvent>).id !== id || !verifyEvent(event)) {
       this.#faulty(row, "invalid");
@@ -232,7 +241,7 @@ export class Inbox {
       return true;
     }
     store.setCallbackFault(row.sub_id, row.relay, null);
-    await intake.process(
+    const outcome = await intake.process(
       {
         sub,
         relay: row.relay,
@@ -243,14 +252,30 @@ export class Inbox {
         phase: "live",
         checkpoint: undefined,
         receivedAt: row.received_at,
+        body: row.id,
       },
       event,
     );
-    return true;
+    return outcome !== "expired" || this.#untold(row);
   }
 
+  /** The subscription of a body that may be told, as far as is known now. */
   #active(row: CallbackBodyRow): SubscriptionRow | undefined {
     const sub = this.#d.store.getSubscription(row.sub_id);
-    return sub?.status === "active" ? sub : undefined;
+    return sub?.status === "active" && this.#d.store.hasCallbackBody(row.id) ? sub : undefined;
+  }
+
+  /** A body that nobody can be told of now. False: it waits until the phone is activated. */
+  #untold(row: CallbackBodyRow): boolean {
+    const { store } = this.#d;
+    // While the relay was asked the user may have taken it away: they do not miss its call.
+    if (store.hasCallbackBody(row.id)) {
+      if (store.getSubscription(row.sub_id)?.status === "pending_activation") {
+        return false;
+      }
+      store.missedWhileGone(row.sub_id, row.received_at);
+      this.#drop("inactive");
+    }
+    return true;
   }
 }

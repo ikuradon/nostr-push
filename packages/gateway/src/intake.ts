@@ -38,7 +38,8 @@ export interface IntakeContext {
   sub: SubscriptionRow;
   relay: string;
   group: FilterGroup;
-  conn: "anon" | "priv";
+  /** Which REQ brought it, or that the relay called with it (NIP-9A). */
+  conn: "anon" | "priv" | "callback";
   /**
    * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
    * after a failed commit on the REQ, which keeps the checkpoint frozen. A function is
@@ -55,7 +56,8 @@ export interface IntakeContext {
 
 /** The checkpoint a live event advances, if any, decided at commit time. */
 const advances = (ctx: IntakeContext): ConnRole | false => {
-  if (ctx.phase !== "live") {
+  // Callbacks have no checkpoint (GUIDE §1.4 rule 7).
+  if (ctx.phase !== "live" || ctx.conn === "callback") {
     return false;
   }
   const p = typeof ctx.primary === "function" ? ctx.primary() : ctx.primary;
@@ -136,7 +138,7 @@ export class Intake {
    * name hundreds of them, and what happens between two awaits holds up the sockets, the HTTP
    * API and the sender: they get their turn after each `SLICE`.
    */
-  #turn(): Promise<void> {
+  turn(): Promise<void> {
     this.#turns = this.#turns.then(async () => {
       if (performance.now() - this.#since >= SLICE) {
         await new Promise((resolve) => setImmediate(resolve));
@@ -161,7 +163,7 @@ export class Intake {
     const { store, config, policy } = this.#d;
     const { sub } = ctx;
     // Before the look at the seen ids, or another relay's copy could come in between.
-    await this.#turn();
+    await this.turn();
     if (store.isSeen(sub.id, event.id)) {
       return "duplicate";
     }
@@ -183,6 +185,10 @@ export class Intake {
     if (ctx.conn === "anon") {
       recipientMay = true;
       anonymousReadable = !protectedEvent;
+    } else if (ctx.conn === "callback") {
+      // The relay called for this user, so they may read it. Whether everybody may, it has not
+      // said: the push names neither the sender nor the text.
+      recipientMay = true;
     } else {
       if (PUBLIC_KINDS.includes(event.kind) && !protectedEvent) {
         if (await this.#d.anonymousLookup(ctx.relay, event.id)) {
@@ -201,7 +207,7 @@ export class Intake {
         anonymousReadable =
           recipientMay && !protectedEvent && (await policy.mayRead(ANONYMOUS, event)) === "allow";
       }
-      await this.#turn();
+      await this.turn();
       if (store.isSeen(sub.id, event.id)) {
         return "duplicate";
       }

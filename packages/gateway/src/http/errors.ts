@@ -29,5 +29,6 @@ export class ApiError extends Error {
   }
 }
 
+export const tooLarge = () => new ApiError(413, "too_large", "body too large");
 export const badRequest = (message: string) => new ApiError(400, "bad_request", message);
 export const notFound = () => new ApiError(404, "not_found", "unknown subscription");

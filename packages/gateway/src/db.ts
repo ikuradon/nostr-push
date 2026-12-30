@@ -84,6 +84,15 @@ export interface CallbackRow {
   expires_at: number;
 }
 
+/** A body a relay posted to a callback, waiting to be worked off (`inbox.ts`). */
+export interface CallbackBodyRow {
+  id: number;
+  sub_id: string;
+  relay: string;
+  body: string;
+  received_at: number;
+}
+
 export interface CheckpointRow {
   sub_id: string;
   relay: string;
@@ -184,6 +193,11 @@ CREATE TABLE IF NOT EXISTS callbacks (
   verified_at INTEGER,
   UNIQUE (sub_id, relay)
 );
+CREATE TABLE IF NOT EXISTS callback_bodies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sub_id TEXT NOT NULL, relay TEXT NOT NULL,
+  body TEXT NOT NULL, received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS callback_bodies_relay ON callback_bodies(relay);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -216,8 +230,9 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     // busy_timeout first: another connection (the admin CLI, a backup) may hold a lock briefly.
+    // secure_delete: the private events that relays post are gone once they are worked off.
     this.db.exec(
-      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
+      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
     );
     this.db.exec(SCHEMA);
     this.#migrate();
@@ -487,6 +502,7 @@ export class Store {
         "queue",
         "storm",
         "callbacks",
+        "callback_bodies",
       ]) {
         this.db.prepare(`DELETE FROM ${t} WHERE sub_id = ?`).run(id);
       }
@@ -839,8 +855,11 @@ export class Store {
       .run(hash, subId, relay, nonce);
   }
 
+  /** Takes a callback back, with what its relay posted and still waits. */
   deleteCallback(subId: string, relay: string): void {
-    this.db.prepare("DELETE FROM callbacks WHERE sub_id = ? AND relay = ?").run(subId, relay);
+    for (const t of ["callbacks", "callback_bodies"]) {
+      this.db.prepare(`DELETE FROM ${t} WHERE sub_id = ? AND relay = ?`).run(subId, relay);
+    }
   }
 
   /** A new address for a callback, which its relay has yet to ask for a challenge. */
@@ -852,6 +871,53 @@ export class Store {
 
   verifyCallback(hash: string, now: number): void {
     this.db.prepare("UPDATE callbacks SET verified_at = ? WHERE hash = ?").run(now, hash);
+  }
+
+  /** Durable when it returns. */
+  addCallbackBody(subId: string, relay: string, body: string, now: number): void {
+    this.db
+      .prepare("INSERT INTO callback_bodies (sub_id, relay, body, received_at) VALUES (?,?,?,?)")
+      .run(subId, relay, body, now);
+  }
+
+  /** The oldest body of a relay after `id`. */
+  nextCallbackBody(relay: string, id: number): CallbackBodyRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM callback_bodies WHERE relay = ? AND id > ? ORDER BY id LIMIT 1")
+      .get(relay, id) as CallbackBodyRow | undefined;
+  }
+
+  deleteCallbackBody(id: number): void {
+    this.db.prepare("DELETE FROM callback_bodies WHERE id = ?").run(id);
+  }
+
+  waitingCallbackBodies(): { bytes: number; relays: string[] } {
+    const rows = this.db
+      .prepare("SELECT relay, SUM(octet_length(body)) AS bytes FROM callback_bodies GROUP BY relay")
+      .all() as { relay: string; bytes: number }[];
+    return { bytes: rows.reduce((n, r) => n + r.bytes, 0), relays: rows.map((r) => r.relay) };
+  }
+
+  /**
+   * Drops the bodies received before `before`, and says so: they were accepted and never told,
+   * which is a `gap`. Returns how many.
+   */
+  dropCallbackBodies(before: number, now: number): number {
+    const old = this.db
+      .prepare(
+        `SELECT sub_id, MIN(received_at) AS since, COUNT(*) AS n FROM callback_bodies
+         WHERE received_at < ? GROUP BY sub_id`,
+      )
+      .all(before) as { sub_id: string; since: number; n: number }[];
+    if (old.length > 0) {
+      this.tx(() => {
+        for (const r of old) {
+          this.setGap(r.sub_id, r.since, now);
+        }
+        this.db.prepare("DELETE FROM callback_bodies WHERE received_at < ?").run(before);
+      });
+    }
+    return old.reduce((n, r) => n + r.n, 0);
   }
 
   // --- NIP-98 replay -------------------------------------------------------------------

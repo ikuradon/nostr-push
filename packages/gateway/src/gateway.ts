@@ -18,6 +18,7 @@ import { type ConnRole, Store, type SubscriptionRow } from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
+import { Inbox } from "./inbox.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
@@ -53,6 +54,8 @@ export class Gateway {
   readonly privateMutes: PrivateMuteCache;
   /** The addresses relays call (NIP-9A). */
   readonly callbacks: Callbacks;
+  /** What relays posted there. */
+  readonly inbox: Inbox;
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
@@ -95,6 +98,13 @@ export class Gateway {
       now: this.now,
       privateMutes: this.privateMutes,
     });
+    this.inbox = new Inbox({
+      store: this.store,
+      intake: this.intake,
+      metrics: this.metrics,
+      logger: this.logger,
+      now: this.now,
+    });
     this.watchers = config.attachedRelays.map(
       (url) =>
         new RelayWatcher(url, {
@@ -116,6 +126,7 @@ export class Gateway {
       logger: this.logger,
       bridge,
       callbacks: this.callbacks,
+      inbox: this.inbox,
       now: this.now,
       metadata: () => this.metadata(),
       privateMutes: this.privateMutes,
@@ -198,6 +209,7 @@ export class Gateway {
       this.#forEachWatcher((w) => w.setSubscription(sub));
     }
     this.#checkOutage();
+    this.inbox.sweep();
     this.#forEachWatcher((w) => w.start());
     this.sender.start();
     this.#maintenance = setInterval(
@@ -222,6 +234,7 @@ export class Gateway {
       this.server.closeAllConnections();
     });
     await Promise.all(this.watchers.map((w) => w.stop()));
+    await this.inbox.stop();
     await this.sender.stop();
     this.store.setMeta("last_alive", String(this.now()));
     this.policy.close();
@@ -322,6 +335,7 @@ export class Gateway {
     }
     this.store.pruneSeen(now - timing.seenRetentionSeconds);
     this.store.pruneNip98(now);
+    this.inbox.sweep();
     this.store.setMeta("last_alive", String(now));
   }
 

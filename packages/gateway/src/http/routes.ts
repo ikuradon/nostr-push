@@ -53,12 +53,20 @@ import type { BridgeVerifier } from "../bridge.ts";
 import type { Callbacks } from "../callbacks.ts";
 import type { GatewayConfig } from "../config.ts";
 import type { CallbackRow, Store, SubscriptionRow } from "../db.ts";
+import { CALLBACK_RATE, type Inbox, MAX_CALLBACK_BODY } from "../inbox.ts";
 import type { Logger } from "../log.ts";
 import { foldWords, MAX_MUTED_WORD } from "../mutes.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
 import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
-import { ApiError, badRequest, notFound } from "./errors.ts";
-import { type Admission, type Request, type Response, Router } from "./server.ts";
+import { ApiError, badRequest, notFound, tooLarge } from "./errors.ts";
+import {
+  type Admission,
+  declaredBytes,
+  type Request,
+  type Response,
+  Router,
+  rateLimiter,
+} from "./server.ts";
 
 export interface ApiContext {
   config: GatewayConfig;
@@ -66,6 +74,7 @@ export interface ApiContext {
   logger: Logger;
   bridge: BridgeVerifier;
   callbacks: Callbacks;
+  inbox: Inbox;
   now(): number;
   metadata(): GatewayMetadata;
   /** Decrypted private mutes (a cleared payload is dropped at once). */
@@ -745,19 +754,35 @@ export const buildRouter = (ctx: ApiContext): Router => {
     return callback;
   };
 
+  const mayPost = rateLimiter(CALLBACK_RATE.perMinute, CALLBACK_RATE.burst);
+
   /**
    * Only strangers count toward the limit per client: a relay calls for all its users from one
-   * address on the network, and asks for all challenges at once after a restart.
+   * address on the network, and asks for all challenges at once after a restart. A body too large
+   * uses up none of the callback's own limit.
    */
-  const admitCallback: Admission = (head, countClient) => {
-    callbackOf(head.params.secret, countClient);
+  const callbackAdmission: Admission = {
+    maxBodyBytes: MAX_CALLBACK_BODY,
+    admit: (head, countClient) => {
+      const { hash } = callbackOf(head.params.secret, countClient);
+      if (head.method !== "POST") {
+        return;
+      }
+      if (declaredBytes(head.headers) > MAX_CALLBACK_BODY) {
+        throw tooLarge();
+      }
+      if (!mayPost(hash)) {
+        throw new ApiError(429, "rate", "rate limited", {}, 10);
+      }
+    },
   };
 
   // Without a callback a gateway that takes none has no such address, as before NIP-9A.
   if (config.acceptNip9a || store.listCallbacks().length > 0) {
+    const path = `${api}/9a/:secret`;
     r.add(
       "GET",
-      `${api}/9a/:secret`,
+      path,
       (req) => {
         const callback = callbackOf(req.params.secret);
         const answer = answerChallenge(req.url.slice(req.url.indexOf("?") + 1));
@@ -773,8 +798,13 @@ export const buildRouter = (ctx: ApiContext): Router => {
           headers: { "X-Content-Type-Options": "nosniff" },
         };
       },
-      admitCallback,
+      callbackAdmission,
     );
+    r.add("POST", path, (req) => {
+      // Asked again: the callback may be gone since its body began to arrive.
+      ctx.inbox.take(callbackOf(req.params.secret), req.body);
+      return ok();
+    });
   }
 
   return r;

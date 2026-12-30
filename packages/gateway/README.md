@@ -140,6 +140,23 @@ as it is. Turned on:
 - An address answers `404` once the user has removed the relay, or the subscription is deleted or
   expired, and the relay deletes the registration. The relay added again gets a new address.
 
+- **What a relay posts** (`src/inbox.ts`) gets its `200` once the body is stored, and is worked off
+  after that, for each relay in the order it came. What a restart finds stored is worked off first,
+  and an event rings once for each registration, however often and from wherever it comes. It is
+  checked as strictly as one the gateway reads itself: id, signature, a `p` tag for the user, then
+  their settings and mutes. The push names neither sender nor text, because the relay has not said
+  whether the public may read the event.
+- The bodies are events, private ones among them, and stand in the database until they are worked
+  off: normally for less than a second. One that lies there for 50 minutes is dropped, at the next
+  start if the gateway was stopped meanwhile, and the user's diagnostics show a `gap`. A backup
+  holds those that wait at that moment.
+- Limits: 256 KiB for a body (`413`); 60 a minute for each address, 120 at once (`429` with
+  `Retry-After`); 64 MiB waiting in all, after which, or when the disk is full, relays get `503` and
+  come again. `nostr_push_callback_bodies_stored_total` counts what came in,
+  `nostr_push_callback_bodies_dropped_total` by `reason` what was dropped before it was judged:
+  `other_relay` (the body names another relay), `inactive` (the subscription is `gone` or not
+  activated yet), `no_event`, `invalid` (id or signature wrong), `too_old`.
+
 **Turned off again** (`ACCEPT_NIP9A=0`), the gateway keeps the addresses and answers `503`, so that
 relays keep the registrations; Settings name `nip9a` in `unsupported`. Turned on, all of them work
 as before. **A new `GATEWAY_SECRET_KEY`** gives every callback a new address: the old ones answer
@@ -317,9 +334,9 @@ available in CI.
   to the restored database, and in the image make the restored file writable by its `node`
   user (uid 1000).
 
-## Not in stage 1
+## Not yet
 
-NIP-9A callbacks, external relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
+Names and text in pushes that come from a callback (`refetch`), external relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

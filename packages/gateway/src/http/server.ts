@@ -5,7 +5,7 @@
 import http from "node:http";
 import { CORS_ALLOW_HEADERS, CORS_HEADERS } from "@nostr-push/protocol";
 import type { Logger } from "../log.ts";
-import { ApiError } from "./errors.ts";
+import { ApiError, tooLarge } from "./errors.ts";
 
 export interface Request {
   method: string;
@@ -39,7 +39,15 @@ export type Head = Omit<Request, "body" | "rawBody">;
  * Runs before the body is read, in place of the limit per client: throws to refuse the request.
  * `countClient` counts it toward that limit after all, and throws `429` when it is over.
  */
-export type Admission = (head: Head, countClient: () => void) => void;
+export interface Admission {
+  admit: (head: Head, countClient: () => void) => void;
+  /** At most the server's. */
+  maxBodyBytes: number;
+}
+
+/** The size a request declares for its body. */
+export const declaredBytes = (headers: http.IncomingHttpHeaders): number =>
+  Number(headers["content-length"] ?? 0);
 
 interface Route {
   /** The path as registered (`/v1/subscriptions/:id`): the metrics label. */
@@ -111,6 +119,32 @@ const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIO
 
 const MAX_BUCKETS = 10000;
 
+/**
+ * Whether the bearer of a key may go on: `perMinute` times a minute on average, `burst` times at
+ * once.
+ */
+export const rateLimiter = (perMinute: number, burst = perMinute): ((key: string) => boolean) => {
+  // Insertion order doubles as LRU order: a touched bucket moves to the end.
+  const buckets = new Map<string, { tokens: number; at: number }>();
+  return (key) => {
+    const now = Date.now();
+    const b = buckets.get(key) ?? { tokens: burst, at: now };
+    b.tokens = Math.min(burst, b.tokens + ((now - b.at) / 60000) * perMinute);
+    b.at = now;
+    buckets.delete(key);
+    buckets.set(key, b);
+    while (buckets.size > MAX_BUCKETS) {
+      const oldest = buckets.keys().next().value as string;
+      buckets.delete(oldest);
+    }
+    if (b.tokens < 1) {
+      return false;
+    }
+    b.tokens -= 1;
+    return true;
+  };
+};
+
 /** Expands an IPv6 address to 8 hextets. */
 const expand6 = (ip: string): string[] | undefined => {
   const [head, tail] = ip.split("::") as [string, string | undefined];
@@ -160,27 +194,7 @@ export const errorResponse = (e: ApiError): Response => ({
 });
 
 export const createServer = (opts: ServerOptions): http.Server => {
-  // Insertion order doubles as LRU order: a touched bucket moves to the end.
-  const buckets = new Map<string, { tokens: number; at: number }>();
-  const limit = opts.rateLimitPerMinute ?? 600;
-  const allow = (ip: string): boolean => {
-    const key = clientKey(ip);
-    const now = Date.now();
-    const b = buckets.get(key) ?? { tokens: limit, at: now };
-    b.tokens = Math.min(limit, b.tokens + ((now - b.at) / 60000) * limit);
-    b.at = now;
-    buckets.delete(key);
-    buckets.set(key, b);
-    while (buckets.size > MAX_BUCKETS) {
-      const oldest = buckets.keys().next().value as string;
-      buckets.delete(oldest);
-    }
-    if (b.tokens < 1) {
-      return false;
-    }
-    b.tokens -= 1;
-    return true;
-  };
+  const allow = rateLimiter(opts.rateLimitPerMinute ?? 600);
 
   return http.createServer((req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
@@ -228,7 +242,7 @@ export const createServer = (opts: ServerOptions): http.Server => {
         .filter(Boolean);
       const ip = (opts.trustProxy ? hops.at(-1) : undefined) ?? req.socket.remoteAddress ?? "";
       const countClient = () => {
-        if (!allow(ip)) {
+        if (!allow(clientKey(ip))) {
           throw new ApiError(429, "rate", "rate limited", {}, 60);
         }
       };
@@ -241,21 +255,21 @@ export const createServer = (opts: ServerOptions): http.Server => {
         ip,
       };
       if (m.route.admission) {
-        m.route.admission(head, countClient);
+        m.route.admission.admit(head, countClient);
       } else {
         countClient();
       }
-      const declared = Number(req.headers["content-length"] ?? 0);
-      if (declared > opts.maxBodyBytes) {
+      const maxBodyBytes = m.route.admission?.maxBodyBytes ?? opts.maxBodyBytes;
+      if (declaredBytes(req.headers) > maxBodyBytes) {
         req.resume();
-        throw new ApiError(413, "too_large", "body too large");
+        throw tooLarge();
       }
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const c of req as AsyncIterable<Buffer>) {
         size += c.length;
-        if (size > opts.maxBodyBytes) {
-          throw new ApiError(413, "too_large", "body too large");
+        if (size > maxBodyBytes) {
+          throw tooLarge();
         }
         chunks.push(c);
       }

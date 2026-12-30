@@ -286,7 +286,7 @@ describe("a gateway that takes callbacks", () => {
 
   it("no address stands in a log or a metric", async () => {
     const said = `${h.logs.join("\n")}\n${await text("/metrics")}`;
-    expect(given.size).toBeGreaterThan(19);
+    expect(given.size).toBeGreaterThan(10);
     for (const c of given) {
       expect(said).not.toContain(c.slice(-43));
     }

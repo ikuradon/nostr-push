@@ -43,8 +43,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     (selected gateway, `sub`, `to`) until the create returns (dropped after 10 minutes).
     The SDK saves the record before it scans for codes, and the worker stores the code before
     it looks for the record again, so whichever runs second posts the code.
-11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is out of scope until
-    stage 2 (NIP-9A ingest); `switchGateway` performs the other steps.
+11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is done by `switchGateway`
+    where the app hands it `nip9aSwitch` from `@nostr-push/sdk/nip9a`. Without it, `relays.nip9a`
+    goes into the create as the app wrote it and nothing is published.
 
 ## Gateway (`packages/gateway`)
 
@@ -403,3 +404,34 @@ The draft was read again before this was written: PR #2194 still stands at `8034
     one: `ATTACHED_RELAYS` may be empty with `ACCEPT_NIP9A=1`. Such a gateway may offer `dm` without
     a read policy, because the relay that calls has decided who may read. `/healthz` then says
     whether the database takes what relays bring.
+
+## NIP-9A in the browser SDK (`packages/sdk`)
+
+The draft was read once more before this was written: PR #2194 still stands at `8034a82`.
+
+55. **Which relays.** Those the app approved for reading, or the user's NIP-65 read relays, without
+    the gateway's attached ones, if their NIP-11 names `"9a"`. The list is looked up once a day. A
+    document that cannot be read says neither yes nor no: a relay that is registered stays so, a new
+    one waits. Before each sending the document is read again and has to say `"9a"` then: a relay
+    that has given up NIP-9A keeps the event like any other and shows it to everybody.
+56. **Reading back.** GUIDE §5 asked the SDK to read the event back from the relay. A relay that
+    keeps to NIP-9A shows it to its author only, and the SDK never signs in at a relay, so finding
+    nothing proves nothing. The app may pass a hook that reads as the user; without one, `OK true`
+    and the fetched challenge count, which is what the NIP's "Acceptance" asks for.
+57. **How many signatures.** One for each relay, and two for the gateway when it has to give out an
+    address: reading the settings and changing them are NIP-98 requests of their own. The SDK names
+    the sum before the first and does not go beyond it: a `409 generation` ends the attempt instead
+    of reading again. A filter names the kinds of the enabled categories and no others, as the
+    NIP's table of who sees what says, so each change of them costs one signature for each relay.
+    Reply and mention share their kinds except for one. Until the relay took the new revision, a
+    group that gained a kind counts as pending there; one that lost a kind stays covered, because
+    the gateway applies the stored preferences to all that comes.
+58. **`429 limit` in the SDK.** Point 46 stands. The SDK sends `relays.nip9a` only with a PATCH and
+    no more relays than `max_nip9a_relays` says (10 where a gateway that accepts callbacks names no
+    number). A create that answers `429 limit` still means too many devices.
+59. **An address that changed.** The gateway does not announce it (47). A relay that had fetched the
+    challenge and is `callback-pending` again, or is missing in the diagnostics, tells it. The SDK
+    then asks for a tap and uses a fresh `d`, because a `d` never goes with another callback.
+60. **What a relay says.** `OK false` comes with a text, and the likely one quotes the address that
+    did not answer. The text is shown unless it holds eight characters in a row of the secret. What
+    the app's own `publish` throws is not passed on at all: libraries put the event into it.

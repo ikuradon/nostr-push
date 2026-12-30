@@ -158,6 +158,8 @@ export class TestRelay {
           return;
         }
         res.setHeader("Content-Type", "application/nostr+json");
+        // As NIP-11 asks: a browser app may read it.
+        res.setHeader("Access-Control-Allow-Origin", "*");
         res.end(JSON.stringify(this.nip11));
       };
       if (this.nip11DelayMs < 0) {

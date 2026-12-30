@@ -6,8 +6,9 @@
  * Service Worker registration with the `@nostr-push/sw` IIFE build (`packages/sw/dist`), the
  * worker's `push` handler and notifications, SW → page messages, the cold-tap fragment, the
  * reference gateway from `packages/gateway` (loopback, temporary SQLite, NIP-98 checked, keys
- * generated for this run) with its in-process test relay, and the gateway's real Web Push sends
- * (VAPID, `aes128gcm`) to a loopback push service that decrypts them.
+ * generated for this run) with its in-process test relay, a second relay that calls the gateway
+ * itself (NIP-9A), and the gateway's real Web Push sends (VAPID, `aes128gcm`) to a loopback push
+ * service that decrypts them.
  *
  * Stubbed, and only these:
  * - `PushManager.subscribe` / `getSubscription` / `unsubscribe` in the pages: headless Chromium
@@ -37,19 +38,39 @@ import {
   finalizeEvent,
   generateSecretKey,
   getPublicKey,
+  KIND,
   type NostrEvent,
   unixNow,
 } from "@nostr-push/protocol";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { build } from "esbuild";
 import { type BrowserContext, chromium, type Page, type Route } from "playwright";
+import { CallingRelay } from "../packages/gateway/test/support/calling-relay.ts";
 import { PushService } from "../packages/gateway/test/support/push-service.ts";
 import { relayPolicy, TestRelay } from "../packages/gateway/test/support/relay.ts";
+import type { Smoke9a } from "./nip9a.ts";
 import type { Smoke } from "./page.ts";
 
 declare global {
   interface Window {
     smoke: Smoke;
+    smoke9a: Smoke9a;
+  }
+}
+
+/** A relay that takes registrations over its socket and calls the gateway (NIP-9A). */
+class RegisteringRelay extends TestRelay {
+  calling: CallingRelay | undefined;
+
+  override publish(...[e, from]: Parameters<TestRelay["publish"]>): void {
+    if (e.kind !== KIND.nip9aSubscription || !this.calling) {
+      super.publish(e, from);
+      return;
+    }
+    // Checked before it is accepted, and never served to anybody.
+    void this.calling
+      .take(e)
+      .then(({ ok, message }) => from?.ws.send(JSON.stringify(["OK", e.id, ok, message])));
   }
 }
 
@@ -99,6 +120,12 @@ try {
   const relay = new TestRelay();
   await relay.start();
   cleanups.push(() => relay.stop());
+  const relay9a = new RegisteringRelay();
+  relay9a.nip11 = { name: "a relay that calls", supported_nips: [1, 11, "9a"] };
+  await relay9a.start();
+  cleanups.push(() => relay9a.stop());
+  const calling = new CallingRelay(relay9a.url, (callback) => callback);
+  relay9a.calling = calling;
   const pushService = new PushService();
   await pushService.start();
   cleanups.push(() => pushService.stop());
@@ -116,6 +143,7 @@ try {
       secretKey: gatewayKey,
       vapid: { ...(await generateVapidKeys()), subject: "mailto:smoke@example.com" },
       attachedRelays: [relay.url],
+      acceptNip9a: true,
       pushOrigins: [{ origin: pushService.origin }],
       dbPath: join(dir, "gateway.sqlite"),
       allowInsecureEndpoints: true,
@@ -209,22 +237,31 @@ try {
   } catch {
     throw new Error("packages/sw/dist/nostr-push-sw.js is missing: run `pnpm build` first");
   }
-  const app = await build({
-    entryPoints: [here("page.ts")],
-    bundle: true,
-    format: "esm",
-    target: "es2022",
-    conditions: ["@nostr-push/source"],
-    write: false,
-    logLevel: "warning",
-  });
+  const bundled = async (entry: string): Promise<string> => {
+    const out = await build({
+      entryPoints: [here(entry)],
+      bundle: true,
+      format: "esm",
+      target: "es2022",
+      conditions: ["@nostr-push/source"],
+      write: false,
+      logLevel: "warning",
+    });
+    return out.outputFiles[0]?.text ?? "";
+  };
   const FILES: Record<string, [string, string]> = {
     "/": [
       "text/html",
       '<!doctype html><meta charset="utf-8"><title>nostr-push smoke</title>' +
         '<button id="enable">Turn on notifications</button><script type="module" src="/app.js"></script>',
     ],
-    "/app.js": ["text/javascript", app.outputFiles[0]?.text ?? ""],
+    "/app.js": ["text/javascript", await bundled("page.ts")],
+    "/nip9a": [
+      "text/html",
+      '<!doctype html><meta charset="utf-8"><title>nostr-push smoke (NIP-9A)</title>' +
+        '<script type="module" src="/nip9a.js"></script>',
+    ],
+    "/nip9a.js": ["text/javascript", await bundled("nip9a.ts")],
     "/sw.js": ["text/javascript", readFileSync(here("sw.js"), "utf8")],
     "/nostr-push-sw.js": ["text/javascript", swIife],
   };
@@ -270,7 +307,12 @@ try {
     (cfg) => {
       (globalThis as unknown as { __smoke: unknown }).__smoke = cfg;
     },
-    { gateway: gatewayOrigin, relay: relay.url, keys: accountKeys.map((k) => bytesToHex(k)) },
+    {
+      gateway: gatewayOrigin,
+      relay: relay.url,
+      relay9a: relay9a.url,
+      keys: accountKeys.map((k) => bytesToHex(k)),
+    },
   );
   const pageErrors: string[] = [];
   context.on("weberror", (e) => pageErrors.push(String(e.error())));
@@ -710,6 +752,60 @@ try {
       assert.equal(browserSub, undefined, "the browser subscription is gone");
     } finally {
       await second.close();
+    }
+  });
+
+  await check("relay-calls-the-gateway-nip9a", async () => {
+    const page = await context.newPage();
+    try {
+      await page.goto(`${origin}/nip9a`);
+      await page.waitForFunction(() => window.smoke9a !== undefined);
+      const connected = await page.evaluate(async (account) => {
+        const { push, asks } = window.smoke9a;
+        await push.start();
+        await push.setAccount(account);
+        const enabled = await push.enable({ categories: ["mention"] });
+        const relays = await push.connectRelays();
+        return { enabled: enabled.ok, relays, asks, nip9a: push.state.nip9a };
+      }, A);
+      assert.equal(connected.enabled, true);
+      assert.deepEqual(connected.relays, {
+        ok: true,
+        value: { done: [relay9a.url], missing: [] },
+      });
+      assert.deepEqual(connected.asks, [
+        { signatures: 3, relays: [relay9a.url], reason: "connect" },
+      ]);
+      assert.equal(connected.nip9a?.status, "on");
+
+      // The gateway is no reader of this relay: only the relay's call can bring the event.
+      const mentions = (content: string) =>
+        finalizeEvent({ kind: 1, created_at: unixNow(), tags: [["p", A]], content }, author);
+      const event = mentions("smoke, called");
+      relay9a.store(event);
+      await calling.publish(event);
+      assert.deepEqual(calling.answers, [200]);
+      const payload = await waitFor(
+        () => toWorker.find((p) => p.id === event.id),
+        "the push for the call",
+      );
+      // The gateway asked the relay whether everybody can read it, as the registration allows.
+      assert.equal(payload.from, getPublicKey(author));
+      await waitFor(async () => {
+        const r = (await tabA.evaluate(() =>
+          window.smoke.askWorker({ type: "smoke:notifications" }),
+        )) as { list: { data: { nostrPush?: { id?: string } } }[] };
+        return r.list.some((n) => n.data?.nostrPush?.id === event.id);
+      }, "the notification of the call");
+
+      // The end publishes nothing: the next call is answered with 404 and the relay forgets.
+      assert.equal(await page.evaluate(async () => (await window.smoke9a.push.disable()).ok), true);
+      await calling.publish(mentions("smoke, too late"));
+      assert.deepEqual(calling.answers, [200, 404]);
+      assert.equal(calling.registrations.size, 0);
+      assert.deepEqual(await page.evaluate(() => window.smoke9a.published), [relay9a.url]);
+    } finally {
+      await page.close();
     }
   });
 

@@ -50,7 +50,9 @@ node --env-file=.env packages/gateway/dist/main.js
   (people, words, hashtags and conversations, from the registration and the public `kind:10000`:
   `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
-  (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
+  (renew, re-create and endpoint changes apply at once). A post can name hundreds of
+  registrations: they are judged one after the other, with a turn for sockets, HTTP and the
+  sender every 10 ms. Checkpoints are per connection role;
   privileged ones are verified (authenticated), unverified (a relay that never challenged)
   or the first baseline's boundary, and none advances while an AUTH challenge is pending or
   failed (`docs/spec-notes.md` 16). Schema 3 treats every earlier privileged checkpoint as

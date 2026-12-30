@@ -1,18 +1,29 @@
 /**
  * Muted words, hashtags and conversations (NIP-51, GUIDE §1.3). Muted people are compared where
  * the push is decided (`intake.ts`): every category has them, a direct message too.
+ *
+ * Whoever sends the post and whoever mutes the words can be the same person with bad intentions,
+ * registered many times over. So what depends on the post is made once for each post, and what a
+ * registration adds is bounded, whatever its list and the post hold.
  */
-import { KIND, type Mutes, type NostrEvent, previewLine } from "@nostr-push/protocol";
+import {
+  KIND,
+  type Mutes,
+  type NostrEvent,
+  previewLine,
+  SHORT_REFERENCES,
+  tagValues,
+} from "@nostr-push/protocol";
 
 /** Longer words of a list are passed over; a registration's own are refused. */
 export const MAX_MUTED_WORD = 100;
+/** The same once folded, in UTF-16 units: folding makes up to 18 characters of one. */
+const MAX_FOLDED = 2 * MAX_MUTED_WORD;
+/** All words of a registration together, folded; its hashtags too. */
+const MAX_FOLDED_IN_ALL = 65536;
 
-/** How much of a post is searched, and of what folding made of it (one letter can become 18). */
-const READ_AT_MOST = 65536;
-
-/** Whether a muted word can count: 1 to `MAX_MUTED_WORD` characters, not only space. */
-export const isMutableWord = (word: string): boolean =>
-  word.trim() !== "" && [...word.slice(0, 2 * MAX_MUTED_WORD + 1)].length <= MAX_MUTED_WORD;
+/** How much of a post is searched, and of what folding made of it. */
+const READ_AT_MOST = 16384;
 
 /**
  * For comparing without regard to case or width: NFKC, then upper and lower case, which also
@@ -21,48 +32,81 @@ export const isMutableWord = (word: string): boolean =>
 const fold = (text: string): string =>
   text.normalize("NFKC").toUpperCase().toLowerCase().replaceAll("ς", "σ");
 
+/**
+ * The words or hashtags that count, folded: each has 1 to `MAX_MUTED_WORD` characters, not only
+ * space. `problem` is what a registration's own are refused for.
+ */
+export const foldWords = (
+  words: string[],
+): { folded: string[]; problem?: "bad_request" | "too_many" } => {
+  const folded: string[] = [];
+  let problem: "bad_request" | undefined;
+  let left = MAX_FOLDED_IN_ALL;
+  for (const word of words) {
+    const short = word.length <= 2 * MAX_MUTED_WORD && [...word].length <= MAX_MUTED_WORD;
+    const it = short && word.trim() !== "" ? fold(word) : "";
+    // What is passed over counts too: folding it is the work.
+    left -= it.length;
+    if (left < 0) {
+      return { folded, problem: "too_many" };
+    }
+    if (it !== "" && it.length <= MAX_FOLDED) {
+      folded.push(it);
+    } else {
+      problem = "bad_request";
+    }
+  }
+  return { folded, ...(problem ? { problem } : {}) };
+};
+
+/** `make` once for each event, however many registrations it names. */
+export const oncePerEvent = <T>(make: (e: NostrEvent) => T): ((e: NostrEvent) => T) => {
+  const made = new WeakMap<NostrEvent, { it: T }>();
+  return (e) => {
+    const known = made.get(e) ?? { it: make(e) };
+    made.set(e, known);
+    return known.it;
+  };
+};
+
 /** The kinds whose content is words of the sender: that of a repost is another post's JSON. */
 const SPOKEN: readonly number[] = [KIND.note, KIND.comment, KIND.longForm, KIND.reaction];
 
 /**
- * Whether one of `words` is in `text`: one pass, however many words there are, because whoever
- * sends the post and whoever mutes the words can be the same person with bad intentions.
+ * The text of a post from each of its places on, as far as a word can reach, in order. Then a
+ * word is in the text if the first of them that is not before it begins with it: about 14
+ * comparisons, however long the text is and however alike the words are.
+ *
+ * It is the text as it is read (`previewLine`), so a phrase goes over a line break, but without
+ * its references: neither their 60 letters nor their short names are words of the sender.
  */
-const hasWord = (text: string, words: string[]): boolean => {
-  // Sorted, without those that begin with another one of them: then the only word that can start
-  // at a place is the last one that is not after the text from there on.
-  const sorted: string[] = [];
-  for (const word of words.sort()) {
-    const last = sorted.at(-1);
-    if (last === undefined || !word.startsWith(last)) {
-      sorted.push(word);
+const places = oncePerEvent((e): string[] => {
+  const line = previewLine(e.content.slice(0, READ_AT_MOST)).replace(SHORT_REFERENCES, " ");
+  const text = fold(line).slice(0, READ_AT_MOST);
+  return Array.from({ length: text.length }, (_, i) => text.slice(i, i + MAX_FOLDED)).sort();
+});
+
+const hasWord = (sorted: string[], word: string): boolean => {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if ((sorted[mid] as string) < word) {
+      low = mid + 1;
+    } else {
+      high = mid;
     }
   }
-  const longest = sorted.reduce((n, word) => Math.max(n, word.length), 0);
-  for (let i = 0; i < text.length; i++) {
-    const here = text.slice(i, i + longest);
-    let low = 0;
-    let high = sorted.length;
-    while (low < high) {
-      const mid = (low + high) >> 1;
-      if ((sorted[mid] as string) <= here) {
-        low = mid + 1;
-      } else {
-        high = mid;
-      }
-    }
-    if (low > 0 && here.startsWith(sorted[low - 1] as string)) {
-      return true;
-    }
-  }
-  return false;
+  return sorted[low]?.startsWith(word) === true;
 };
+
+const hashtagsOf = oncePerEvent((e) => new Set(foldWords(tagValues(e, "t")).folded));
 
 /**
  * The conversations an event belongs to: itself, the root and the post it answers; for a repost
  * or a reaction the posts it names. A post it only mentions is not one of them.
  */
-const conversations = (e: NostrEvent): string[] => {
+const conversations = oncePerEvent((e): string[] => {
   const named = e.tags.filter((t) => t[0] === "e" && t[1]);
   switch (e.kind) {
     case KIND.note: {
@@ -80,7 +124,7 @@ const conversations = (e: NostrEvent): string[] => {
     default:
       return [e.id];
   }
-};
+});
 
 /**
  * Whether a word, a hashtag or a conversation of `mutes` (the registration's own) or of `list`
@@ -105,16 +149,11 @@ export const mutesPost = (
   if (threads.size > 0 && conversations(event).some((id) => threads.has(id))) {
     return true;
   }
-  const hashtags = new Set(of("t").map(fold));
-  if (hashtags.size > 0 && event.tags.some((t) => t[0] === "t" && hashtags.has(fold(t[1] ?? "")))) {
+  if (foldWords(of("t")).folded.some((tag) => hashtagsOf(event).has(tag))) {
     return true;
   }
-  const words = of("word").filter(isMutableWord).map(fold);
-  if (words.length === 0 || !SPOKEN.includes(event.kind)) {
-    return false;
-  }
-  // As the text is read (`previewLine`): a phrase goes over a line break, and the 60 letters of
-  // a reference are no words.
-  const text = fold(previewLine(event.content.slice(0, READ_AT_MOST)));
-  return hasWord(text.slice(0, READ_AT_MOST), words);
+  return (
+    SPOKEN.includes(event.kind) &&
+    foldWords(of("word")).folded.some((word) => hasWord(places(event), word))
+  );
 };

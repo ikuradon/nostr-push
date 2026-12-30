@@ -22,11 +22,15 @@ import type { GatewayConfig } from "./config.ts";
 import type { ConnRole, Store, StormClass, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
-import { mutesPost } from "./mutes.ts";
+import { mutesPost, oncePerEvent } from "./mutes.ts";
 import type { PrivateMuteCache } from "./private-mutes.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
 
 const TWO_DAYS = 2 * 86400;
+/** For how long registrations are judged before everything else gets a turn (ms). */
+const SLICE = 10;
+
+const previewOf = oncePerEvent(previewText);
 
 export type Phase = "baseline" | "catchup" | "live";
 
@@ -113,6 +117,9 @@ export interface IntakeDeps {
 
 export class Intake {
   readonly #d: IntakeDeps;
+  /** The turn given last, and when the event loop last went round because of one. */
+  #turns: Promise<void> = Promise.resolve();
+  #since = Number.NEGATIVE_INFINITY;
 
   constructor(deps: IntakeDeps) {
     this.#d = deps;
@@ -122,6 +129,21 @@ export class Intake {
     const outcome = await this.#process(ctx, event);
     this.#d.metrics.inc("nostr_push_events_evaluated_total", { outcome });
     return outcome;
+  }
+
+  /**
+   * Waits for a turn to judge an event for one registration, in the order they came. A post can
+   * name hundreds of them, and what happens between two awaits holds up the sockets, the HTTP
+   * API and the sender: they get their turn after each `SLICE`.
+   */
+  #turn(): Promise<void> {
+    this.#turns = this.#turns.then(async () => {
+      if (performance.now() - this.#since >= SLICE) {
+        await new Promise((resolve) => setImmediate(resolve));
+        this.#since = performance.now();
+      }
+    });
+    return this.#turns;
   }
 
   #commitSeen(ctx: IntakeContext, eventId: string): void {
@@ -138,6 +160,8 @@ export class Intake {
   async #process(ctx: IntakeContext, event: NostrEvent): Promise<Outcome> {
     const { store, config, policy } = this.#d;
     const { sub } = ctx;
+    // Before the look at the seen ids, or another relay's copy could come in between.
+    await this.#turn();
     if (store.isSeen(sub.id, event.id)) {
       return "duplicate";
     }
@@ -177,6 +201,7 @@ export class Intake {
         anonymousReadable =
           recipientMay && !protectedEvent && (await policy.mayRead(ANONYMOUS, event)) === "allow";
       }
+      await this.#turn();
       if (store.isSeen(sub.id, event.id)) {
         return "duplicate";
       }
@@ -235,7 +260,7 @@ export class Intake {
       payload.created_at = event.created_at;
       if (anonymousReadable && !protectedEvent) {
         payload.from = event.pubkey;
-        const preview = previewText(event);
+        const preview = previewOf(event);
         if (preview !== undefined) {
           payload.preview = preview;
         }

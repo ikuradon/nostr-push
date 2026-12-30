@@ -17,8 +17,8 @@ const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 /** A NIP-21 reference. An npub or a note has one length, so a word may follow it directly. */
 const REFERENCE =
   /@?nostr:(?:(npub|note)1([02-9ac-hj-np-z]{58})|(nprofile|nevent|naddr)1([02-9ac-hj-np-z]{58,}))/g;
-/** What `shorten` makes of one. */
-const SHORTENED = /(?:@npub|@nprofile|note|nevent|naddr)1[02-9ac-hj-np-z]{3}…/g;
+/** What `previewLine` makes of them. */
+export const SHORT_REFERENCES = /(?:@npub|@nprofile|note|nevent|naddr)1[02-9ac-hj-np-z]{3}…/g;
 
 /**
  * The first letters of the npub inside an nprofile, whose own first letters say only how it is
@@ -68,7 +68,7 @@ const cut = (line: string): string => {
     }
     end = index + segment.length;
   }
-  for (const m of line.matchAll(SHORTENED)) {
+  for (const m of line.matchAll(SHORT_REFERENCES)) {
     if (m.index < end && m.index + m[0].length > end) {
       end = m.index;
     }

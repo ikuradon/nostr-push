@@ -295,13 +295,17 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     SDK asks whether a type it has is listed, and whether any is. Existing registrations with
     `public_mute_list` get the effect at once, as the user's public list says. Readings (GUIDE
     §1.3): a word matches anywhere in the text, NFKC and without regard to case (upper then lower
-    case, so `ß` is `ss`), in the text as a preview shows it but whole; a word that is empty or
-    longer than 100 characters never matches in a list and is `400 bad_request` in
-    `mutes.words`. A thread is muted by its root, by the post answered and by the event itself
-    (the NIP had root and own id: somebody who mutes a post in the middle means the answers to it),
-    by the post a reaction or repost names, not by an `e` tag marked `mention`. People of a public
-    list count whole, as before; of the rest the first `max_mute_entries`. None of the three
-    applies to `dm`, whose text is closed, nor to private mutes.
+    case, so `ß` is `ss`), in the text as a preview shows it but whole and without its references,
+    whose short names (`note1abc…`) the sender did not write. A word or hashtag that is empty,
+    longer than 100 characters or longer than 200 UTF-16 units once folded never matches in a list
+    and is `400 bad_request` in `mutes`. Of a post the first 16,384 characters are searched, and of
+    a registration's words 65,536 folded units count, of its hashtags as many (`400 too_many` in
+    `mutes`): one post can name hundreds of registrations whose lists the sender wrote. A thread is
+    muted by its root, by the post answered and by the event itself (the NIP had root and own id:
+    somebody who mutes a post in the middle means the answers to it), by the post a reaction or
+    repost names, not by an `e` tag marked `mention`. People of a public list count whole, as
+    before; of the rest the first `max_mute_entries`. None of the three applies to `dm`, whose text
+    is closed, nor to private mutes.
 43. **Lists read on attached relays.** The NIP lets a gateway read any enabled source and only says
     that the newest list per kind counts; GUIDE §1.2 allowed the question. The gateway asks every
     attached relay, unauthenticated, for the lists the stored settings need: today `kind:3` while a

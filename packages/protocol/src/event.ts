@@ -97,4 +97,10 @@ export const firstTag = (e: { tags: string[][] }, name: string): string[] | unde
 /** NIP-70 protected event marker. */
 export const isProtected = (e: { tags: string[][] }): boolean => e.tags.some((t) => t[0] === "-");
 
+/** When the event expires (NIP-40), or `undefined`: a value that is no Unix time never does. */
+export const expirationOf = (e: { tags: string[][] }): number | undefined => {
+  const at = firstTag(e, "expiration")?.[1];
+  return at !== undefined && /^\d+$/.test(at) ? Number(at) : undefined;
+};
+
 export const unixNow = (): number => Math.floor(Date.now() / 1000);

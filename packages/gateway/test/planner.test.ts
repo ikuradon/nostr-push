@@ -268,15 +268,16 @@ describe("limits (C1c)", () => {
     ).toEqual({ max_subscriptions: 50, max_limit: 500, max_filters: 10 });
   });
 
-  it("budget reserves the probe, and the lookups on the anonymous connection", () => {
-    expect(budget(20, "priv", 4)).toEqual({ wires: 19, lookups: 0 });
-    expect(budget(20, "anon", 4)).toEqual({ wires: 15, lookups: 4 });
+  it("budget reserves the probe, and the lookups and the lists on the anonymous connection", () => {
+    expect(budget(20, "priv", 4)).toEqual({ wires: 19, lookups: 0, lists: 0 });
+    expect(budget(20, "anon", 4)).toEqual({ wires: 14, lookups: 4, lists: 1 });
     // A low limit: fewer lookups than configured.
-    expect(budget(5, "anon", 4)).toEqual({ wires: 1, lookups: 3 });
-    expect(budget(4, "anon", 4)).toEqual({ wires: 1, lookups: 2 });
-    // Never below one wire or one lookup.
-    expect(budget(2, "anon", 4)).toEqual({ wires: 1, lookups: 1 });
-    expect(budget(1, "priv", 4)).toEqual({ wires: 1, lookups: 0 });
+    expect(budget(5, "anon", 4)).toEqual({ wires: 1, lookups: 2, lists: 1 });
+    expect(budget(4, "anon", 4)).toEqual({ wires: 1, lookups: 1, lists: 1 });
+    // Never below one wire or one lookup; then no lists.
+    expect(budget(3, "anon", 4)).toEqual({ wires: 1, lookups: 1, lists: 0 });
+    expect(budget(2, "anon", 4)).toEqual({ wires: 1, lookups: 1, lists: 0 });
+    expect(budget(1, "priv", 4)).toEqual({ wires: 1, lookups: 0, lists: 0 });
   });
 
   it("matches subscription-limit refusals narrowly", () => {

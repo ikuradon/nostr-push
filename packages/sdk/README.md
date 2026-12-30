@@ -226,15 +226,17 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 
 ### Lists
 
-**Private mutes.** By default the gateway applies only the public `p` tags of the user's
-`kind:10000`: accounts muted privately (in its encrypted `content`) still trigger
+**Private mutes.** By default the gateway applies only the public tags of the user's
+`kind:10000` (accounts, and the words, hashtags and conversations its `preferences.mutes`
+lists): accounts muted privately (in its encrypted `content`) still trigger
 notifications, and `state.lists.encryptedMutes` is `true` then ("Your mute list has private
 entries the push server does not apply"). Where the gateway offers it
 (`state.gateway.privateMutes`), the user can opt in: see [Private mutes](#private-mutes). The
 operator can then read those accounts.
 
-The gateway applies `"follows"` and public mutes from the user's signed lists, and it learns
-them only from clients. The SDK reads no relays for them: the app passes the lists it has (from
+The gateway applies `"follows"` and public mutes from the user's signed lists. A gateway may also
+read them itself, on the relays it is attached to; the newest wins, whoever brought it. Do not
+count on it: the user may keep the lists elsewhere. The SDK reads no relays for them: the app passes the lists it has (from
 its own relay subscription, which also sees changes made in other clients, and from what it
 publishes) to `updateLists(events)`, whenever it gets them. How often is the app's choice
 (every event its subscription delivers, or a "sync" button).

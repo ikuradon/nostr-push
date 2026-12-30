@@ -37,6 +37,18 @@ export interface SubscriptionRow {
   last_test_at: number | null;
 }
 
+/**
+ * Whose burst a push counts in (GUIDE §1.8): what somebody `said` to the user, and what they
+ * only `tapped` (reposts, reactions).
+ */
+export type StormClass = "said" | "tapped";
+
+export interface StormRow {
+  window_start: number;
+  sent: number;
+  suppressed: number;
+}
+
 export interface QueueRow {
   id: number;
   sub_id: string;
@@ -45,6 +57,8 @@ export interface QueueRow {
   payload: string | null;
   kind: "event" | "control" | "coalesced";
   category: string | null;
+  /** The class a coalesced wake sums up; `null` for every other push. */
+  storm_class: StormClass | null;
   ttl: number;
   urgency: "very-low" | "low" | "normal" | "high";
   deadline: number;
@@ -75,7 +89,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -139,12 +153,14 @@ CREATE TABLE IF NOT EXISTS queue (
   attempts INTEGER NOT NULL DEFAULT 0,
   next_at INTEGER NOT NULL,
   wake_retry INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  storm_class TEXT
 );
 CREATE INDEX IF NOT EXISTS queue_next ON queue(next_at);
 CREATE TABLE IF NOT EXISTS storm (
-  sub_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, sent INTEGER NOT NULL,
-  suppressed INTEGER NOT NULL
+  sub_id TEXT NOT NULL, storm_class TEXT NOT NULL, window_start INTEGER NOT NULL,
+  sent INTEGER NOT NULL, suppressed INTEGER NOT NULL,
+  PRIMARY KEY (sub_id, storm_class)
 );
 CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
 `;
@@ -202,6 +218,9 @@ export class Store {
    * 3 → 4: stored preferences lose the legacy `from` value `none` (category off): the
    * categories it names leave `categories` (`dropLegacyOff`), as a create or PATCH now stores
    * it. Same behaviour, so `generation` stays.
+   * 4 → 5: storm counters, and the coalesced wakes that sum them up, gain `storm_class`. An
+   * older counter mixed both classes; it becomes the `tapped` one, so that it is still told
+   * with its count but holds back no reply.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -264,6 +283,22 @@ export class Store {
             put.run(JSON.stringify(prefs), r.id);
           }
         }
+      }
+      const stormCols = this.db.prepare("PRAGMA table_info(storm)").all() as { name: string }[];
+      if (!stormCols.some((c) => c.name === "storm_class")) {
+        this.db.exec(`
+          ALTER TABLE storm RENAME TO storm_v4;
+          CREATE TABLE storm (
+            sub_id TEXT NOT NULL, storm_class TEXT NOT NULL, window_start INTEGER NOT NULL,
+            sent INTEGER NOT NULL, suppressed INTEGER NOT NULL,
+            PRIMARY KEY (sub_id, storm_class)
+          );
+          INSERT INTO storm (sub_id, storm_class, window_start, sent, suppressed)
+            SELECT sub_id, 'tapped', window_start, sent, suppressed FROM storm_v4;
+          DROP TABLE storm_v4;
+          ALTER TABLE queue ADD COLUMN storm_class TEXT;
+          UPDATE queue SET storm_class = 'tapped' WHERE kind = 'coalesced';
+        `);
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
@@ -599,11 +634,15 @@ export class Store {
 
   // --- queue ---------------------------------------------------------------------------
 
-  enqueue(q: Omit<QueueRow, "id" | "attempts" | "wake_retry">): number {
+  enqueue(
+    q: Omit<QueueRow, "id" | "attempts" | "wake_retry" | "storm_class"> & {
+      storm_class?: StormClass;
+    },
+  ): number {
     const r = this.db
       .prepare(
         `INSERT INTO queue (sub_id, endpoint_rev, payload, kind, category, ttl, urgency, deadline,
-         next_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+         next_at, created_at, storm_class) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         q.sub_id,
@@ -616,6 +655,7 @@ export class Store {
         q.deadline,
         q.next_at,
         q.created_at,
+        q.storm_class ?? null,
       );
     return Number(r.lastInsertRowid);
   }
@@ -674,18 +714,22 @@ export class Store {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM queue").get() as { n: number }).n;
   }
 
-  /** An unbuilt coalesced wake is queued (its count is still accumulating in `storm`). */
-  hasCoalesced(subId: string): boolean {
+  /** An unbuilt coalesced wake of the class is queued (its count still accumulates in `storm`). */
+  hasCoalesced(subId: string, cls: StormClass): boolean {
     return (
       this.db
-        .prepare("SELECT 1 FROM queue WHERE sub_id = ? AND kind = 'coalesced' AND payload IS NULL")
-        .get(subId) !== undefined
+        .prepare(
+          `SELECT 1 FROM queue WHERE sub_id = ? AND kind = 'coalesced' AND payload IS NULL
+           AND storm_class = ?`,
+        )
+        .get(subId, cls) !== undefined
     );
   }
 
   /**
-   * Moves the suppressed count into the queued wake atomically: the row keeps its payload
-   * (with `count`) through retries and restarts; later suppressions start a new row.
+   * Moves the suppressed count of the wake's class into the queued wake atomically: the row
+   * keeps its payload (with `count`) through retries and restarts; later suppressions start a
+   * new row.
    * Returns the payload, or `undefined` if there was nothing to send (row deleted).
    */
   buildCoalesced(
@@ -694,44 +738,46 @@ export class Store {
     build: (count: number) => string,
   ): string | undefined {
     return this.tx(() => {
-      const row = this.db.prepare("SELECT payload FROM queue WHERE id = ?").get(queueId) as
-        | { payload: string | null }
-        | undefined;
+      const row = this.db
+        .prepare("SELECT payload, storm_class FROM queue WHERE id = ?")
+        .get(queueId) as { payload: string | null; storm_class: StormClass } | undefined;
       if (!row) {
         return undefined;
       }
       if (row.payload !== null) {
         return row.payload;
       }
-      const storm = this.getStorm(subId);
-      const count = storm?.suppressed ?? 0;
-      if (count === 0) {
+      const storm = this.getStorm(subId, row.storm_class);
+      if (!storm || storm.suppressed === 0) {
         this.deleteQueue(queueId);
         return undefined;
       }
-      const payload = build(count);
+      const payload = build(storm.suppressed);
       this.db.prepare("UPDATE queue SET payload = ? WHERE id = ?").run(payload, queueId);
-      this.putStorm(subId, { ...(storm ?? { window_start: 0, sent: 0 }), suppressed: 0 });
+      this.putStorm(subId, row.storm_class, { ...storm, suppressed: 0 });
       return payload;
     });
   }
 
   // --- storm ---------------------------------------------------------------------------
 
-  getStorm(subId: string): { window_start: number; sent: number; suppressed: number } | undefined {
+  getStorm(subId: string, cls: StormClass): StormRow | undefined {
     return this.db
-      .prepare("SELECT window_start, sent, suppressed FROM storm WHERE sub_id = ?")
-      .get(subId) as { window_start: number; sent: number; suppressed: number } | undefined;
+      .prepare(
+        "SELECT window_start, sent, suppressed FROM storm WHERE sub_id = ? AND storm_class = ?",
+      )
+      .get(subId, cls) as StormRow | undefined;
   }
 
-  putStorm(subId: string, s: { window_start: number; sent: number; suppressed: number }): void {
+  putStorm(subId: string, cls: StormClass, s: StormRow): void {
     this.db
       .prepare(
-        `INSERT INTO storm (sub_id, window_start, sent, suppressed) VALUES (?,?,?,?)
-         ON CONFLICT(sub_id) DO UPDATE SET window_start = excluded.window_start,
+        `INSERT INTO storm (sub_id, storm_class, window_start, sent, suppressed)
+         VALUES (?,?,?,?,?)
+         ON CONFLICT(sub_id, storm_class) DO UPDATE SET window_start = excluded.window_start,
          sent = excluded.sent, suppressed = excluded.suppressed`,
       )
-      .run(subId, s.window_start, s.sent, s.suppressed);
+      .run(subId, cls, s.window_start, s.sent, s.suppressed);
   }
 
   // --- NIP-98 replay -------------------------------------------------------------------

@@ -64,6 +64,7 @@ export interface Mutes {
   pubkeys?: string[];
   words?: string[];
   threads?: string[];
+  hashtags?: string[];
 }
 
 /** Preferences as sent by a client (members may be omitted: defaults apply). */

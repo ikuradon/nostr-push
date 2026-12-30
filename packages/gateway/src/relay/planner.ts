@@ -101,19 +101,21 @@ export const resolveLimits = (
 };
 
 /**
- * Subscription budget of one connection: `lookups` concurrent anonymous-read lookups
- * (anonymous connection only) and `wires` wire REQs, after reserving one slot for the
- * liveness probe and the lookups' slots. Never below one wire.
+ * Subscription budget of one connection: on the anonymous one `lists`, the question for the
+ * users' own lists (none where there is hardly room for the rest), and `lookups` concurrent
+ * anonymous-read lookups; and `wires` wire REQs, after reserving these slots and one for the
+ * liveness probe. Never below one wire.
  */
 export const budget = (
   maxSubscriptions: number,
   conn: "anon" | "priv",
   maxConcurrentLookups: number,
-): { wires: number; lookups: number } => {
+): { wires: number; lookups: number; lists: number } => {
+  const lists = conn === "anon" && maxSubscriptions >= 4 ? 1 : 0;
   const lookups =
-    conn === "anon" ? Math.min(maxConcurrentLookups, Math.max(1, maxSubscriptions - 2)) : 0;
-  const reserve = 1 + lookups;
-  return { wires: Math.max(1, maxSubscriptions - reserve), lookups };
+    conn === "anon" ? Math.min(maxConcurrentLookups, Math.max(1, maxSubscriptions - 2 - lists)) : 0;
+  const reserve = 1 + lists + lookups;
+  return { wires: Math.max(1, maxSubscriptions - reserve), lookups, lists };
 };
 
 /**

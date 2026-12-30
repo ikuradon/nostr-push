@@ -121,7 +121,7 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     were never evaluated.
 18. **`missing_lists` in relay-attached mode.** Reported only for lists the stored
     preferences need (`kind:3` for `follows`, `kind:10000` for `public_mute_list`), whatever
-    the relay set; the gateway does not fetch lists itself in stage 1. Per the NIP's
+    the relay set, until a client sends them or the attached relay has them (43). Per the NIP's
     parenthetical ("a subscription with no external sources needs no lists") these do not
     affect `readiness`, although `follows` filtering without `kind:3` drops every sender.
 19. **`PUT /endpoint` after asynchronous checks.** The bridge-key fetch for a `bridge_proof`
@@ -236,7 +236,8 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     a wire change); the payload is checked when it is set (v2 only, at most 87,472 characters, a
     JSON array of string arrays), else `400 bad_request` with a fixed message; more `p` tags
     with a valid pubkey than `max_mute_entries` (repeats counted) is `400 too_many`; `p` tags
-    apply while only `pubkeys` is advertised, other tags (and invalid `p`) are ignored. Private
+    apply, other tags (and invalid `p`) are ignored, also when `preferences.mutes` lists more than
+    `pubkeys` (42). Private
     mutes apply whether or not `public_mute_list` is set. A re-create ignores the field like the
     other settings (13): only whether the gateway offers private mutes is checked there (`400
     preference`), not the payload. When the gateway key changes, stored payloads no longer
@@ -257,3 +258,74 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     and keeps `generation`. This helps only clients that send `none` without checking metadata;
     an earlier managed SDK stops sending it once it is not advertised. A transition reading, not
     a wire value: clients never send it, and a gateway may drop it once no client does.
+
+## What notifies, and how it reads (`packages/gateway`, `packages/protocol`)
+
+38. **Two summaries in one minute.** The NIP allows one wake-only push "with `count` for a
+    coalesced burst" and does not say what a burst is. The gateway counts what somebody said
+    (`dm`, `reply`, `mention`, later `zap`) and what they tapped (`repost`, `reaction`) apart
+    (GUIDE §1.8), so two wakes can follow each other closely, each with the count of its own
+    class. The payload does not name the class: a client cannot add the two up, and a web client
+    that derives its tag as the NIP says (the push type in place of `id`) shows the later one in
+    place of the earlier, as it did for two bursts in a row. Schema 5 keeps the counters by
+    class; a counter written before is kept as one of taps, so its summary still comes with its
+    count.
+39. **Expired events (NIP-40).** The NIP does not mention `expiration`. The gateway sends no push
+    for an event from the second its first `expiration` tag names, whether it comes late or waits
+    in the queue, and the push's `TTL` ends there too, so a push service does not deliver it to a
+    phone that was off. A value that is not a decimal number is ignored. For a gift wrap the tag
+    is the wrap's own. A shorter `TTL` tells the push service that the event expires, not what it
+    is. A summary's `count` still includes an event that expired while it was held back.
+40. **Dislikes.** The NIP's table calls every `kind:7` whose last `p` tag is the user a
+    `reaction`. The shared classifier leaves out the one whose content is exactly `-`, which
+    NIP-25 says is a dislike (GUIDE §1.3): nobody asked to be woken for it, and the payload could
+    not say that it is one. Other gateways may still push it, so `kindMatchesCategory` keeps
+    accepting any `kind:7`. An emoji such as a thumb down is a reaction like any other.
+41. **What a `preview` holds.** The NIP says "plain text, at most 280 code points". The gateway
+    reads that as text for one line of an OS notification, not as the post's own bytes (GUIDE
+    §1.6): a client must not compare it with the event, which it fetches by `id` anyway. All
+    twelve `Bidi_Control` characters go, the harmless marks too, so a mixed line can set a
+    punctuation mark on the other side; the text itself keeps its direction. References are
+    recognised by form, without their checksum, and only with the `nostr:` prefix; a post that
+    names a bare `npub` keeps it. Nothing shows that a preview was cut, as before. The worker
+    makes the same line of what it gets, for gateways that send the raw text.
+42. **Muted words, hashtags and conversations.** The NIP's vocabulary had `words` and `threads`;
+    `hashtags` is new, because `kind:10000` has `t` tags and no name covered them. The gateway
+    lists all four in `preferences.mutes`. A client that knows only `pubkeys` loses nothing: the
+    SDK asks whether a type it has is listed, and whether any is. Existing registrations with
+    `public_mute_list` get the effect at once, as the user's public list says. Readings (GUIDE
+    §1.3): a word matches anywhere in the text, NFKC and without regard to case (upper then lower
+    case, so `ß` is `ss`), in the text as a preview shows it but whole and without its references,
+    whose short names (`note1abc…`) the sender did not write. A word or hashtag that is empty,
+    longer than 100 characters or longer than 200 UTF-16 units once folded never matches in a list
+    and is `400 bad_request` in `mutes`. Of a post the first 16,384 characters are searched, and of
+    a registration's words 65,536 folded units count, of its hashtags as many (`400 too_many` in
+    `mutes`): one post can name hundreds of registrations whose lists the sender wrote. A thread is
+    muted by its root, by the post answered and by the event itself (the NIP had root and own id:
+    somebody who mutes a post in the middle means the answers to it), by the post a reaction or
+    repost names, not by an `e` tag marked `mention`. People of a public list count whole, as
+    before; of the rest the first `max_mute_entries`. None of the three applies to `dm`, whose text
+    is closed, nor to private mutes.
+43. **Lists read on attached relays.** The NIP lets a gateway read any enabled source and only says
+    that the newest list per kind counts; GUIDE §1.2 allowed the question. The gateway asks every
+    attached relay, unauthenticated, for the lists the stored settings need: today `kind:3` while a
+    category uses `follows` and `kind:10000` with `public_mute_list`; `kind:10002` and `kind:10050`
+    only with the sources that use them, which it does not offer. It does not take a follow list
+    that nothing filters by, because the SDK's text promises that. Settings (`lists`) and
+    `missing_lists` do not say who brought a list. A list whose JSON is larger than
+    `max_body_bytes` is passed over, as a client could not send it either. Where up to which moment
+    the relay was asked is kept in memory: a restart reads the lists once more, a reconnect only
+    changes since an hour before the break. A list signed long ago and published to the relay
+    during such a break is therefore found at the next restart. More than one question's worth of
+    users (about 970 with a `max_message_length` of 65536) take turns of one probe interval.
+44. **Unknown bridge keys.** The NIP says that the gateway fetches the bridge's key document and
+    answers `422 bridge_proof` for a key it does not list, not how old the document may be. A
+    proof with an unlisted key makes the gateway look again at most once in five minutes for each
+    bridge, and everybody who asks meanwhile shares that look. Until the next one the copy answers:
+    a bridge that signs with a new key before it has listed it for five minutes can get a `422`,
+    which a native app takes for a refusal for good, so GUIDE §3 asks bridges to list keys ahead.
+    Where the look failed, nobody knows whether the key is new: `503` with the rest of the five
+    minutes, while proofs with listed keys go on from the copy. A bridge that cannot be reached
+    while there is no copy, or only one older than a day, is asked once a minute, as long as the
+    `503` tells clients to wait, and not every five: nobody can register through it until it
+    answers.

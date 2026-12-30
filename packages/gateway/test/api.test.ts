@@ -10,7 +10,7 @@ import {
 } from "@nostr-push/protocol";
 import { BRIDGE_PROOF_VECTOR, TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createHarness, type Harness, note } from "./support/harness.ts";
+import { createHarness, type Harness, note, sleep } from "./support/harness.ts";
 
 const { alice, bob, carol } = TEST_SECRET_KEYS;
 
@@ -209,7 +209,7 @@ describe("registration", () => {
     const cases: [Record<string, unknown>, number, string][] = [
       [{ ...base, vapid_public_key: dev.keys.p256dh }, 400, "vapid_key"],
       [{ ...base, preferences: { categories: ["zap"] } }, 400, "preference"],
-      [{ ...base, preferences: { mutes: { words: ["x"] } } }, 400, "preference"],
+      [{ ...base, preferences: { mutes: { kinds: ["7"] } } }, 400, "preference"],
       [
         { ...base, preferences: { mutes: { pubkeys: Array(2001).fill("a".repeat(64)) } } },
         400,
@@ -415,6 +415,93 @@ describe("bridge proofs with a reachable key document", () => {
       await h2.close();
     }
   });
+
+  it("proofs with unknown keys do not make it fetch the document each time", async () => {
+    const h2 = await createHarness();
+    const bridgeOrigin = "https://bridge.example.org";
+    // Behind, so that it can go on without leaving the 300 s of NIP-98.
+    let clock = Math.floor(Date.now() / 1000) - 230;
+    /** What the bridge publishes; `undefined`: it cannot be reached. */
+    let published: string[] | undefined;
+    let fetches = 0;
+    await h2.start(
+      { pushOrigins: [{ origin: bridgeOrigin, proof: true }] },
+      {
+        now: () => clock,
+        bridgeKeys: async () => {
+          fetches++;
+          await sleep(20);
+          if (!published) {
+            throw new Error("unreachable");
+          }
+          return { pubkeys: published };
+        },
+      },
+    );
+    let n = 0;
+    const create = async (sk: Uint8Array) => {
+      const name = `u-${++n}`;
+      const dev = await h2.push.device(name);
+      const endpoint = `${bridgeOrigin}/v1/apns/production/${name}`;
+      const r = await h2.nip98(alice, "POST", "/subscriptions", {
+        endpoint,
+        keys: dev.keys,
+        vapid_public_key: h2.vapid.publicKey,
+        bridge_proof: signBridgeProof(
+          {
+            endpoint,
+            vapidPublicKey: h2.vapid.publicKey,
+            recipient: TEST_PUBKEYS.alice,
+            p256dh: dev.keys.p256dh,
+            expiresAt: clock + 3600,
+          },
+          sk,
+        ),
+      });
+      return [r.status, r.body?.error, r.headers.get("retry-after")];
+    };
+    const listed = hexToBytes(BRIDGE_PROOF_VECTOR.bridgeSecretKey);
+    const refused = [422, "bridge_proof", null];
+    try {
+      // Away since the start: who is told to wait does not make the gateway knock again.
+      expect(await create(carol)).toEqual([503, "bridge_unavailable", "60"]);
+      clock += 20;
+      expect(await create(carol)).toEqual([503, "bridge_unavailable", "40"]);
+      expect(await create(listed)).toEqual([503, "bridge_unavailable", "40"]);
+      expect(fetches).toBe(1);
+      clock += 40;
+      fetches = 0;
+      published = [BRIDGE_PROOF_VECTOR.bridgePubkey];
+
+      // The first look is fresh enough for an unknown key too.
+      expect(await create(carol)).toEqual(refused);
+      expect(fetches).toBe(1);
+      // A key that came since is found by the next look, which everybody waits for.
+      published = [BRIDGE_PROOF_VECTOR.bridgePubkey, TEST_PUBKEYS.carol];
+      expect(await Promise.all([create(carol), create(carol)])).toEqual([
+        [201, undefined, null],
+        [201, undefined, null],
+      ]);
+      expect(fetches).toBe(2);
+      // From then on the copy answers.
+      for (let i = 0; i < 3; i++) {
+        expect(await create(bob)).toEqual(refused);
+      }
+      expect((await create(listed))[0]).toBe(201);
+      expect(fetches).toBe(2);
+
+      // Five minutes later once more. Where that fails nobody knows: try later, not never.
+      clock += 300;
+      published = undefined;
+      expect(await create(bob)).toEqual([503, "bridge_unavailable", "300"]);
+      clock += 100;
+      expect(await create(bob)).toEqual([503, "bridge_unavailable", "200"]);
+      expect((await create(listed))[0]).toBe(201);
+      expect(fetches).toBe(3);
+    } finally {
+      await h2.close();
+    }
+  });
 });
 
 describe("operations", () => {
@@ -428,14 +515,29 @@ describe("operations", () => {
     expect(metrics).toContain("nostr_push_relay_caught_up");
   });
 
-  it("fails /healthz when the relay is gone", async () => {
+  it("fails /healthz when the relay is gone; the public description still answers", async () => {
     const h3 = await createHarness();
     await h3.start();
     try {
       await h3.ready();
+      // Monitors often ask with HEAD: the same status, no body.
+      const ask = async (path: string, method: string) => {
+        const res = await fetch(`http://127.0.0.1:${h3.gateway.port}${path}`, { method });
+        return [res.status, res.headers.get("content-type"), (await res.text()).length > 0];
+      };
+      const description = "/.well-known/nostr-push.json";
+      for (const [path, status] of [
+        ["/healthz", 200],
+        [description, 200],
+      ] as const) {
+        expect(await ask(path, "GET")).toEqual([status, "application/json", true]);
+        expect(await ask(path, "HEAD")).toEqual([status, "application/json", false]);
+      }
+      expect((await ask("/v1/subscriptions/x/renew", "HEAD"))[0]).toBe(405);
       await h3.relay.stop();
-      const res = await fetch(`http://127.0.0.1:${h3.gateway.port}/healthz`);
-      expect(res.status).toBe(503);
+      expect((await ask("/healthz", "GET"))[0]).toBe(503);
+      expect((await ask("/healthz", "HEAD"))[0]).toBe(503);
+      expect((await ask(description, "HEAD"))[0]).toBe(200);
     } finally {
       await h3.close();
     }

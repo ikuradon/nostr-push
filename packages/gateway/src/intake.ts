@@ -7,6 +7,7 @@ import {
   type Category,
   classifyEvent,
   type EventPayload,
+  expirationOf,
   type FilterGroup,
   fromFor,
   groupOfCategory,
@@ -18,13 +19,18 @@ import {
   tagValues,
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "./config.ts";
-import type { ConnRole, Store, SubscriptionRow } from "./db.ts";
+import type { ConnRole, Store, StormClass, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
+import { mutesPost, oncePerEvent } from "./mutes.ts";
 import type { PrivateMuteCache } from "./private-mutes.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
 
 const TWO_DAYS = 2 * 86400;
+/** For how long registrations are judged before everything else gets a turn (ms). */
+const SLICE = 10;
+
+const previewOf = oncePerEvent(previewText);
 
 export type Phase = "baseline" | "catchup" | "live";
 
@@ -65,6 +71,9 @@ export type Outcome =
   | "muted"
   | "suppressed"
   | "stale"
+  /** Past its NIP-40 expiration. */
+  | "event-expired"
+  /** The subscription is no longer active. */
   | "expired"
   /** The read policy could not answer: not seen, the REQ's checkpoint must stay frozen. */
   | "deferred"
@@ -87,6 +96,10 @@ export const deliveryClass = (
   }
 };
 
+/** What a category counts as in a burst: a repost or a reaction is a tap (GUIDE §1.8). */
+const stormClass = (category: Category): StormClass =>
+  category === "repost" || category === "reaction" ? "tapped" : "said";
+
 export interface IntakeDeps {
   store: Store;
   config: GatewayConfig;
@@ -104,6 +117,9 @@ export interface IntakeDeps {
 
 export class Intake {
   readonly #d: IntakeDeps;
+  /** The turn given last, and when the event loop last went round because of one. */
+  #turns: Promise<void> = Promise.resolve();
+  #since = Number.NEGATIVE_INFINITY;
 
   constructor(deps: IntakeDeps) {
     this.#d = deps;
@@ -113,6 +129,21 @@ export class Intake {
     const outcome = await this.#process(ctx, event);
     this.#d.metrics.inc("nostr_push_events_evaluated_total", { outcome });
     return outcome;
+  }
+
+  /**
+   * Waits for a turn to judge an event for one registration, in the order they came. A post can
+   * name hundreds of them, and what happens between two awaits holds up the sockets, the HTTP
+   * API and the sender: they get their turn after each `SLICE`.
+   */
+  #turn(): Promise<void> {
+    this.#turns = this.#turns.then(async () => {
+      if (performance.now() - this.#since >= SLICE) {
+        await new Promise((resolve) => setImmediate(resolve));
+        this.#since = performance.now();
+      }
+    });
+    return this.#turns;
   }
 
   #commitSeen(ctx: IntakeContext, eventId: string): void {
@@ -129,6 +160,8 @@ export class Intake {
   async #process(ctx: IntakeContext, event: NostrEvent): Promise<Outcome> {
     const { store, config, policy } = this.#d;
     const { sub } = ctx;
+    // Before the look at the seen ids, or another relay's copy could come in between.
+    await this.#turn();
     if (store.isSeen(sub.id, event.id)) {
       return "duplicate";
     }
@@ -168,6 +201,7 @@ export class Intake {
         anonymousReadable =
           recipientMay && !protectedEvent && (await policy.mayRead(ANONYMOUS, event)) === "allow";
       }
+      await this.#turn();
       if (store.isSeen(sub.id, event.id)) {
         return "duplicate";
       }
@@ -181,6 +215,13 @@ export class Intake {
     if (filtered) {
       this.#commitSeen(ctx, event.id);
       return filtered;
+    }
+
+    // Before freshness: an expired event that comes late leaves no `gap`, nothing was missed.
+    const expiration = expirationOf(event) ?? Number.POSITIVE_INFINITY;
+    if (expiration <= ctx.receivedAt) {
+      this.#commitSeen(ctx, event.id);
+      return "event-expired";
     }
 
     // Freshness (GUIDE §1.4 rule 5).
@@ -219,13 +260,13 @@ export class Intake {
       payload.created_at = event.created_at;
       if (anonymousReadable && !protectedEvent) {
         payload.from = event.pubkey;
-        const preview = previewText(event);
+        const preview = previewOf(event);
         if (preview !== undefined) {
           payload.preview = preview;
         }
       }
     }
-    const outcome = this.#commitPush(ctx, event.id, category, payload);
+    const outcome = this.#commitPush(ctx, event.id, category, payload, expiration);
     if (outcome === "queued") {
       this.#d.onQueued();
     }
@@ -248,7 +289,7 @@ export class Intake {
     if (category === "dm") {
       // `dm` takes no sender filter. A gift wrap hides its sender; a kind:4 DM shows it, so
       // pubkey mutes (direct and public list) still apply there.
-      return event.kind === KIND.dm && this.#muted(sub, event) ? "muted" : undefined;
+      return event.kind === KIND.dm && this.#muted(sub, category, event) ? "muted" : undefined;
     }
     // `all` or `follows`: anything else (`followers`, and a legacy `none` that predates the
     // database upgrade) lets nothing through.
@@ -261,26 +302,28 @@ export class Intake {
     } else if (from !== "all") {
       return "filtered";
     }
-    if (this.#muted(sub, event)) {
+    if (this.#muted(sub, category, event)) {
       return "muted";
     }
     return undefined;
   }
 
-  #muted(sub: SubscriptionRow, event: NostrEvent): boolean {
-    // Only the advertised mute type (`pubkeys`) applies: `p` tags of every list.
-    if (sub.preferences.mutes.pubkeys?.includes(event.pubkey)) {
+  #muted(sub: SubscriptionRow, category: Category, event: NostrEvent): boolean {
+    const { store, config, privateMutes } = this.#d;
+    const { mutes, public_mute_list } = sub.preferences;
+    if (mutes.pubkeys?.includes(event.pubkey)) {
       return true;
     }
-    if (sub.preferences.public_mute_list) {
-      const list = this.#d.store.getList(sub.id, KIND.muteList);
-      if (list && tagValues(list, "p").includes(event.pubkey)) {
-        return true;
-      }
+    const list = public_mute_list ? store.getList(sub.id, KIND.muteList) : undefined;
+    if (list && tagValues(list, "p").includes(event.pubkey)) {
+      return true;
     }
-    // Private mutes add to both, whatever `public_mute_list` says. The payload is read live:
+    // Not for a `kind:4` DM: nobody can search its closed text.
+    if (category !== "dm" && mutesPost(event, mutes, list, config.limits.max_mute_entries)) {
+      return true;
+    }
+    // Private mutes, of people only, add to both, whatever `public_mute_list` says. Read live:
     // the watcher's row snapshot is not refreshed by a PATCH of `private_mutes` alone.
-    const { privateMutes, config, store } = this.#d;
     return (
       config.privateMutes &&
       privateMutes?.has(sub.id, sub.pubkey, store.getPrivateMutes(sub.id), event.pubkey) === true
@@ -293,11 +336,13 @@ export class Intake {
     eventId: string,
     category: Category,
     payload: EventPayload,
+    expiration: number,
   ): "queued" | "coalesced" | "expired" {
     const { store, config } = this.#d;
     const now = ctx.receivedAt;
     const { burstLimit, burstWindowSeconds } = config.timing;
-    const cls = deliveryClass(category);
+    const delivery = deliveryClass(category);
+    const cls = stormClass(category);
     return store.tx(() => {
       // The lease, status and endpoint revision come from the live row, never from the
       // watcher's snapshot: a renew, re-create or endpoint replacement may have changed them.
@@ -313,17 +358,18 @@ export class Intake {
       if (role) {
         store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, now);
       }
-      const storm = store.getStorm(sub.id);
+      const storm = store.getStorm(sub.id, cls);
       const inWindow = storm !== undefined && now < storm.window_start + burstWindowSeconds;
       if (inWindow && storm.sent >= burstLimit) {
-        store.putStorm(sub.id, { ...storm, suppressed: storm.suppressed + 1 });
-        if (!store.hasCoalesced(sub.id)) {
+        store.putStorm(sub.id, cls, { ...storm, suppressed: storm.suppressed + 1 });
+        if (!store.hasCoalesced(sub.id, cls)) {
           store.enqueue({
             sub_id: sub.id,
             endpoint_rev: sub.endpoint_rev,
             payload: null,
             kind: "coalesced",
             category: null,
+            storm_class: cls,
             ttl: 86400,
             urgency: "normal",
             deadline: Math.min(storm.window_start + burstWindowSeconds + 86400, sub.expires_at),
@@ -335,6 +381,7 @@ export class Intake {
       }
       store.putStorm(
         sub.id,
+        cls,
         inWindow
           ? { ...storm, sent: storm.sent + 1 }
           : { window_start: now, sent: 1, suppressed: storm?.suppressed ?? 0 },
@@ -345,9 +392,10 @@ export class Intake {
         payload: JSON.stringify(payload),
         kind: "event",
         category,
-        ttl: cls.ttl,
-        urgency: cls.urgency,
-        deadline: Math.min(now + cls.ttl, sub.expires_at),
+        ttl: delivery.ttl,
+        urgency: delivery.urgency,
+        // Also the `TTL` header: the push service drops it at the expiration too.
+        deadline: Math.min(now + delivery.ttl, sub.expires_at, expiration),
         next_at: now,
         created_at: now,
       });

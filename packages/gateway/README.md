@@ -22,6 +22,8 @@ node --env-file=.env packages/gateway/dist/main.js
   storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
+  Schema 5 keeps the storm counters by class. An older gateway does not work on an upgraded
+  file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
   for mixed-ACL kinds) and one **anonymous** connection for public kinds. The privileged
@@ -30,7 +32,9 @@ node --env-file=.env packages/gateway/dist/main.js
   (subscription, filter group, connection), carried in merged wire REQs (see **REQ batching**
   below). An event is anonymously readable only if it came on
   the anonymous connection or an anonymous read by id on the anonymous socket finds it;
-  otherwise previews are omitted. Relays must be `wss:` on public addresses (checked on the
+  otherwise previews are omitted. The anonymous connection also reads the registered users' own
+  follow and mute lists (`src/relay/lists.ts`, GUIDE §1.2), as far as their settings need them, so
+  that a change made on another device counts at once; the newest list wins, whoever brought it. Relays must be `wss:` on public addresses (checked on the
   resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
   probes have a deadline; a missed one reconnects the socket (half-open detection), while a
   `CLOSED` answer counts as alive. Each wire REQ gets a fresh wire id; failed REQs retry
@@ -42,10 +46,13 @@ node --env-file=.env packages/gateway/dist/main.js
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
   timeouts deny without marking the event seen (a later copy is evaluated again).
-- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, pubkey
-  mutes (explicit, public `kind:10000` and private mutes, see below), suppress ids, freshness by gateway clock, and one
+- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, mutes
+  (people, words, hashtags and conversations, from the registration and the public `kind:10000`:
+  `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
-  (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
+  (renew, re-create and endpoint changes apply at once). A post can name hundreds of
+  registrations: they are judged one after the other, with a turn for sockets, HTTP and the
+  sender every 10 ms. Checkpoints are per connection role;
   privileged ones are verified (authenticated), unverified (a relay that never challenged)
   or the first baseline's boundary, and none advances while an AUTH challenge is pending or
   failed (`docs/spec-notes.md` 16). Schema 3 treats every earlier privileged checkpoint as
@@ -56,15 +63,16 @@ node --env-file=.env packages/gateway/dist/main.js
   `max_payload_bytes`, RFC 8292 VAPID, TTL/Urgency per category, deadline-bounded retries,
   `404/410 → gone` only for the current endpoint revision, `413 →` one wake-only retry, `429`
   backoff per push host, never `gone` on `401/403` from a proof-required bridge, storm
-  coalescing into one counted wake-only push (the count is fixed in the queue row, so retries
-  and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
+  coalescing into one counted wake-only push for each of two classes, what somebody said and
+  what they tapped, so that reactions never hold back a reply (GUIDE §1.8; the count is fixed
+  in the queue row, so retries and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
   picked host by host in SQL, so a slow host's backlog never hides another host's rows.
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it; a privileged connection that
   is not opened is not part of it, and its `privileged` field says which); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
   REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
-  cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
+  newer lists read (`nostr_push_lists_read_total`), cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
   requests by route, method and status, and counters. Rate limits
   (`RATE_LIMIT_PER_MINUTE`, default 600 per client) key IPv6 clients by /64; `TRUST_PROXY=1`
   takes the last `X-Forwarded-For` hop. See **Running a public gateway** below.
@@ -123,7 +131,8 @@ rx-nostr (GUIDE §1.13):
   `max_subscriptions` 20, `max_filters` 10, a result cap of 100 and `max_message_length`
   65536. Subscribing never waits for NIP-11. The privileged connection keeps one subscription
   for the liveness probe, the anonymous one also `ANON_LOOKUP_CONCURRENCY` (default 4, fewer
-  under a low limit) for anonymous reads by id, which queue beyond that. A relay that refuses
+  under a low limit) for anonymous reads by id, which queue beyond that, and one for the users'
+  lists (from `max_subscriptions` 4). A relay that refuses
   REQs past an undeclared limit with text naming it (`CLOSED`, or strfry's `NOTICE "too many
   concurrent REQs"`) has its limit learned for the connection's lifetime. A dialed relay's
   text is withheld, so set `RELAY_LIMITS` for it. An effective `max_subscriptions` of 2 or
@@ -143,6 +152,12 @@ rx-nostr (GUIDE §1.13):
 - Subscriptions that do not fit wait (`nostr_push_relay_unplaced_reqs`) and are placed when
   room frees up. While AUTH is failed or unanswered, privileged wires whose `EOSE` did not
   count are not rebuilt, so a new subscription may wait until the AUTH `OK` or a reconnect.
+- The question for lists names all registered users who need one (`authors`), one question at a time:
+  after a start the lists as they are, for a quarter of the result cap of users at once, then one
+  that stays open for changes; it is sent again when a user comes or goes and after a reconnect. A
+  refusal waits 15 s, doubling to an hour, and touches neither health nor diagnostics. A relay that
+  refuses any question for their number gets no question for lists for a day, then one again: set
+  `RELAY_LIMITS` where a relay does not declare its limit.
 - Logs about planning carry the relay URL and counts only.
 
 ## Attached relay (read grant)
@@ -197,6 +212,19 @@ available in CI.
   preflights, unknown routes and wrong methods are not counted);
   over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
   every client shares the proxy's address.
+- **Health, metrics, and what a monitor outside asks.** Three addresses answer without a
+  signature, each for somebody else. Behind a reverse proxy pass on only the first and the API
+  (`/v1/`, or `GATEWAY_API_PATH`); a proxy that refuses the other two from outside is set up as meant.
+
+  | Address | For whom | What it says |
+  | --- | --- | --- |
+  | `/.well-known/nostr-push.json` | everybody: clients read it first, and so can a monitor outside | `200` with the public description: name, certificate, proxy and process work. It stays `200` when a relay is away |
+  | `/healthz` | the machine itself: the image's health check, an orchestrator, a monitor in the same network | `200`, or `503` while posts from an attached relay do not arrive. Restarting the gateway does not bring a relay back |
+  | `/metrics` | a Prometheus in the same network, with `METRICS_TOKEN` if anybody else reaches the port | counters and gauges. On a small gateway they show when somebody got a notification |
+
+  `HEAD` works where `GET` does. To see from outside whether posts arrive, register a device of
+  your own and ask for its diagnostics with its token (`GET /v1/subscriptions/<id>/relays`):
+  `readiness.public` is `ok`.
 - **Metrics access.** `GET /metrics` is open unless `METRICS_TOKEN` is set (at least 16
   characters): then it needs `Authorization: Bearer <token>` (compared in constant time, `401`
   otherwise). `PRIVATE_MUTES=1` refuses to start without it, because on a quiet gateway the
@@ -217,7 +245,8 @@ available in CI.
   decrypts it to check it (a JSON array of tags; `400 bad_request` with a fixed message, or `400
   too_many` over `max_mute_entries` `p` tags) and stores the ciphertext only. At match time the
   `p` tags mute their senders, in addition to explicit mutes and the public list, decrypted
-  lazily into a bounded in-memory cache. Other tags are ignored. Nothing of a payload or its
+  lazily into a bounded in-memory cache. Other tags (words, hashtags, conversations) are ignored,
+  although `preferences.mutes` lists them for the public list. Nothing of a payload or its
   plaintext is logged, echoed, counted per user or shown in diagnostics or `admin list`.
   Operators can read these lists, so say so in the terms. Needs `METRICS_TOKEN` (see Metrics
   access).
@@ -256,7 +285,7 @@ available in CI.
 
 ## Not in stage 1
 
-NIP-9A callbacks, external relays, zaps, word/thread mutes (also in private mutes), `/suppress`
+NIP-9A callbacks, external relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

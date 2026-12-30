@@ -9,7 +9,7 @@ import {
   unixNow,
   validate,
 } from "@nostr-push/protocol";
-import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { TEST_PUBKEYS, TEST_REFERENCES, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHarness, type Harness, note, sleep, waitFor } from "./support/harness.ts";
 
@@ -253,6 +253,119 @@ describe("integration", () => {
     const ps = h.push.for("alice");
     expect(ps.filter((p) => p.id !== undefined)).toHaveLength(2);
     expect(ps.find((p) => p.wake)).toEqual({ v: 1, to: A, sub: sub.id, wake: true, count: 3 });
+  });
+
+  it("reactions never hold back a reply: two classes, each with its own summary", async () => {
+    let clock = unixNow();
+    await h.start({ timing: { burstLimit: 3, burstWindowSeconds: 60 } }, { now: () => clock });
+    const dev = await h.push.device("alice");
+    const sub = await h.subscribe(alice, dev);
+    await h.ready();
+    const got = (key: string) => h.push.for("alice").filter((p) => p[key] !== undefined);
+
+    const mine = note(alice, [], "my note");
+    for (let i = 0; i < 5; i++) {
+      const tags = [
+        ["e", mine.id],
+        ["p", A],
+      ];
+      h.relay.publish(note(bob, tags, `+${i}`, clock, i === 0 ? 6 : 7));
+    }
+    await waitFor(() => got("id").length === 3, 8000, "three taps");
+    const replyTags = [
+      ["e", mine.id, "", "root", A],
+      ["p", A],
+    ];
+    const replies = Array.from({ length: 6 }, (_, i) => note(bob, replyTags, `reply ${i}`, clock));
+    for (const e of replies) {
+      h.relay.publish(e);
+    }
+    await waitFor(() => got("id").length === 6, 8000, "three replies next to the full taps");
+    // Sent side by side, so they arrive in any order.
+    const arrived = got("id").slice(3);
+    expect(arrived.map((p) => p.id).sort()).toEqual(
+      replies
+        .slice(0, 3)
+        .map((e) => e.id)
+        .sort(),
+    );
+    expect(got("wake")).toEqual([]);
+
+    clock += 61;
+    await waitFor(() => got("wake").length === 2, 8000, "one summary for each class");
+    expect(got("wake").sort((a, b) => Number(a.count) - Number(b.count))).toEqual([
+      { v: 1, to: A, sub: sub.id, wake: true, count: 2 },
+      { v: 1, to: A, sub: sub.id, wake: true, count: 3 },
+    ]);
+    // Told: nothing is counted twice afterwards.
+    clock += 61;
+    await sleep(100);
+    expect(got("wake")).toHaveLength(2);
+  });
+
+  it("the preview of a post is one readable line", async () => {
+    await h.start();
+    await h.subscribe(alice, await h.push.device("alice"));
+    await h.ready();
+    h.relay.publish(
+      note(
+        bob,
+        [["p", A]],
+        `${TEST_REFERENCES.nprofile}\n\nlook at \u202egnp.exe ${TEST_REFERENCES.nevent}`,
+      ),
+    );
+    const p = await waitFor(() => h.push.for("alice")[0]);
+    expect(p.preview).toBe("@npub1lyc… look at gnp.exe nevent1qqs…");
+    expect(validate(payloadSchema, p).ok).toBe(true);
+  });
+
+  it("an expired post does not ring, nor one that expires on its way (NIP-40)", async () => {
+    let clock = unixNow();
+    await h.start({}, { now: () => clock });
+    const dev = await h.push.device("alice");
+    await h.subscribe(alice, dev);
+    await h.ready();
+    const until = (at: number | string, content: string) =>
+      note(
+        bob,
+        [
+          ["p", A],
+          ["expiration", String(at)],
+        ],
+        content,
+        clock,
+      );
+
+    const odd = until("soon", "no time at all: never expires");
+    const short = until(clock + 300, "good for five minutes");
+    for (const e of [until(clock - 1, "over"), until(clock, "over now"), odd, short]) {
+      h.relay.publish(e);
+    }
+    await waitFor(() => h.push.for("alice").length >= 2);
+    // The push service drops it at the same moment for a phone that is off.
+    expect(new Map(h.push.deliveries.map((d) => [d.payload.id, d.headers.ttl]))).toEqual(
+      new Map([
+        [odd.id, "86400"],
+        [short.id, "300"],
+      ]),
+    );
+
+    // The push service is down until the first of these two is over.
+    h.push.status.set("alice", 500);
+    const lasting = note(bob, [["p", A]], "lasting", clock);
+    h.relay.publish(until(clock + 60, "over before the retry"));
+    h.relay.publish(lasting);
+    await waitFor(() => h.push.attempts.filter((a) => a.status === 500).length === 2);
+    h.push.status.delete("alice");
+    clock += 61;
+    await waitFor(() => h.push.for("alice").length >= 3);
+    await sleep(100);
+    expect(
+      h.push
+        .for("alice")
+        .slice(2)
+        .map((p) => p.id),
+    ).toEqual([lasting.id]);
   });
 
   it("leases: one expiring push before expiry, deletion at expiry", async () => {

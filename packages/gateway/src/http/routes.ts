@@ -49,6 +49,7 @@ import type { BridgeVerifier } from "../bridge.ts";
 import type { GatewayConfig } from "../config.ts";
 import type { Store, SubscriptionRow } from "../db.ts";
 import type { Logger } from "../log.ts";
+import { foldWords, MAX_MUTED_WORD } from "../mutes.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
 import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
 import { ApiError, badRequest, notFound } from "./errors.ts";
@@ -252,6 +253,14 @@ export const buildRouter = (ctx: ApiContext): Router => {
       throw problem.error === "relay"
         ? new ApiError(422, "relay", problem.message)
         : new ApiError(400, problem.error, problem.message);
+    }
+    const { words = [], hashtags = [] } = body.preferences?.mutes ?? {};
+    for (const { problem } of [foldWords(words), foldWords(hashtags)]) {
+      if (problem) {
+        throw problem === "too_many"
+          ? new ApiError(400, problem, "the muted words or hashtags are too long in all")
+          : badRequest(`a muted word or hashtag has 1 to ${MAX_MUTED_WORD} characters`);
+      }
     }
   };
 

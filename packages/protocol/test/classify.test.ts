@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { CLASSIFICATION_CASES, CLASSIFY_KEYS } from "../src/fixtures/index.ts";
+import { CLASSIFICATION_CASES, CLASSIFY_KEYS, PREVIEW_CASES } from "../src/fixtures/index.ts";
 import { classifyEvent, kindMatchesCategory, previewText } from "../src/index.ts";
 
 describe("classification fixture (GUIDE §1.3)", () => {
   for (const c of CLASSIFICATION_CASES) {
     it(c.name, () => {
-      const e = { pubkey: CLASSIFY_KEYS.X, kind: c.kind, tags: c.tags };
+      const e = { pubkey: CLASSIFY_KEYS.X, kind: c.kind, tags: c.tags, content: c.content ?? "" };
       expect(classifyEvent(e, CLASSIFY_KEYS.A)).toBe(c.expected.A);
       expect(classifyEvent(e, CLASSIFY_KEYS.B)).toBe(c.expected.B);
     });
@@ -32,6 +32,11 @@ describe("kind class", () => {
 });
 
 describe("previewText", () => {
+  for (const c of PREVIEW_CASES) {
+    it(c.name, () => {
+      expect(previewText({ kind: 1, tags: [], content: c.content })).toBe(c.preview);
+    });
+  }
   it("cuts at 280 code points", () => {
     const content = "😀".repeat(300);
     expect([...(previewText({ kind: 1, tags: [], content }) ?? "")].length).toBe(280);

@@ -159,7 +159,7 @@ describe("C1 relay limits", () => {
   );
 
   it("anonymous-read lookups stay within the lookup budget and queued ones are answered", async () => {
-    // max_subscriptions 5: L = min(4, 5 - 2) = 3, below the configured 4.
+    // max_subscriptions 5: L = min(4, 5 - 3) = 2, below the configured 4.
     h.relay.nip11 = { limitation: { max_subscriptions: 5 } };
     await h.start();
     await waitFor(() => watcher().planning().maxSubscriptions.anon === 5, 8000, "NIP-11");
@@ -175,7 +175,7 @@ describe("C1 relay limits", () => {
       watcher().anonymousLookup("00".repeat(32)),
     ]);
     expect(results).toEqual([...stored.map(() => true), false]);
-    expect(h.relay.peakLookups).toBe(3);
+    expect(h.relay.peakLookups).toBe(2);
     expect(watcher().planning().queuedLookups).toBe(0);
   });
 

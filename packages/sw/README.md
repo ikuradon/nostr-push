@@ -24,7 +24,8 @@ Behaviour:
   `(gateway, sub, to)` exists, otherwise generic text and no token. Type order per the NIP:
   `activation` (posted with the record's token; kept for the page to retry if that fails or
   if the create has not returned yet), `expiring` (bearer renew of the current subscription), `wake` (generic + `sync` message to
-  open windows), `test`, event (title by category, `preview` as plain text). Unknown `v`,
+  open windows), `test`, event (title by category, `preview` as one line of plain text: without control
+  characters, and a `nostr:` reference as `@npub1abc…`; `previewLine` of `@nostr-push/protocol`). Unknown `v`,
   missing `id` or unknown category → generic text and a sync. A push for a retired record
   of the selected gateway deletes that subscription with its own token; records of other
   gateways are never matched and their tokens never used. Tags are a hash of gateway origin, `sub`,

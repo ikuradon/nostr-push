@@ -1,6 +1,9 @@
 /**
  * Bridge proof checks (NIP-WP "Bridges", GUIDE §1.9): fetch the bridge key document under
- * the endpoint rules, cache it for at most a day, refetch once on an unknown `pubkey`.
+ * the endpoint rules and keep a copy for at most a day. A `pubkey` the copy does not list makes
+ * the gateway look again, but at most once in five minutes: anybody can sign a proof with a key
+ * of their own, and the bridge must not get a request for each. While there is no copy and the
+ * bridge cannot be reached, it looks once a minute.
  */
 import {
   BRIDGE_WELL_KNOWN_PATH,
@@ -35,11 +38,26 @@ export const httpKeyFetcher =
     return v.value;
   };
 
-const DAY_MS = 86400 * 1000;
+const DAY = 86400;
+/** Between two looks for a key the copy does not list (seconds). */
+const LOOK_AGAIN = 300;
+/** The same, and `Retry-After`, where there is no copy to answer from (seconds). */
+const RETRY = 60;
+
+interface Copy {
+  pubkeys: string[];
+  at: number;
+  /** The last look for a key this copy did not list, and whether the bridge answered. */
+  look?: { at: number; failed: boolean };
+}
 
 export class BridgeVerifier {
   readonly #fetch: KeyFetcher;
-  readonly #cache = new Map<string, { doc: BridgeKeyDocument; at: number }>();
+  readonly #copies = new Map<string, Copy>();
+  /** Fetches on their way, shared by everybody who waits for the same bridge. */
+  readonly #fetching = new Map<string, Promise<Copy>>();
+  /** When a bridge without a copy could not be reached. */
+  readonly #failed = new Map<string, number>();
   readonly #now: () => number;
 
   constructor(fetcher: KeyFetcher, now: () => number = () => Math.floor(Date.now() / 1000)) {
@@ -47,14 +65,56 @@ export class BridgeVerifier {
     this.#now = now;
   }
 
-  async #keys(origin: string, refresh: boolean): Promise<BridgeKeyDocument> {
-    const c = this.#cache.get(origin);
-    if (c && !refresh && Date.now() - c.at < DAY_MS) {
-      return c.doc;
+  #fetchOnce(origin: string, look?: Copy["look"]): Promise<Copy> {
+    const running = this.#fetching.get(origin);
+    if (running) {
+      return running;
     }
-    const doc = await this.#fetch(origin);
-    this.#cache.set(origin, { doc, at: Date.now() });
-    return doc;
+    const next = this.#fetch(origin)
+      .then(({ pubkeys }) => {
+        const copy: Copy = { pubkeys, at: this.#now(), ...(look ? { look } : {}) };
+        this.#copies.set(origin, copy);
+        return copy;
+      })
+      .finally(() => this.#fetching.delete(origin));
+    this.#fetching.set(origin, next);
+    return next;
+  }
+
+  /** The bridge's keys to judge `pubkey` by, or the seconds after which to ask again. */
+  async #keys(origin: string, pubkey: string): Promise<string[] | number> {
+    const copy = this.#copies.get(origin);
+    if (!copy || this.#now() - copy.at >= DAY) {
+      const failed = this.#failed.get(origin);
+      const rest = failed === undefined ? 0 : failed + RETRY - this.#now();
+      if (rest > 0) {
+        return rest;
+      }
+      return this.#fetchOnce(origin).then(
+        (c) => c.pubkeys,
+        () => {
+          this.#failed.set(origin, this.#now());
+          return RETRY;
+        },
+      );
+    }
+    if (copy.pubkeys.includes(pubkey)) {
+      return copy.pubkeys;
+    }
+    const wait = copy.look ? copy.look.at + LOOK_AGAIN - this.#now() : 0;
+    if (wait > 0 && !this.#fetching.has(origin)) {
+      // The key may be a new one the bridge could not tell us about: not a refusal for good.
+      return copy.look?.failed ? wait : copy.pubkeys;
+    }
+    const look = { at: this.#now(), failed: false };
+    copy.look = look;
+    return this.#fetchOnce(origin, look).then(
+      (c) => c.pubkeys,
+      () => {
+        look.failed = true;
+        return LOOK_AGAIN;
+      },
+    );
   }
 
   async check(
@@ -64,17 +124,11 @@ export class BridgeVerifier {
     if (!proof) {
       return { ok: false, status: 422 };
     }
-    const origin = new URL(req.endpoint).origin;
-    let doc: BridgeKeyDocument;
-    try {
-      doc = await this.#keys(origin, false);
-      if (!doc.pubkeys.includes(proof.pubkey)) {
-        doc = await this.#keys(origin, true);
-      }
-    } catch {
-      return { ok: false, status: 503, retryAfter: 60 };
+    const keys = await this.#keys(new URL(req.endpoint).origin, proof.pubkey);
+    if (typeof keys === "number") {
+      return { ok: false, status: 503, retryAfter: keys };
     }
-    const r = verifyBridgeProof(proof, req, { listedPubkeys: doc.pubkeys, now: this.#now() });
+    const r = verifyBridgeProof(proof, req, { listedPubkeys: keys, now: this.#now() });
     return r.ok ? { ok: true } : { ok: false, status: 422 };
   }
 }

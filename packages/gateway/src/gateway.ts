@@ -7,7 +7,7 @@ import {
   expiringPayload,
   type FilterGroup,
   type GatewayMetadata,
-  KIND,
+  MUTE_TYPES,
   type Readiness,
   WIRE_VERSION,
 } from "@nostr-push/protocol";
@@ -22,6 +22,7 @@ import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
+import { neededLists } from "./relay/lists.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
 
 /** `meta` key: the gateway pubkey the stored private mutes are encrypted to. */
@@ -139,6 +140,10 @@ export class Gateway {
       "nostr_push_private_mutes_unreadable_total",
       "Stored private mutes found not to decrypt, once per payload (applied as none)",
     );
+    this.metrics.describe(
+      "nostr_push_lists_read_total",
+      "Newer follow and mute lists of registered users read on the relay, one for each subscription",
+    );
   }
 
   /** A subscription that is no longer stored: off the relays, out of the private-mute cache. */
@@ -236,7 +241,7 @@ export class Gateway {
         // `400 preference`.
         categories: [...(c.dm ? (["dm"] as const) : []), "reply", "mention", "repost", "reaction"],
         from: ["all", "follows"],
-        mutes: ["pubkeys"],
+        mutes: [...MUTE_TYPES],
         private_mutes: c.privateMutes,
       },
       features: [],
@@ -350,19 +355,10 @@ export class Gateway {
       // Attached-only subscriptions need no lists for readiness.
       return covered[g] === total && gap === null ? "ok" : "degraded";
     };
-    const missing: number[] = [];
-    const from = sub.preferences.from;
-    const usesFollows =
-      from === "follows" || (typeof from === "object" && Object.values(from).includes("follows"));
-    if (usesFollows && !this.store.getList(sub.id, KIND.contacts)) {
-      missing.push(KIND.contacts);
-    }
-    if (sub.preferences.public_mute_list && !this.store.getList(sub.id, KIND.muteList)) {
-      missing.push(KIND.muteList);
-    }
+    const held = this.store.listRefs(sub.id).map((l) => l.kind);
     return {
       readiness: { public: readiness("public"), dm: readiness("dm") },
-      missing_lists: missing,
+      missing_lists: neededLists(sub).filter((kind) => !held.includes(kind)),
       gap,
       relays,
     };

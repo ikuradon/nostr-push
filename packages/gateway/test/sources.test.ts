@@ -9,6 +9,7 @@ import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, loadConfig } from "../src/config.ts";
+import { blockedRelays } from "../src/relay/blocked.ts";
 import { watchedRelays } from "../src/relay/sources.ts";
 import { note } from "./support/harness.ts";
 
@@ -17,6 +18,7 @@ const config = {
   watchExternal: true,
   externalDm: false,
   fallbackRelays: ["wss://common.example.com/"],
+  blockedRelays: blockedRelays([]),
   allowInsecureEndpoints: false,
   limits: { ...DEFAULT_LIMITS, max_read_relays: 2 },
 };
@@ -146,10 +148,17 @@ describe("the operator's settings", async () => {
       ...env,
     });
 
+  /** Without a contact and a list of push services the mode does not start. */
+  const OUTSIDE = {
+    WATCH_EXTERNAL: "1",
+    OPERATOR_CONTACT: "mailto:admin@example.com",
+    PUSH_ORIGINS: '[{"origin":"https://push.example.net"}]',
+  };
+
   it("a gateway may live on outside relays alone", () => {
     expect(load({})).toThrow("ATTACHED_RELAYS is required");
     const c = load({
-      WATCH_EXTERNAL: "1",
+      ...OUTSIDE,
       FALLBACK_RELAYS: "wss://a.example.com, wss://A.example.com/ wss://b.example.com",
     })();
     expect(c).toMatchObject({
@@ -160,6 +169,10 @@ describe("the operator's settings", async () => {
       externalDm: false,
       dm: false,
       limits: { max_read_relays: 6 },
+      // Bounds that an attached gateway does not have.
+      capacity: { maxSubscriptions: 2000 },
+      createsPerHour: { perClient: 10, perPushOrigin: 300 },
+      userAgent: "nostr-push-gateway/0.1.0 (+https://push.example.com; mailto:admin@example.com)",
     });
   });
 
@@ -170,11 +183,25 @@ describe("the operator's settings", async () => {
         FALLBACK_RELAYS: "wss://a.example.com",
         EXTERNAL_DM: "1",
       })(),
-    ).toMatchObject({ watchExternal: false, fallbackRelays: [], externalDm: false });
+    ).toMatchObject({
+      watchExternal: false,
+      fallbackRelays: [],
+      externalDm: false,
+      capacity: { maxSubscriptions: 0 },
+      createsPerHour: { perClient: 0, perPushOrigin: 0 },
+      userAgent: undefined,
+    });
   });
 
   it("refuses what cannot work", () => {
-    const outside = (env: Record<string, string>) => load({ WATCH_EXTERNAL: "1", ...env });
+    const outside = (env: Record<string, string>) => load({ ...OUTSIDE, ...env });
+    expect(outside({ OPERATOR_CONTACT: "" })).toThrow("needs OPERATOR_CONTACT");
+    expect(outside({ OPERATOR_CONTACT: "Admin (admin@example.com)" })).toThrow("without brackets");
+    expect(outside({ PUSH_ORIGINS: "" })).toThrow("needs PUSH_ORIGINS");
+    expect(
+      outside({ FALLBACK_RELAYS: "wss://a.example.com", BLOCKED_RELAYS: "example.com" }),
+    ).toThrow("BLOCKED_RELAYS names wss://a.example.com/");
+    expect(outside({ BLOCKED_RELAYS: "*.example.com" })).toThrow("BLOCKED_RELAYS takes");
     expect(outside({ FALLBACK_RELAYS: "ws://a.example.com" })).toThrow("must be wss:");
     expect(outside({ FALLBACK_RELAYS: "wss://10.0.0.1" })).toThrow("private relay address");
     expect(

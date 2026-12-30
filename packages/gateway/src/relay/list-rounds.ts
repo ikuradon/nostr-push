@@ -32,8 +32,8 @@ export interface ListRoundsDeps {
   held: (pubkey: string, kind: number) => number | undefined;
   req: (id: string, filters: Record<string, unknown>[]) => boolean;
   close: (id: string) => void;
-  /** An event of one of the kinds asked for this person; not verified. */
-  onList: (event: NostrEvent) => void;
+  /** An event of one of the kinds asked for this person; not verified. Whether it holds. */
+  onList: (event: NostrEvent) => boolean;
 }
 
 export class ListRounds implements ListQuestions {
@@ -131,11 +131,13 @@ export class ListRounds implements ListQuestions {
     this.#failures = 0;
   }
 
-  onEvent(id: string, raw: unknown): void {
+  onEvent(id: string, raw: unknown): boolean {
     const e = raw as Partial<NostrEvent> | undefined;
-    if (this.#open?.id === id && this.#lists.has(`${e?.pubkey} ${e?.kind}`)) {
-      this.#d.onList(raw as NostrEvent);
-    }
+    return (
+      this.#open?.id === id &&
+      this.#lists.has(`${e?.pubkey} ${e?.kind}`) &&
+      this.#d.onList(raw as NostrEvent)
+    );
   }
 
   onEose(id: string): void {
@@ -158,10 +160,14 @@ export class ListRounds implements ListQuestions {
     }
   }
 
-  /** Refused, or no answer in time: a pause, twice as long each time, at most an hour. */
+  /**
+   * Refused, or no answer in time: a pause of 30 seconds, twice as long each time, at most an hour;
+   * after ten in a row a day. Of its own, because a relay may show posts and no lists.
+   */
   #failed(): void {
     this.pause();
-    this.#wait(Math.min(HOUR, this.#d.timeoutSeconds * 2 ** this.#failures++));
+    const wait = 2 * this.#d.timeoutSeconds * 2 ** this.#failures++;
+    this.#wait(this.#failures >= 10 ? DAY : Math.min(HOUR, wait));
   }
 
   #wait(seconds: number, then: () => void = () => this.ask()): void {

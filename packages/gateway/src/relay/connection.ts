@@ -25,12 +25,26 @@
  * operator configuration, so it may resolve to private addresses (unlike the URLs the policy
  * above guards); `ws:` is allowed only to internal addresses. It is never logged, and the
  * free-form text of that relay's `OK`/`CLOSED` refusals is withheld (`withheldReason`).
+ *
+ * At an outside relay the gateway is a guest (`Guest`, GUIDE §1.14): when it connects again is up to
+ * `Patience`, how many connections one host gets to `Doors`, and how much is read to `Inflow`.
  */
 import { isIP } from "node:net";
 import { type EventTemplate, KIND, type NostrEvent, unixNow } from "@nostr-push/protocol";
 import WebSocket from "ws";
 import type { Logger } from "../log.ts";
-import { checkedLookup, dialLookup, isInternalAddress, isPrivateAddress } from "../net.ts";
+import {
+  AddressTaken,
+  checkedLookup,
+  dialLookup,
+  isInternalAddress,
+  isPrivateAddress,
+  retryAfterSeconds,
+} from "../net.ts";
+import { Crowded, type Doors, type Entry } from "./doors.ts";
+import type { Inflow } from "./inflow.ts";
+import { FLOOD, isRefusal, type Patience } from "./patience.ts";
+import type { GroupState } from "./watcher.ts";
 
 export type Filter = Record<string, unknown>;
 
@@ -43,12 +57,27 @@ export interface ConnectionHandlers {
   /** The relay accepted the AUTH for the latest challenge: re-send the REQs. */
   onAuthenticated?(): void;
   onAuthFailed(message: string): void;
-  onEvent(subId: string, event: unknown): void;
+  /** True: it answers an open question and its signature holds (it costs a guest nothing). */
+  onEvent(subId: string, event: unknown): unknown;
   onEose(subId: string): void;
   onClosed(subId: string, message: string): void;
   /** A `NOTICE` (relay text; withheld for a dialed relay). Never log it. */
   onNotice?(message: string): void;
   onDisconnect(): void;
+}
+
+/** What holds at a relay that does not know the gateway. */
+export interface Guest {
+  patience: Patience;
+  inflow: Inflow;
+  /** A longer event is not looked at. */
+  maxEventBytes: number;
+  /** A relay that brings too much for so long is left. */
+  floodMs: number;
+  /** An event that was too long. */
+  onTooLong: () => void;
+  /** It does not want us, or we had to leave it. */
+  onRefused: (state: GroupState, retryAfter?: number) => void;
 }
 
 export interface ConnectionOptions {
@@ -62,6 +91,10 @@ export interface ConnectionOptions {
   allowPrivate?: boolean;
   /** Socket target in place of `url` (operator configuration; see `checkDialUrl`). */
   dialUrl?: string;
+  userAgent?: string | undefined;
+  guest?: Guest;
+  /** Bounds the connections to one host. */
+  doors?: Doors | undefined;
 }
 
 export class RelayRefused extends Error {}
@@ -135,6 +168,13 @@ export const withheldReason = (message: string): string => {
 
 /** Challenge strings remembered per socket (repeats of these are not answered again). */
 const MAX_ANSWERED = 16;
+/** How often a guest looks whether its wait is over (ms). */
+const LOOK_MS = 250;
+const RELAY_MESSAGES = new Set<unknown>(["EVENT", "EOSE", "CLOSED", "NOTICE", "AUTH", "OK"]);
+/** What stands around an event in a message, at most. */
+const FRAME_BYTES = 200;
+/** Close codes of a relay that does not want us: policy violation, try again later. */
+const REFUSING_CODES = [1008, 1013];
 
 export type ConnState = "disconnected" | "connecting" | "open" | "authenticated" | "auth-failed";
 
@@ -182,7 +222,7 @@ export class RelayConnection {
 
   /** The last attempt to connect failed, or the socket was lost and is not back yet. */
   get failing(): boolean {
-    return this.#retry > 0;
+    return this.#opts.guest?.patience.waits ?? this.#retry > 0;
   }
 
   /** True when REQs may be sent (the socket is open). */
@@ -243,16 +283,27 @@ export class RelayConnection {
     }
   }
 
+  /** Says goodbye. A guest comes back when its patience allows it. */
+  hangUp(): void {
+    this.#ws?.close();
+  }
+
   #connect(): void {
     if (this.#stopped) {
+      return;
+    }
+    if (this.failing && this.#opts.guest) {
+      this.#timer = setTimeout(() => this.#connect(), LOOK_MS);
       return;
     }
     this.state = "connecting";
     this.#ready = false;
     this.generation++;
     const allowPrivate = this.#opts.allowPrivate === true;
-    const dialUrl = this.#opts.dialUrl;
+    const { dialUrl, userAgent, guest, doors } = this.#opts;
+    const agent = userAgent === undefined ? {} : { "User-Agent": userAgent };
     let ws: WebSocket;
+    let entry: Entry | undefined;
     try {
       const common = {
         handshakeTimeout: 10000,
@@ -260,8 +311,13 @@ export class RelayConnection {
         maxPayload: 4 * 1024 * 1024,
       };
       if (dialUrl === undefined) {
-        checkRelayUrl(this.url, allowPrivate);
-        ws = new WebSocket(this.url, { ...common, lookup: checkedLookup(allowPrivate) as never });
+        const { hostname } = checkRelayUrl(this.url, allowPrivate);
+        entry = doors?.enter(hostname);
+        ws = new WebSocket(this.url, {
+          ...common,
+          headers: agent,
+          lookup: (entry?.lookup(allowPrivate) ?? checkedLookup(allowPrivate)) as never,
+        });
       } else {
         const dial = checkDialUrl(dialUrl);
         // Transport (scheme, host, port) from the dial URL; request target from the canonical.
@@ -273,11 +329,15 @@ export class RelayConnection {
           ...common,
           lookup: dialLookup(target.protocol === "ws:") as never,
           // The relay's own name, as it would see it from a public client.
-          headers: { Host: new URL(this.url).host },
+          headers: { ...agent, Host: new URL(this.url).host },
         });
       }
     } catch (e) {
-      if (e instanceof RelayRefused) {
+      entry?.leave();
+      this.state = "disconnected";
+      if (e instanceof Crowded) {
+        guest?.patience.crowded();
+      } else if (e instanceof RelayRefused) {
         this.refused = e.message;
         this.#opts.logger?.warn("relay refused by policy", { relay: this.url, reason: e.message });
       }
@@ -285,7 +345,18 @@ export class RelayConnection {
       return;
     }
     this.#ws = ws;
+    if (guest) {
+      ws.on("unexpected-response", (_req, res) => {
+        const retryAfter = retryAfterSeconds(res.headers["retry-after"]);
+        if (res.statusCode === 403 || res.statusCode === 429 || retryAfter !== undefined) {
+          const message = `the relay refused the connection (HTTP ${res.statusCode})`;
+          guest.onRefused({ state: "rejected", message }, retryAfter);
+        }
+        ws.terminate();
+      });
+    }
     ws.onopen = () => {
+      guest?.patience.opened();
       this.#retry = 0;
       this.refused = null;
       this.state = "open";
@@ -311,11 +382,20 @@ export class RelayConnection {
           return;
         }
       }
-      this.#onMessage(data);
+      if (guest) {
+        this.#hear(ws, data, guest);
+      } else {
+        this.#onMessage(data);
+      }
     };
-    ws.onclose = () => {
+    ws.onclose = ({ code, reason }) => {
+      entry?.leave();
       if (this.#ws !== ws) {
         return;
+      }
+      if (REFUSING_CODES.includes(code)) {
+        const message = reason || `the relay closed the connection (${code})`;
+        guest?.onRefused({ state: "rejected", message });
       }
       this.#ws = undefined;
       this.#ready = false;
@@ -331,6 +411,8 @@ export class RelayConnection {
         this.refused = "private relay address";
       } else if (/no private address/.test(m)) {
         this.refused = "ws: dial URL must resolve to a private address";
+      } else if (e.error instanceof AddressTaken) {
+        guest?.patience.crowded();
       }
       // onclose follows
     };
@@ -340,38 +422,77 @@ export class RelayConnection {
     if (this.#stopped) {
       return;
     }
+    if (this.#opts.guest) {
+      this.#opts.guest.patience.missed();
+      this.#connect();
+      return;
+    }
     const delay = Math.min(30000, 250 * 2 ** this.#retry) * (0.5 + Math.random() / 2);
     this.#retry = Math.min(this.#retry + 1, 10);
     this.#timer = setTimeout(() => this.#connect(), delay);
   }
 
-  #onMessage(data: string): void {
+  /** A message at an outside relay, and what it costs. */
+  #hear(ws: WebSocket, data: string, guest: Guest): void {
+    if (ws.readyState !== WebSocket.OPEN) {
+      // What was read before we hung up.
+      return;
+    }
+    const bytes = Buffer.byteLength(data);
+    let free = false;
+    if (bytes <= guest.maxEventBytes + FRAME_BYTES) {
+      free = this.#onMessage(data);
+    } else {
+      guest.onTooLong();
+    }
+    const now = performance.now();
+    const pause = guest.inflow.add(free ? 0 : 1, bytes, now);
+    if (guest.inflow.over(now) >= guest.floodMs) {
+      guest.onRefused({ state: "not-covered", message: FLOOD });
+      ws.terminate();
+    } else if (pause > 0 && !ws.isPaused) {
+      ws.pause();
+      setTimeout(() => ws.resume(), pause).unref();
+    }
+  }
+
+  /** True for an event that costs a guest nothing (`ConnectionHandlers.onEvent`). */
+  #onMessage(data: string): boolean {
     this.lastMessageAt = unixNow();
     let msg: unknown;
     try {
       msg = JSON.parse(data);
     } catch {
-      return;
+      return false;
     }
     if (!Array.isArray(msg)) {
-      return;
+      return false;
     }
     const [type, a, b, c] = msg as [unknown, unknown, unknown, unknown];
+    const patience = this.#opts.guest?.patience;
+    if (patience && RELAY_MESSAGES.has(type)) {
+      patience.known = true;
+    }
     switch (type) {
       case "EVENT":
         if (typeof a === "string") {
           this.lastEventAt = this.lastMessageAt;
-          this.#handlers.onEvent(a, b);
+          return this.#handlers.onEvent(a, b) === true;
         }
         break;
       case "EOSE":
         if (typeof a === "string") {
+          patience?.answered();
           this.#handlers.onEose(a);
         }
         break;
       case "CLOSED":
         if (typeof a === "string") {
-          this.#handlers.onClosed(a, this.#relayText(typeof b === "string" ? b : ""));
+          const reason = typeof b === "string" ? b : "";
+          if (!isRefusal(reason)) {
+            patience?.answered();
+          }
+          this.#handlers.onClosed(a, this.#relayText(reason));
         }
         break;
       case "NOTICE":
@@ -403,6 +524,7 @@ export class RelayConnection {
       default:
         break;
     }
+    return false;
   }
 
   /** Relay-supplied text, withheld for a dialed relay (it may name the internal endpoint). */

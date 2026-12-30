@@ -59,6 +59,7 @@ import { foldWords, MAX_MUTED_WORD } from "../mutes.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
 import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
 import { ApiError, badRequest, notFound, tooLarge } from "./errors.ts";
+import { operatorPage } from "./page.ts";
 import {
   type Admission,
   clientKey,
@@ -275,6 +276,23 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
   };
 
+  const { perClient, perPushOrigin } = config.createsPerHour;
+  const hourly = (n: number) =>
+    n > 0 ? { allow: rateLimiter(n / 60, n), wait: Math.ceil(3600 / n) } : undefined;
+  const creates = { client: hourly(perClient), pushOrigin: hourly(perPushOrigin) };
+
+  /** Room for one more subscription: keys are free, so somebody could bring any number of them. */
+  const admitCreate = (client: string, endpoint: string): void => {
+    for (const [limit, key, what] of [
+      [creates.client, client, "from this network"],
+      [creates.pushOrigin, endpointOrigin(endpoint), "for this push service"],
+    ] as const) {
+      if (limit && !limit.allow(key)) {
+        throw new ApiError(429, "rate", `too many new subscriptions ${what}`, {}, limit.wait);
+      }
+    }
+  };
+
   const checkLists = (owner: string, lists: NostrEvent[] | undefined): NostrEvent[] => {
     for (const e of lists ?? []) {
       if (!LIST_KINDS.includes(e.kind) || e.pubkey !== owner || !verifyEvent(e)) {
@@ -397,6 +415,15 @@ export const buildRouter = (ctx: ApiContext): Router => {
   // --- discovery --------------------------------------------------------------------
 
   r.add("GET", WELL_KNOWN_PATH, () => ok(ctx.metadata()));
+  if (config.watchExternal) {
+    const text = operatorPage(config);
+    r.add("GET", "/", () => ({
+      status: 200,
+      text,
+      contentType: "text/html; charset=utf-8",
+      headers: { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" },
+    }));
+  }
   r.add("GET", "/healthz", () => {
     const h = ctx.health();
     return { status: h.ok ? 200 : 503, body: h };
@@ -495,6 +522,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         throw new ApiError(503, "capacity", "gateway pubkey capacity reached", {}, 3600);
       }
     }
+    admitCreate(clientKey(req.ip), body.endpoint);
     if (activation) {
       admitActivation(body.endpoint);
     }

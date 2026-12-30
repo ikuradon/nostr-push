@@ -42,6 +42,7 @@ import {
   DM_KINDS,
   type FilterGroup,
   finalizeEvent,
+  isEventShape,
   KIND,
   LIST_KINDS,
   type NostrEvent,
@@ -54,12 +55,15 @@ import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
 import type { Verifier } from "../verified.ts";
-import { RelayConnection } from "./connection.ts";
+import { type Guest, RelayConnection } from "./connection.ts";
+import type { Doors } from "./doors.ts";
+import { Inflow } from "./inflow.ts";
 import { ListRounds } from "./list-rounds.ts";
 import { type ListQuestions, ListReader, neededLists } from "./lists.ts";
 import { type Answer, Lookups } from "./lookups.ts";
-import { fetchRelayLimits } from "./nip11.ts";
+import { fetchRelayInfo, type RelayInfo, RelayInfoRefused } from "./nip11.ts";
 import { count, further, isCut, MAX_PAGES, newTally, PAGE_BYTES, type Tally } from "./pages.ts";
+import { isRefusal, type Patience } from "./patience.ts";
 import {
   budget,
   type EffectiveLimits,
@@ -281,6 +285,14 @@ export interface WatcherDeps {
   onList: (subId: string) => void;
 }
 
+/** A relay the gateway does not belong to. */
+export interface Outside {
+  /** One of the operator's list, not one that users name. */
+  fallback: boolean;
+  patience: Patience;
+  doors: Doors;
+}
+
 /** The filter groups a subscription's categories need (`dm` only while `dm` is on). */
 const groupsOf = (sub: SubscriptionRow, dm: boolean): Map<FilterGroup, number[]> => {
   const out = new Map<FilterGroup, number[]>();
@@ -322,7 +334,9 @@ export class RelayWatcher {
   readonly privileged: boolean;
   readonly #d: WatcherDeps;
   /** Not the gateway's own: anonymous only, and asked for as little as possible. */
-  readonly #outside: boolean;
+  readonly #outside: Outside | undefined;
+  /** New questions were held back when it was last looked. */
+  #held = false;
   /** In logs and metrics. Not the address of a relay that users name: few people may use it. */
   readonly #label: string;
   readonly #subs = new Map<string, SubscriptionRow>();
@@ -384,17 +398,24 @@ export class RelayWatcher {
   readonly liveAt: Record<Role, number> = { anon: 0, priv: 0 };
   #stopped = false;
 
-  /** `fallback`: an outside relay of the operator's list; `named`: one that users name. */
-  constructor(url: string, deps: WatcherDeps, kind: "attached" | "fallback" | "named") {
+  /** Without `outside` it is an attached relay. */
+  constructor(url: string, deps: WatcherDeps, outside?: Outside) {
     this.url = url;
     this.#d = deps;
-    this.#outside = kind !== "attached";
-    this.#label = kind === "named" ? "external" : url;
+    this.#outside = outside;
+    const named = outside?.fallback === false;
+    this.#label = named ? "external" : url;
     const signAuth = (t: Parameters<typeof finalizeEvent>[0]) =>
       finalizeEvent(t, deps.config.secretKey);
-    const common = { url, allowPrivate: this.#allowPrivate, ...this.#dial };
+    const { userAgent } = deps.config;
+    const common = { url, allowPrivate: this.#allowPrivate, ...this.#dial, userAgent };
     this.anon = new RelayConnection(
-      { ...common, ...(kind === "named" ? {} : { logger: deps.logger }), label: "anon" },
+      {
+        ...common,
+        ...(named ? {} : { logger: deps.logger }),
+        ...(outside ? { guest: this.#guest(outside.patience), doors: outside.doors } : {}),
+        label: "anon",
+      },
       this.#handlers("anon"),
     );
     this.priv = new RelayConnection(
@@ -402,8 +423,7 @@ export class RelayWatcher {
       { ...common, label: "priv", ...(this.#outside ? {} : { signAuth, logger: deps.logger }) },
       this.#handlers("priv"),
     );
-    this.privileged =
-      !this.#outside && (deps.config.dm || deps.config.privilegedPublicKinds.length > 0);
+    this.privileged = !outside && (deps.config.dm || deps.config.privilegedPublicKinds.length > 0);
     const { timing, reqPlanning } = deps.config;
     this.#lookups = new Lookups({
       conn: this.anon,
@@ -427,6 +447,23 @@ export class RelayWatcher {
       : new ListReader({ ...lists, turnSeconds: timing.probeIntervalSeconds });
   }
 
+  #guest(patience: Patience): Guest {
+    const { eventsPerSecond, bytesPerSecond, eventBytes, floodSeconds } = this.#d.config.guest;
+    return {
+      patience,
+      inflow: new Inflow({ events: eventsPerSecond, bytes: bytesPerSecond }),
+      maxEventBytes: eventBytes,
+      floodMs: floodSeconds * 1000,
+      onTooLong: () => this.#dropped("too_long"),
+      onRefused: (state, retryAfter) => this.#refused(state, retryAfter),
+    };
+  }
+
+  /** An event of an outside relay that nobody will see. */
+  #dropped(reason: "too_long" | "unasked" | "invalid"): void {
+    this.#d.metrics.inc("nostr_push_outside_events_dropped_total", { reason });
+  }
+
   /** The operator's exception is for their own relays; users name the outside ones. */
   get #allowPrivate(): boolean {
     const { allowPrivateRelays, allowInsecureEndpoints } = this.#d.config;
@@ -440,8 +477,13 @@ export class RelayWatcher {
 
   start(): void {
     this.#stopped = false;
-    this.#fetchRelayInfo();
-    this.anon.start();
+    const asked = this.#fetchRelayInfo();
+    if (this.#outside) {
+      // It may say that it is not for us, or how it wants to be asked.
+      void asked.then(() => this.#stopped || this.anon.start());
+    } else {
+      this.anon.start();
+    }
     if (this.privileged) {
       this.priv.start();
     }
@@ -535,7 +577,7 @@ export class RelayWatcher {
       onReady: () => {
         this.liveAt[c] = this.#d.now();
         if (this.#nip11At > 0 && this.#d.now() - this.#nip11At > RELAY_INFO_MAX_AGE) {
-          this.#fetchRelayInfo();
+          void this.#fetchRelayInfo();
         }
         for (const sub of this.#subs.values()) {
           this.#enqueueSub(sub, c);
@@ -578,12 +620,17 @@ export class RelayWatcher {
       onEvent: (subId: string, event: unknown) => this.#onEvent(c, subId, event),
       onEose: (subId: string) => this.#onEose(c, subId),
       onClosed: (subId: string, message: string) => {
+        const group = this.#wires.get(subId)?.group;
         this.#onClosed(c, subId, message);
         this.#checkRoomForLists(c, message);
+        if (group || subId.startsWith("pg:")) {
+          this.#heed(message, group === "public");
+        }
       },
       onNotice: (message: string) => {
         this.#onNotice(c, message);
         this.#checkRoomForLists(c, message);
+        this.#heed(message, false);
       },
       onDisconnect: () => {
         this.#d.logger.warn("relay disconnected", { relay: this.#label, conn: c });
@@ -629,6 +676,52 @@ export class RelayWatcher {
         }
       },
     };
+  }
+
+  /**
+   * At an outside relay: whether it does not want to be asked, now or at all. What it answers
+   * already goes on; where there is nothing, we hang up. `posts`: a question for posts was refused.
+   */
+  #heed(message: string, posts: boolean): void {
+    const patience = this.#outside?.patience;
+    if (!patience || isSubscriptionLimitMessage(message)) {
+      return;
+    }
+    const signIn = posts && message.startsWith("auth-required:");
+    if (!signIn && !isRefusal(message)) {
+      return;
+    }
+    const idle = this.#openWires("anon").length === 0;
+    if (!signIn) {
+      this.#refused({ state: "rejected", message });
+    } else if (idle) {
+      patience.closedToUs(message);
+    }
+    if (idle) {
+      this.anon.hangUp();
+    }
+  }
+
+  #refused(state: GroupState, retryAfter?: number): void {
+    const patience = this.#outside?.patience;
+    if (patience?.refused(state, retryAfter)) {
+      // Not its words: they may name somebody.
+      this.#d.logger.warn("relay refused, left alone for a while", {
+        relay: this.#label,
+        ms: Math.round((patience.until - this.#d.now()) * 1000),
+      });
+    }
+  }
+
+  /** Asks an outside relay what was held back, once it may be asked again. */
+  look(): void {
+    const held = this.#outside?.patience.waits === true;
+    if (this.#held && !held && this.anon.ready) {
+      this.#flush("anon");
+      this.#askOn();
+      this.#lists.ask();
+    }
+    this.#held = held;
   }
 
   /** Adds or refreshes a subscription (re-REQs with catch-up from stored checkpoints). */
@@ -807,27 +900,32 @@ export class RelayWatcher {
     );
   }
 
-  #fetchRelayInfo(): void {
-    const p = this.#d.config.reqPlanning;
+  async #fetchRelayInfo(): Promise<void> {
+    const { reqPlanning: p, userAgent } = this.#d.config;
     if (!p.nip11 || this.#nip11Fetching) {
       return;
     }
     this.#nip11Fetching = true;
     this.#nip11At = this.#d.now();
-    fetchRelayLimits({
+    await fetchRelayInfo({
       url: this.url,
       allowPrivate: this.#allowPrivate,
       ...this.#dial,
       timeoutMs: p.relayInfoTimeoutMs,
+      userAgent,
     })
       .then(
-        (limits) => {
+        (info) => {
           if (!this.#stopped) {
-            this.#applyRelayInfo(limits);
+            this.#applyRelayInfo(info);
           }
         },
-        () => {
+        (e: unknown) => {
           this.#d.logger.debug("relay information unavailable", { relay: this.#label });
+          if (e instanceof RelayInfoRefused && e.status === 429) {
+            const message = "the relay refused its description (HTTP 429)";
+            this.#refused({ state: "rejected", message }, e.retryAfter);
+          }
         },
       )
       .finally(() => {
@@ -842,7 +940,11 @@ export class RelayWatcher {
    * re-planned once it may, see `#needsFlush`); a lower truncation cap reports the windows of
    * covered merged wires it would have truncated. A raise changes nothing sent.
    */
-  #applyRelayInfo(limits: LimitValues): void {
+  #applyRelayInfo({ limits, closed }: RelayInfo): void {
+    if (this.#outside && closed !== undefined) {
+      this.#outside.patience.closedToUs(closed);
+      this.anon.hangUp();
+    }
     const before = { anon: this.#limits("anon"), priv: this.#limits("priv") };
     this.#nip11 = limits;
     for (const c of ROLES) {
@@ -907,6 +1009,7 @@ export class RelayWatcher {
     return (
       !this.#stopped &&
       this.anon.ready &&
+      !this.#outside?.patience.waits &&
       this.#budget("anon").lists > 0 &&
       this.#d.now() >= this.#noListsUntil
     );
@@ -947,15 +1050,15 @@ export class RelayWatcher {
   }
 
   /** Keeps a list a registered user published, if it is newer than what a client brought. */
-  #onList(raw: NostrEvent): void {
+  #onList(raw: NostrEvent): boolean {
     const { store, config, metrics } = this.#d;
     if (!verifyEvent(raw)) {
       metrics.inc("nostr_push_invalid_events_total", { relay: this.#label });
-      return;
+      return false;
     }
     // As much as a client may send.
     if (Buffer.byteLength(JSON.stringify(raw)) > config.limits.max_body_bytes) {
-      return;
+      return false;
     }
     for (const sub of this.#subs.values()) {
       if (sub.pubkey === raw.pubkey && neededLists(sub).includes(raw.kind)) {
@@ -968,6 +1071,7 @@ export class RelayWatcher {
         });
       }
     }
+    return true;
   }
 
   /**
@@ -1296,7 +1400,7 @@ export class RelayWatcher {
     clearTimeout(this.#flushTimers[conn]);
     this.#flushTimers[conn] = undefined;
     const c = this.#conn(conn);
-    if (this.#stopped || !c.ready) {
+    if (this.#stopped || !c.ready || this.#outside?.patience.waits) {
       return;
     }
     const pend = this.#pending[conn];
@@ -1462,7 +1566,7 @@ export class RelayWatcher {
     const open = this.#openWires(conn);
     const lim = this.#limits(conn);
     return (
-      this.#outside &&
+      this.#outside !== undefined &&
       open.length === this.#budget(conn).wires &&
       open.every((w) => !this.#hasRoom(w) && !this.#violates(w, lim)) &&
       ![...this.#pending[conn].keys()].some((key) => this.#reqs.get(key)?.wire.open)
@@ -1666,32 +1770,43 @@ export class RelayWatcher {
 
   // ---------------------------------------------------------------- relay messages
 
-  #onEvent(conn: Role, reqId: string, raw: unknown): void {
+  /** True if the event answers an open question and its signature holds. */
+  #onEvent(conn: Role, reqId: string, raw: unknown): boolean {
+    if (this.#outside) {
+      this.#d.metrics.inc("nostr_push_outside_events_received_total");
+    }
     if (reqId.startsWith("ls:")) {
-      if (conn === "anon") {
-        this.#lists.onEvent(reqId, raw);
-      }
-      return;
+      return conn === "anon" && this.#lists.onEvent(reqId, raw) === true;
     }
     if (reqId.startsWith("lk:")) {
       // Anonymous-read lookups count only on the anonymous socket they were sent on.
       if (conn === "anon") {
         this.#lookups.onEvent(reqId, raw);
       }
-      return;
+      return false;
     }
     const page = this.#pages.find((p) => p.id === reqId);
     const w = page?.wire ?? this.#wires.get(reqId);
     if (!w || w.conn !== conn || w.gen !== this.#conn(conn).generation || !w.open) {
-      return;
+      if (this.#outside) {
+        this.#dropped("unasked");
+      }
+      return false;
     }
     const live = this.#live(w);
     if (live.length === 0 && w.eose) {
-      return;
+      return false;
+    }
+    if (this.#outside && !asksFor(w, raw)) {
+      this.#dropped("unasked");
+      return false;
     }
     if (!this.#d.verifier.holds(raw)) {
       this.#d.metrics.inc("nostr_push_invalid_events_total", { relay: this.#label });
-      return;
+      if (this.#outside) {
+        this.#dropped("invalid");
+      }
+      return false;
     }
     const event = raw;
     const tagged = new Set(event.tags.filter((t) => t[0] === "p").map((t) => t[1]));
@@ -1712,6 +1827,7 @@ export class RelayWatcher {
       }
       this.#deliver(m, event, receivedAt, replay);
     }
+    return replay;
   }
 
   /** Today's per-REQ event handling, for one member. */
@@ -1888,6 +2004,9 @@ export class RelayWatcher {
 
   /** Asks for the next page of each cut answer, as far as there is room. */
   #askOn(): void {
+    if (this.#outside?.patience.waits) {
+      return;
+    }
     for (const p of this.#pages) {
       const { conn, filters, open } = p.wire;
       if (p.id !== undefined || !open || this.#stopped || !this.#roomForPage(conn)) {
@@ -2260,7 +2379,10 @@ export class RelayWatcher {
     if (conn.refused) {
       return { state: "rejected", message: conn.refused };
     }
-    if (conn.state === "disconnected" || conn.state === "connecting" || this.stale(c)) {
+    if (conn.state === "disconnected" || conn.state === "connecting") {
+      return this.#outside?.patience.state ?? { state: "disconnected", message: null };
+    }
+    if (this.stale(c)) {
       return { state: "disconnected", message: null };
     }
     if (c === "priv" && conn.state === "auth-failed" && !r?.delivered) {
@@ -2374,6 +2496,16 @@ export class RelayWatcher {
     };
   }
 }
+
+/** Whether a wire asked for an event like this, whatever its signature is worth. */
+const asksFor = (w: Wire, raw: unknown): boolean =>
+  isEventShape(raw) &&
+  w.filters.some(
+    (f) =>
+      f.kinds.includes(raw.kind) &&
+      raw.created_at >= f.since &&
+      raw.tags.some(([name, value]) => name === "p" && f.pubkeys.has(value ?? "")),
+  );
 
 const covers = (group: FilterGroup, state: string): boolean =>
   state === "caught-up" || (group === "dm" && state === "quiet");

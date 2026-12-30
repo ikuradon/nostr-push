@@ -81,7 +81,8 @@ export interface ListQuestions {
   ask(): void;
   pause(): void;
   disconnected(): void;
-  onEvent(id: string, raw: unknown): void;
+  /** True if it was asked for and its signature holds (outside relays only). */
+  onEvent(id: string, raw: unknown): unknown;
   onEose(id: string): void;
   onClosed(id: string): void;
 }

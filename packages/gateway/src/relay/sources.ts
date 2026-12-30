@@ -11,7 +11,10 @@ import {
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
 import type { SubscriptionRow } from "../db.ts";
+import { isBlocked } from "./blocked.ts";
 import { checkRelayUrl } from "./connection.ts";
+
+const BLOCKED = "this relay does not want to be watched";
 
 /** Addresses looked at in a list. */
 const MAX_LISTED = 100;
@@ -59,6 +62,7 @@ type Settings = Pick<
   | "watchExternal"
   | "externalDm"
   | "fallbackRelays"
+  | "blockedRelays"
   | "allowInsecureEndpoints"
   | "limits"
 >;
@@ -69,7 +73,7 @@ const refusal = (url: string, config: Settings): string | undefined => {
     if (!config.attachedRelays.includes(url)) {
       checkRelayUrl(url, config.allowInsecureEndpoints);
     }
-    return undefined;
+    return isBlocked(url, config.blockedRelays) ? BLOCKED : undefined;
   } catch (e) {
     return e instanceof Error ? e.message : "relay URL refused";
   }

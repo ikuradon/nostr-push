@@ -36,6 +36,8 @@ import { Metrics } from "./metrics.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { Asker } from "./relay/asker.ts";
+import { isBlocked } from "./relay/blocked.ts";
+import { Doors } from "./relay/doors.ts";
 import { neededLists } from "./relay/lists.ts";
 import { enabledGroups } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
@@ -132,12 +134,16 @@ export class Gateway {
       now: this.now,
       privateMutes: this.privateMutes,
     });
+    const doors = new Doors(config.guest.connectionsPerHost);
     this.asker = new Asker({
       timeoutMs: config.timing.anonymousFetchTimeoutMs,
       lingerMs: config.timing.anonymousLingerMs,
       concurrency: config.reqPlanning.maxConcurrentLookups,
       // Not `allowPrivateRelays`: that is for the operator's own relays, and users name these.
       allowPrivate: config.allowInsecureEndpoints,
+      blocked: (relay) => isBlocked(relay, config.blockedRelays),
+      userAgent: config.userAgent,
+      doors: config.watchExternal ? doors : undefined,
     });
     this.inbox = new Inbox({
       store: this.store,
@@ -157,6 +163,7 @@ export class Gateway {
       metrics: this.metrics,
       verifier: this.verifier,
       now: this.now,
+      doors,
     });
     this.watchers = this.relays.attached;
     const bridge = new BridgeVerifier(
@@ -207,6 +214,14 @@ export class Gateway {
     this.metrics.describe(
       "nostr_push_private_mutes_unreadable_total",
       "Stored private mutes found not to decrypt, once per payload (applied as none)",
+    );
+    this.metrics.describe(
+      "nostr_push_outside_events_received_total",
+      "Events outside relays sent, copies included",
+    );
+    this.metrics.describe(
+      "nostr_push_outside_events_dropped_total",
+      "Of these dropped at once: too long, not asked for, or with a wrong signature",
     );
     this.metrics.describe(
       "nostr_push_lists_read_total",
@@ -502,8 +517,8 @@ export class Gateway {
    * Healthy when every attached relay is subscribed and caught up: its connections (the
    * privileged one only where it is used, see `RelayWatcher.privileged`) ready and
    * answering liveness probes, every needed REQ open, at EOSE and fully committed. Without an
-   * attached relay the gateway is healthy while it can store what others bring. An outside relay
-   * counts for nothing here: a restart does not bring it back.
+   * attached relay the gateway is healthy while it can store what others bring. Outside relays are
+   * only counted beside it: a restart does not bring one back.
    */
   health(): { ok: boolean; detail: Record<string, unknown> } {
     const relays = this.watchers.map((w) => ({
@@ -511,19 +526,23 @@ export class Gateway {
       privileged: w.privileged,
       ...w.health(),
     }));
-    if (relays.length === 0) {
-      let ok = true;
+    const outside = this.config.watchExternal ? { outside: this.relays.counts() } : {};
+    let stores = true;
+    if (relays.length === 0 || this.config.watchExternal) {
       try {
         this.store.setMeta("last_health", String(this.now()));
       } catch {
-        ok = false;
+        stores = false;
       }
-      return { ok, detail: { relays, stores: ok } };
     }
-    const ok = relays.every((r) => r.subscribed && r.caughtUp);
+    if (relays.length === 0) {
+      return { ok: stores, detail: { relays, stores, ...outside } };
+    }
+    const ok = stores && relays.every((r) => r.subscribed && r.caughtUp);
     return {
       ok,
       detail: {
+        ...outside,
         relays: relays.map(({ url, privileged, subscribed, caughtUp, probeAge }) => ({
           url,
           // Without the privileged connection (no DM, no mixed-ACL kinds) it is not opened
@@ -604,7 +623,7 @@ export class Gateway {
           name: "nostr_push_outside_relays",
           labels: { state },
           value,
-          help: "Outside relays that registrations want, by what they do (waiting: for a place or a turn)",
+          help: "Outside relays that registrations want, by what they do (left_alone: they refused, are silent or flood; waiting: for a place or a turn)",
         });
       }
       gauges.push({

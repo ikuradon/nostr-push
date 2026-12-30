@@ -1,101 +1,19 @@
 /** A gateway that reads relays it does not belong to (`WATCH_EXTERNAL`, GUIDE §1.14). */
-import {
-  type Diagnostics,
-  finalizeEvent,
-  generateSecretKey,
-  getPublicKey,
-  type NostrEvent,
-  type Settings,
-  unixNow,
-} from "@nostr-push/protocol";
+import { generateSecretKey, getPublicKey, unixNow } from "@nostr-push/protocol";
 import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ConfigInput } from "../src/config.ts";
-import { createHarness, type Harness, note, sleep, waitFor } from "./support/harness.ts";
-import { TestRelay } from "./support/relay.ts";
+import { beforeEach, describe, expect, it } from "vitest";
+import { type Harness, note, sleep, waitFor } from "./support/harness.ts";
+import { asked, listOf, mention, on, outsideWorld, type Person } from "./support/outside.ts";
+import type { TestRelay } from "./support/relay.ts";
 
 const { bob } = TEST_SECRET_KEYS;
 
+const world = outsideWorld();
+const { relay, person, diagnostics, at, covered, told } = world;
 let h: Harness;
-let relays: TestRelay[];
-beforeEach(async () => {
-  h = await createHarness();
-  relays = [];
+beforeEach(() => {
+  h = world.h;
 });
-afterEach(async () => {
-  await h.close();
-  await Promise.all(relays.map((r) => r.stop()));
-});
-
-const relay = async (): Promise<TestRelay> => {
-  const r = new TestRelay();
-  await r.start();
-  relays.push(r);
-  return r;
-};
-
-const on = (over: ConfigInput = {}): ConfigInput => ({
-  attachedRelays: [],
-  watchExternal: true,
-  ...over,
-});
-
-const listOf = (
-  sk: Uint8Array,
-  urls: (TestRelay | string)[],
-  at = unixNow(),
-  kind = 10002,
-): NostrEvent =>
-  finalizeEvent(
-    {
-      kind,
-      created_at: at,
-      tags: urls.map((r) => [kind === 10002 ? "r" : "relay", typeof r === "string" ? r : r.url]),
-      content: "",
-    },
-    sk,
-  );
-
-interface Person extends Settings {
-  token: string;
-  sk: Uint8Array;
-  pk: string;
-  device: string;
-}
-let count = 0;
-/** Somebody who has the relays of their own list read. */
-const person = async (
-  urls: (TestRelay | string)[],
-  extra: Record<string, unknown> = {},
-): Promise<Person> => {
-  const sk = generateSecretKey();
-  const device = `phone${++count}`;
-  const s = await h.subscribe(sk, await h.push.device(device), {
-    preferences: { categories: ["reply", "mention"], public_mute_list: false },
-    relays: { nip65_read: true },
-    lists: [listOf(sk, urls)],
-    ...extra,
-  });
-  return { ...s, sk, pk: getPublicKey(sk), device };
-};
-
-const diagnostics = async (p: Person): Promise<Diagnostics> =>
-  (await h.bearer(p.token, "GET", `/subscriptions/${p.id}/relays`)).body as never;
-const at = async (p: Person, r: TestRelay) =>
-  (await diagnostics(p)).relays.find((o) => o.url === r.url);
-const covered = (p: Person, r: TestRelay) =>
-  waitFor(async () => (await at(p, r))?.state.public === "caught-up", 8000, "caught up");
-
-const told = (p: Person) => h.push.for(p.device).map((x) => x.id);
-const mention = (p: Person, content = "hello", when = unixNow()) =>
-  note(bob, [["p", p.pk]], content, when);
-/** The people that open questions of a relay name. */
-const asked = (r: TestRelay): string[] =>
-  r
-    .openSubs()
-    .flatMap((c) => c.subs)
-    .flatMap((s) => s.filters)
-    .flatMap((f) => (f["#p"] as string[] | undefined) ?? []);
 
 describe("who is read where", () => {
   it("two people with overlapping lists cost one connection each relay, and an event on three is one push", async () => {
@@ -389,7 +307,9 @@ describe("no room", () => {
         limits: { "*": { max_subscriptions: 6, max_filters: 1 } },
       },
     });
-    await h.start(over);
+    let later = 0;
+    const opts = { now: () => unixNow() + later };
+    await h.start(over, opts);
     const anna = await person([r]);
     await covered(anna, r);
     const ben = await person([r]);
@@ -407,12 +327,13 @@ describe("no room", () => {
     const carl = await person([r]);
     await sleep(300);
     expect(asked(r)).toEqual([]);
+    later = 40;
     await covered(anna, r);
     // Reconnected, and restarted.
     r.dropConnections();
-    await waitFor(() => r.connections === 2);
+    await waitFor(() => r.connections === 3);
     await covered(anna, r);
-    await h.restart(over);
+    await h.restart(over, opts);
     await covered(anna, r);
     expect(asked(r)).toEqual([anna.pk]);
     expect(await at(ben, r)).toEqual(waits);
@@ -432,7 +353,7 @@ describe("messages", () => {
     note(generateSecretKey(), [["p", p.pk]], "sealed", unixNow() - 1000, 1059);
   const wantsMessages = async (r: TestRelay) => {
     const sk = generateSecretKey();
-    const device = `phone${++count}`;
+    const device = `phone${world.next()}`;
     const s = await h.subscribe(sk, await h.push.device(device), {
       preferences: { categories: ["dm"], public_mute_list: false },
       relays: { dm_relays: true },
@@ -447,7 +368,7 @@ describe("messages", () => {
     expect(h.gateway.metadata().preferences.categories).not.toContain("dm");
     const sk = generateSecretKey();
     const create = async (extra: Record<string, unknown>) => {
-      const device = await h.push.device(`x${++count}`);
+      const device = await h.push.device(`x${world.next()}`);
       return h.nip98(sk, "POST", "/subscriptions", {
         endpoint: device.endpoint,
         keys: device.keys,

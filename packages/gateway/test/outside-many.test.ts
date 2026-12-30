@@ -19,7 +19,9 @@ afterEach(async () => {
 const on = (limitation: Record<string, number>, over: ConfigInput = {}): ConfigInput => ({
   attachedRelays: [],
   watchExternal: true,
+  operatorContact: "mailto:admin@example.com",
   fallbackRelays: [h.relay.url],
+  capacity: { maxSubscriptions: 0 },
   reqPlanning: { limits: { [h.relay.url]: limitation } },
   ...over,
 });

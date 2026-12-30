@@ -1,5 +1,6 @@
 /**
- * NIP-11 relay information document, for its `limitation` (REQ planning, `planner.ts`).
+ * NIP-11 relay information document, for its `limitation` (REQ planning, `planner.ts`; at an outside
+ * relay also whether the public may read there at all).
  *
  * Fetched under the same network rules as the relay's socket (`connection.ts`): the
  * canonical URL with `https:` for `wss:` (`http:` for `ws:`, only where `ws:` is allowed),
@@ -10,7 +11,7 @@
  */
 import http from "node:http";
 import https from "node:https";
-import { checkedLookup, dialLookup } from "../net.ts";
+import { checkedLookup, dialLookup, retryAfterSeconds } from "../net.ts";
 import { checkDialUrl, checkRelayUrl } from "./connection.ts";
 import { type LimitValues, parseNip11Limits } from "./planner.ts";
 
@@ -20,16 +21,50 @@ export interface RelayInfoOptions {
   dialUrl?: string | undefined;
   timeoutMs: number;
   maxBytes?: number;
+  userAgent?: string | undefined;
 }
+
+export interface RelayInfo {
+  limits: LimitValues;
+  /** Why nobody can read there who has no account or has not paid, if so. */
+  closed: string | undefined;
+}
+
+/** The relay answered with an HTTP error. */
+export class RelayInfoRefused extends Error {
+  readonly status: number;
+  readonly retryAfter: number | undefined;
+
+  constructor(status: number, retryAfter: number | undefined) {
+    super(`status ${status}`);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+const closedOf = (doc: unknown): string | undefined => {
+  const { limitation } = (doc ?? {}) as {
+    limitation?: { auth_required?: unknown; payment_required?: unknown };
+  };
+  if (limitation?.auth_required === true) {
+    return "the relay is for people who sign in (auth_required in its description)";
+  }
+  return limitation?.payment_required === true
+    ? "the relay is for people who pay (payment_required in its description)"
+    : undefined;
+};
 
 const MAX_BYTES = 64 * 1024;
 
-/** The relay's NIP-11 limits; rejects on any failure (the caller falls back). */
-export const fetchRelayLimits = (o: RelayInfoOptions): Promise<LimitValues> =>
+/** What the relay says of itself; rejects on any failure (the caller falls back). */
+export const fetchRelayInfo = (o: RelayInfoOptions): Promise<RelayInfo> =>
   new Promise((resolve, reject) => {
     let target: URL;
     let lookup: ReturnType<typeof checkedLookup>;
-    const headers: Record<string, string> = { Accept: "application/nostr+json" };
+    const headers: Record<string, string> = {
+      Accept: "application/nostr+json",
+      ...(o.userAgent === undefined ? {} : { "User-Agent": o.userAgent }),
+    };
     try {
       const canonical = checkRelayUrl(o.url, o.allowPrivate);
       if (o.dialUrl === undefined) {
@@ -65,11 +100,13 @@ export const fetchRelayLimits = (o: RelayInfoOptions): Promise<LimitValues> =>
         res.on("end", () => {
           clearTimeout(total);
           if (res.statusCode !== 200) {
-            reject(new Error(`status ${res.statusCode}`));
+            const { statusCode = 0, headers } = res;
+            reject(new RelayInfoRefused(statusCode, retryAfterSeconds(headers["retry-after"])));
             return;
           }
           try {
-            resolve(parseNip11Limits(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
+            const doc: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            resolve({ limits: parseNip11Limits(doc), closed: closedOf(doc) });
           } catch {
             reject(new Error("invalid document"));
           }

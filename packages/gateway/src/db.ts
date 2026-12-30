@@ -701,6 +701,14 @@ export class Store {
       .run(subId, JSON.stringify(relays));
   }
 
+  /** Relays that have answered a question for a registration's posts or messages. */
+  answeredRelays(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn = 'anon'")
+      .all() as { relay: string }[];
+    return rows.map((r) => r.relay);
+  }
+
   allCheckpoints(): CheckpointRow[] {
     return this.db.prepare("SELECT * FROM checkpoints").all() as unknown as CheckpointRow[];
   }

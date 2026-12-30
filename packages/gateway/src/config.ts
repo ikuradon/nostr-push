@@ -8,8 +8,10 @@ import {
   normalizeRelayUrl,
   type PushOrigin,
 } from "@nostr-push/protocol";
+import { type BlockedRelays, blockedRelays, isBlocked } from "./relay/blocked.ts";
 import { checkDialUrl, checkRelayUrl, RelayRefused } from "./relay/connection.ts";
 import { LIMIT_FIELDS, LIMIT_RANGES, type LimitField, type LimitValues } from "./relay/planner.ts";
+import { VERSION } from "./version.ts";
 
 export type MayReadMode =
   | { type: "deny" }
@@ -94,6 +96,25 @@ export interface GatewayConfig {
    * default: most relays show closed messages to nobody who has not signed in.
    */
   externalDm: boolean;
+  /**
+   * `OPERATOR_CONTACT`, else `contact`: whom the operator of an outside relay can reach. It stands in
+   * the user agent and on the page at the origin; `watchExternal` needs it.
+   */
+  operatorContact: string | undefined;
+  /**
+   * Sent to every relay with `watchExternal`: who asks, and where to complain. Without it nothing is
+   * sent, as ever.
+   */
+  userAgent: string | undefined;
+  /** `BLOCKED_RELAYS`: never asked, whoever names them. */
+  blockedRelays: BlockedRelays;
+  /** Bounds at relays that did not ask for the gateway. */
+  guest: GuestBounds;
+  /**
+   * New subscriptions in an hour from one client (IPv4 address or IPv6 /64) and for one push origin;
+   * more get `429 rate`. 0 means no bound, the default without `watchExternal`.
+   */
+  createsPerHour: { perClient: number; perPushOrigin: number };
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -128,6 +149,35 @@ export interface Capacity {
   maxSubscriptions: number;
   maxPubkeys: number;
 }
+
+/** What an outside relay is spared, and what it can do to the gateway (GUIDE §1.14). */
+export interface GuestBounds {
+  /** Connections to one host, and to one network address. */
+  connectionsPerHost: number;
+  /** `MAX_NEW_RELAYS_PER_HOUR`: names tried in an hour that never answered before. */
+  newRelaysPerHour: number;
+  eventsPerSecond: number;
+  bytesPerSecond: number;
+  /** Bytes of one event. */
+  eventBytes: number;
+  /** A relay that brings more than that for so long is left (seconds). */
+  floodSeconds: number;
+}
+
+export const DEFAULT_GUEST: GuestBounds = {
+  connectionsPerHost: 5,
+  newRelaysPerHour: 20,
+  eventsPerSecond: 50,
+  bytesPerSecond: 1_000_000,
+  eventBytes: 256 * 1024,
+  floodSeconds: 60,
+};
+
+/** With `WATCH_EXTERNAL`, unless the operator says otherwise: a key costs nobody anything. */
+const OPEN_TO_STRANGERS = {
+  maxSubscriptions: 2000,
+  createsPerHour: { perClient: 10, perPushOrigin: 300 },
+};
 
 /** How REQs are merged and split per relay (`relay/planner.ts`). */
 export interface ReqPlanning {
@@ -237,6 +287,10 @@ const int = (v: string | undefined, fallback: number): number => {
   }
   return n;
 };
+
+/** A number the operator set; otherwise the default stays. */
+const given = <K extends string>(key: K, v: string | undefined): { [k in K]?: number } =>
+  v === undefined || v === "" ? {} : ({ [key]: int(v, 0) } as { [k in K]?: number });
 
 const flag = (name: string, v: string | undefined, fallback: boolean): boolean => {
   if (v === undefined || v === "") {
@@ -442,9 +496,32 @@ const refusedHost = (name: string): string => {
   return u.hostname.replace(/\.$/, "");
 };
 
+/** The contact as it can stand in a header, in brackets. */
+const contactOf = (contact: string | undefined): string | undefined => {
+  if (contact !== undefined && !/^[!-'*-~][ -'*-~]*$/.test(contact)) {
+    throw new Error("OPERATOR_CONTACT must be plain ASCII without brackets");
+  }
+  return contact;
+};
+
 export interface ConfigInput
-  extends Partial<Omit<GatewayConfig, "timing" | "limits" | "reqPlanning" | "capacity">> {
+  extends Partial<
+    Omit<
+      GatewayConfig,
+      | "timing"
+      | "limits"
+      | "reqPlanning"
+      | "capacity"
+      | "guest"
+      | "createsPerHour"
+      | "blockedRelays"
+      | "userAgent"
+    >
+  > {
   timing?: Partial<GatewayTiming>;
+  guest?: Partial<GuestBounds>;
+  createsPerHour?: Partial<GatewayConfig["createsPerHour"]>;
+  blockedRelays?: string[];
   capacity?: Partial<Capacity>;
   limits?: Partial<GatewayLimits>;
   reqPlanning?: Partial<Omit<ReqPlanning, "limits">> & { limits?: Record<string, unknown> };
@@ -495,6 +572,35 @@ export const makeConfig = (
   if (fallbackRelays.length > maxExternalRelays) {
     throw new Error("FALLBACK_RELAYS names more relays than MAX_EXTERNAL_RELAYS allows");
   }
+  const operatorContact = watchExternal ? contactOf(c.operatorContact || c.contact) : undefined;
+  if (watchExternal && operatorContact === undefined) {
+    throw new Error(
+      "WATCH_EXTERNAL=1 needs OPERATOR_CONTACT: whom the operator of a relay can write to",
+    );
+  }
+  if (watchExternal && !c.pushOrigins) {
+    throw new Error("WATCH_EXTERNAL=1 needs PUSH_ORIGINS (without it every origin is accepted)");
+  }
+  const blocked = blockedRelays(c.blockedRelays ?? []);
+  for (const url of [...attachedRelays, ...fallbackRelays]) {
+    if (isBlocked(url, blocked)) {
+      throw new Error(`BLOCKED_RELAYS names ${url}, which is an attached or a fallback relay`);
+    }
+  }
+  const guest = { ...DEFAULT_GUEST, ...c.guest };
+  const createsPerHour = {
+    ...(watchExternal ? OPEN_TO_STRANGERS.createsPerHour : { perClient: 0, perPushOrigin: 0 }),
+    ...c.createsPerHour,
+  };
+  for (const [name, v, least] of [
+    ["MAX_NEW_RELAYS_PER_HOUR", guest.newRelaysPerHour, 1],
+    ["MAX_CREATES_PER_CLIENT", createsPerHour.perClient, 0],
+    ["MAX_CREATES_PER_PUSH_ORIGIN", createsPerHour.perPushOrigin, 0],
+  ] as const) {
+    if (!Number.isSafeInteger(v) || v < least) {
+      throw new Error(`${name} must be an integer of ${least} or more`);
+    }
+  }
   const planning = reqPlanning(c.reqPlanning ?? {}, [...attachedRelays, ...fallbackRelays]);
   const limits = { ...DEFAULT_LIMITS, ...c.limits };
   if (limits.max_body_bytes < 524288) {
@@ -507,7 +613,11 @@ export const makeConfig = (
   if (!Number.isSafeInteger(limits.max_read_relays) || limits.max_read_relays < 1) {
     throw new Error("MAX_READ_RELAYS must be a positive integer");
   }
-  const capacity = { maxSubscriptions: 0, maxPubkeys: 0, ...c.capacity };
+  const capacity = {
+    maxSubscriptions: watchExternal ? OPEN_TO_STRANGERS.maxSubscriptions : 0,
+    maxPubkeys: 0,
+    ...c.capacity,
+  };
   const privateMutes = c.privateMutes ?? false;
   const metricsToken = c.metricsToken || null;
   if (metricsToken !== null && metricsToken.length < 16) {
@@ -573,6 +683,13 @@ export const makeConfig = (
     fallbackRelays,
     maxExternalRelays,
     externalDm: watchExternal && (c.externalDm ?? false),
+    operatorContact,
+    userAgent: watchExternal
+      ? `nostr-push-gateway/${VERSION} (+${origin}; ${operatorContact})`
+      : undefined,
+    blockedRelays: blocked,
+    guest,
+    createsPerHour,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -663,9 +780,16 @@ export const loadConfig = (
       max_read_relays: int(env.MAX_READ_RELAYS, DEFAULT_LIMITS.max_read_relays),
     },
     capacity: {
-      maxSubscriptions: int(env.MAX_SUBSCRIPTIONS_TOTAL, 0),
-      maxPubkeys: int(env.MAX_PUBKEYS_TOTAL, 0),
+      ...given("maxSubscriptions", env.MAX_SUBSCRIPTIONS_TOTAL),
+      ...given("maxPubkeys", env.MAX_PUBKEYS_TOTAL),
     },
+    createsPerHour: {
+      ...given("perClient", env.MAX_CREATES_PER_CLIENT),
+      ...given("perPushOrigin", env.MAX_CREATES_PER_PUSH_ORIGIN),
+    },
+    guest: { ...given("newRelaysPerHour", env.MAX_NEW_RELAYS_PER_HOUR) },
+    ...(env.OPERATOR_CONTACT ? { operatorContact: env.OPERATOR_CONTACT } : {}),
+    blockedRelays: list(env.BLOCKED_RELAYS),
     rateLimitPerMinute: int(env.RATE_LIMIT_PER_MINUTE, 600),
     dbPath: env.DB_PATH ?? "nostr-push.sqlite",
     mayRead,

@@ -122,8 +122,14 @@ export class TestRelay {
   nip11: Record<string, unknown> = { name: "test relay" };
   /** Answer NIP-11 requests only after this many ms (-1: never). */
   nip11DelayMs = 0;
-  /** NIP-11 requests received: `Host` header and request target. */
-  readonly nip11Requests: { host: string; path: string }[] = [];
+  /** NIP-11 requests received: `Host` header, request target and `User-Agent`. */
+  readonly nip11Requests: { host: string; path: string; agent: string | undefined }[] = [];
+  /** Answer upgrade requests with this HTTP status, and `Retry-After` if set. */
+  refuse: { status: number; retryAfter?: string } | undefined;
+  /** Close each connection at once with this code. */
+  closeWith: number | undefined;
+  /** `User-Agent` of every upgrade request, refused ones included. */
+  readonly agents: (string | undefined)[] = [];
   /** Open subscriptions allowed per socket (probes and lookups count); undefined: no limit. */
   maxSubs: number | undefined;
   /** How a REQ over `maxSubs` is refused: `CLOSED` with the text, or a `NOTICE` (strfry). */
@@ -152,7 +158,8 @@ export class TestRelay {
 
   async start(port = 0): Promise<void> {
     const server = createServer((req, res) => {
-      this.nip11Requests.push({ host: req.headers.host ?? "", path: req.url ?? "" });
+      const { host = "", "user-agent": agent } = req.headers;
+      this.nip11Requests.push({ host, path: req.url ?? "", agent });
       const answer = () => {
         if (req.headers.accept !== "application/nostr+json") {
           res.statusCode = 404;
@@ -174,10 +181,26 @@ export class TestRelay {
       }
     });
     this.#http = server;
-    this.#wss = new WebSocketServer({ server });
+    this.#wss = new WebSocketServer({
+      server,
+      verifyClient: ({ req }, done) => {
+        this.agents.push(req.headers["user-agent"]);
+        const { status, retryAfter } = this.refuse ?? {};
+        done(
+          status === undefined,
+          status,
+          "",
+          retryAfter === undefined ? {} : { "Retry-After": retryAfter },
+        );
+      },
+    });
     await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", () => resolve()));
     this.port = (server.address() as AddressInfo).port;
     this.#wss.on("connection", (ws, req) => {
+      if (this.closeWith !== undefined) {
+        ws.close(this.closeWith, "not you");
+        return;
+      }
       this.hosts.push(req.headers.host ?? "");
       this.paths.push(req.url ?? "");
       this.#onConnection(ws);
@@ -249,6 +272,13 @@ export class TestRelay {
       authed: c.authed,
       subs: [...c.subs].map(([subId, filters]) => ({ subId, filters })),
     }));
+  }
+
+  /** Sends a `NOTICE` to everybody. */
+  notice(text: string): void {
+    for (const c of this.#clients) {
+      c.ws.send(JSON.stringify(["NOTICE", text]));
+    }
   }
 
   /** Sends a fresh AUTH challenge on every open connection (an earlier AUTH still stands). */
@@ -441,10 +471,10 @@ export class TestRelay {
   }
 
   /** Sends an event as it is to every open subscription but probes: a relay that lies. */
-  force(e: NostrEvent): void {
+  force(e: NostrEvent, to: (subId: string) => boolean = () => true): void {
     for (const c of this.#clients) {
       for (const subId of c.subs.keys()) {
-        if (!subId.startsWith("probe:")) {
+        if (!subId.startsWith("probe:") && to(subId)) {
           c.ws.send(JSON.stringify(["EVENT", subId, e]));
         }
       }

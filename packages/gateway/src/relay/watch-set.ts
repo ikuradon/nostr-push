@@ -2,14 +2,17 @@
  * The relays that are read, and for whom (GUIDE §1.14): the attached ones, always open, and with
  * `WATCH_EXTERNAL` one anonymous connection for each outside relay that a registration wants.
  * Those are opened for the first one who wants them and closed some time after the last, are
- * bounded in all, and begin in turns after a start.
+ * bounded in all, and begin in turns after a start. One that refuses or is silent is left alone for
+ * longer and longer (`patience.ts`), and names nobody has heard of come in a few at a time.
  */
 import type { FilterGroup, NostrEvent } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
 import type { Store, SubscriptionRow } from "../db.ts";
 import type { Logger } from "../log.ts";
+import type { Doors } from "./doors.ts";
+import { Patience } from "./patience.ts";
 import { type LeftOut, type Watched, type WatchedRelays, watchedRelays } from "./sources.ts";
-import { type GroupState, RelayWatcher, type WatcherDeps } from "./watcher.ts";
+import { type GroupState, type Outside, RelayWatcher, type WatcherDeps } from "./watcher.ts";
 
 /** Relays that catch up at once after a start. */
 const TURNS = 20;
@@ -17,7 +20,12 @@ const TURNS = 20;
 const TURN_SECONDS = 60;
 const TICK_MS = 250;
 
+const HOUR = 3600;
+/** Relays without a place whose refusals and failures are remembered. */
+const MAX_REMEMBERED = 5000;
+
 const NO_PLACE = "this server watches enough relays";
+const NEW_NAME = "this server tries only a few new relays an hour, and this one has to wait";
 
 /** An outside relay that somebody wants, or wanted lately. */
 interface Place {
@@ -25,6 +33,7 @@ interface Place {
   fallback: boolean;
   /** Registrations that want it, and what. */
   wanted: Map<string, readonly FilterGroup[]>;
+  patience: Patience;
   /** Those whose new list dropped it, and until when it is read for them at most. */
   leaving: Map<string, number>;
   /** Absent while it waits for a place or its turn. */
@@ -42,30 +51,60 @@ export interface RelayState extends Watched {
   states: Partial<Record<FilterGroup, GroupState>>;
 }
 
+export interface WatchSetDeps extends Omit<WatcherDeps, "onList"> {
+  doors: Doors;
+}
+
 export class WatchSet {
   /** In the order of the configuration. */
   readonly attached: RelayWatcher[];
-  readonly #d: Omit<WatcherDeps, "onList">;
+  readonly #d: WatchSetDeps;
   readonly #config: GatewayConfig;
   readonly #store: Store;
   readonly #logger: Logger;
   readonly #places = new Map<string, Place>();
   readonly #subs = new Map<string, { sub: SubscriptionRow; relays: WatchedRelays }>();
+  /** Also of relays that nobody wants now: they may be wanted again in a minute. */
+  readonly #patience = new Map<string, Patience>();
+  /** Outside relays that answered before the last start. */
+  #known = new Set<string>();
+  /** When names that never answered were tried for the first time, in the last hour. */
+  #strangers: number[] = [];
   #tick: NodeJS.Timeout | undefined;
   #running = false;
   /** Relays without a place when it was last logged. */
   #without = 0;
 
-  constructor(deps: Omit<WatcherDeps, "onList">) {
+  constructor(deps: WatchSetDeps) {
     this.#d = deps;
     this.#config = deps.config;
     this.#store = deps.store;
     this.#logger = deps.logger;
-    this.attached = deps.config.attachedRelays.map((url) => this.#make(url, "attached"));
+    this.attached = deps.config.attachedRelays.map((url) => this.#make(url));
+    if (deps.config.watchExternal) {
+      this.#known = new Set(deps.store.answeredRelays());
+    }
   }
 
-  #make(url: string, kind: "attached" | "fallback" | "named"): RelayWatcher {
-    return new RelayWatcher(url, { ...this.#d, onList: (id) => this.listChanged(id) }, kind);
+  #make(url: string, outside?: Outside): RelayWatcher {
+    return new RelayWatcher(url, { ...this.#d, onList: (id) => this.listChanged(id) }, outside);
+  }
+
+  #patienceWith(url: string): Patience {
+    let patience = this.#patience.get(url);
+    if (!patience) {
+      const known = this.#config.fallbackRelays.includes(url) || this.#known.has(url);
+      patience = new Patience(known, this.#d.now);
+      this.#patience.set(url, patience);
+      if (this.#patience.size > MAX_REMEMBERED) {
+        for (const [other, p] of this.#patience) {
+          if (!p.waits && !this.#places.has(other)) {
+            this.#patience.delete(other);
+          }
+        }
+      }
+    }
+    return patience;
   }
 
   /** The outside relays that are connected, or try to be. */
@@ -174,6 +213,7 @@ export class WatchSet {
       const p = this.#places.get(url) ?? {
         url,
         fallback: this.#config.fallbackRelays.includes(url),
+        patience: this.#patienceWith(url),
         wanted: new Map(),
         leaving: new Map(),
         watcher: undefined,
@@ -237,10 +277,19 @@ export class WatchSet {
           idle.push(p);
         }
       }
+      if (p.watcher && p.patience.rests && !p.watcher.anon.ready) {
+        // Tomorrow at the earliest: somebody else can have the place.
+        void p.watcher.stop();
+        p.watcher = undefined;
+        p.turn = undefined;
+      }
       if (!p.watcher) {
-        waiting.push(p);
+        if (!p.patience.waits) {
+          waiting.push(p);
+        }
         continue;
       }
+      p.watcher.look();
       open++;
       kept -= p.fallback ? 1 : 0;
       if (p.turn !== undefined && (p.watcher.settled || now - p.turn >= TURN_SECONDS)) {
@@ -252,7 +301,11 @@ export class WatchSet {
       (a, b) => Number(b.fallback) - Number(a.fallback) || b.wanted.size - a.wanted.size,
     );
     let without = 0;
+    this.#strangers = this.#strangers.filter((at) => now - at < HOUR);
     for (const p of waiting) {
+      if (this.#hasToWait(p.patience)) {
+        continue;
+      }
       if (!p.fallback && open + kept >= max) {
         const last = idle.pop();
         if (!last) {
@@ -294,8 +347,18 @@ export class WatchSet {
     return this.attached.find((w) => w.url === url) ?? this.#places.get(url)?.watcher;
   }
 
+  /** Whether it is a name nobody has heard of, and enough of those were tried lately. */
+  #hasToWait({ known, tried }: Patience): boolean {
+    return !known && !tried && this.#strangers.length >= this.#config.guest.newRelaysPerHour;
+  }
+
   #open(p: Place, now: number): void {
-    const w = this.#make(p.url, p.fallback ? "fallback" : "named");
+    const { fallback, patience } = p;
+    if (!patience.known && !patience.tried) {
+      this.#strangers.push(now);
+    }
+    patience.tried = true;
+    const w = this.#make(p.url, { fallback, patience, doors: this.#d.doors });
     p.watcher = w;
     p.turn = now;
     for (const [id, groups] of p.wanted) {
@@ -309,6 +372,10 @@ export class WatchSet {
 
   #close(p: Place): void {
     this.#places.delete(p.url);
+    if (p.patience.untroubled && p.patience.known) {
+      this.#patience.delete(p.url);
+      this.#known.add(p.url);
+    }
     void p.watcher?.stop();
   }
 
@@ -321,10 +388,9 @@ export class WatchSet {
     const out = [...watch].map(([url, w]): RelayState => {
       const attached = this.#config.attachedRelays.includes(url);
       const watcher = this.#watcher(url);
-      // Without a watcher: its turn will come, or it needs a place that somebody has to leave.
       const none =
-        !attached && this.#subs.has(sub.id) && !watcher && this.#full(url)
-          ? { state: "not-covered", message: NO_PLACE }
+        !attached && this.#subs.has(sub.id) && !watcher
+          ? this.#whyNot(url)
           : { state: "disconnected", message: null };
       const own = this.#subs.has(sub.id) ? watcher?.groupStates(sub) : undefined;
       return { url, attached, ...w, states: { ...state(w.groups, none), ...own } };
@@ -341,6 +407,17 @@ export class WatchSet {
     return out;
   }
 
+  /** Why nothing reads an outside relay: it is left alone, needs a place, or waits for its turn. */
+  #whyNot(url: string): GroupState {
+    const patience = this.#patience.get(url);
+    if (patience?.waits) {
+      return patience.state;
+    }
+    const message =
+      patience && this.#hasToWait(patience) ? NEW_NAME : this.#full(url) ? NO_PLACE : undefined;
+    return message ? { state: "not-covered", message } : { state: "disconnected", message: null };
+  }
+
   /** Whether an outside relay cannot be opened now, because there are enough. */
   #full(url: string): boolean {
     const { fallbackRelays, attachedRelays, maxExternalRelays } = this.#config;
@@ -353,14 +430,20 @@ export class WatchSet {
     return this.outside.length + kept.length >= maxExternalRelays;
   }
 
-  /** Outside relays by what they do, for the metrics. */
-  counts(): Record<"caught_up" | "catching_up" | "disconnected" | "waiting", number> {
-    const n = { caught_up: 0, catching_up: 0, disconnected: 0, waiting: 0 };
-    for (const p of this.#places.values()) {
-      const w = p.watcher;
-      n[
-        !w ? "waiting" : !w.anon.ready ? "disconnected" : w.settled ? "caught_up" : "catching_up"
-      ]++;
+  /** Outside relays by what they do, for the metrics and the health answer. */
+  counts(): Record<
+    "caught_up" | "catching_up" | "disconnected" | "left_alone" | "waiting",
+    number
+  > {
+    const n = { caught_up: 0, catching_up: 0, disconnected: 0, left_alone: 0, waiting: 0 };
+    for (const { watcher: w, patience } of this.#places.values()) {
+      if (w?.anon.ready) {
+        n[w.settled ? "caught_up" : "catching_up"]++;
+      } else if (patience.waits && patience.state.state !== "disconnected") {
+        n.left_alone++;
+      } else {
+        n[w ? "disconnected" : "waiting"]++;
+      }
     }
     return n;
   }

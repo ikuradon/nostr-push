@@ -145,6 +145,18 @@ const errorOf = (body: string): { reason?: string; goneAt?: number } => {
   }
 };
 
+/**
+ * What is on its way on a connection may finish. One that is still being set up is given up at once:
+ * `close()` would wait for it, and it may never come about.
+ */
+const end = (session: http2.ClientHttp2Session): void => {
+  if (session.connecting) {
+    session.destroy(new Error("no connection to apns"));
+  } else if (!session.closed) {
+    session.close();
+  }
+};
+
 export class Http2ApnsClient implements ApnsSender {
   readonly #urls: Record<ApnsEnvironment, string>;
   readonly #tokens: Partial<Record<ApnsEnvironment, ApnsTokenProvider>>;
@@ -186,8 +198,8 @@ export class Http2ApnsClient implements ApnsSender {
     if (this.#sessions.get(name) === session) {
       this.#sessions.delete(name);
     }
-    if (!session.closed && !session.destroyed) {
-      session.close();
+    if (!session.destroyed) {
+      end(session);
     }
   }
 
@@ -250,7 +262,7 @@ export class Http2ApnsClient implements ApnsSender {
 
   close(): void {
     for (const s of this.#sessions.values()) {
-      s.close();
+      end(s);
     }
     this.#sessions.clear();
   }

@@ -329,3 +329,45 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     while there is no copy, or only one older than a day, is asked once a minute, as long as the
     `503` tells clients to wait, and not every five: nobody can register through it until it
     answers.
+
+## NIP-9A callbacks (`packages/gateway`)
+
+The draft was read again before this was written: PR #2194 still stands at `8034a82`.
+
+45. **What `refetch` allows.** It was consent to fetch an event that a callback left out. An event
+    from a callback counts as not public, because only the relay's own word would say otherwise and
+    NIP-9A has no word for it. Its push therefore carried neither `from` nor `preview`, for every
+    user of every such relay. `refetch: true` now also allows the question whether the public may
+    read the event: one anonymous question by id, at the relay that called. The relay learns nothing
+    new from it, it has just named the event itself, and the question names no user. It does not
+    need `watches_external`, which GUIDE §1.5 asked for before. "Data reaches a gateway in one hop"
+    stays as it was.
+46. **`max_nip9a_relays`.** New in `limits`, 10 by default, advertised only by a gateway that
+    accepts callbacks. More relays than that get `429 limit`, the code for a count in `limits` that
+    is reached: every relay is a registration with an address of its own. This is not what the
+    other arrays of a request answer (`400 too_many`), and the SDK reads `429 limit` on a create as
+    "delete a stale device"; a client that keeps to the advertised limit never sees it.
+    One relay named twice is `400 bad_request`: there is one address for each.
+47. **The address of a callback.** The gateway stores the SHA-256 of the secret, to find it, and a
+    random number of 32 bytes. The secret itself is an HMAC of that number, the subscription's id
+    and the relay under a key derived from `GATEWAY_SECRET_KEY`, so Settings can show it at any time
+    and a copy of the database gives none away. Encrypting a stored secret would have done the same
+    with one more thing that can fail to be read. A new gateway key gives every callback a new
+    address at the next start, as it clears private mutes (36): the old ones answer `404`, the
+    relays delete their registrations, and clients find the new address in Settings. Keeping the
+    old ones would leave addresses valid that the old key and a copy of the database give away.
+    `callbacks` has one entry for each of `relays.nip9a`, under the `url` as the client wrote it; the
+    same relay in another spelling keeps its address.
+48. **Callbacks turned off.** The NIP did not say what becomes of issued callbacks when a gateway
+    stops accepting them. It keeps them and answers `503`; with `404` every relay would delete the
+    registration, and each user would have to sign a new one. `unsupported` then names `nip9a` in
+    every Settings response of a subscription that has some, not only in the answer to the request
+    that asked for them. A gateway that never accepted callbacks answers as before, `404 not_found`
+    for the address as for any unknown path.
+49. **What a `POST` answers.** `200` for a body that is stored, and for one that is dropped for good:
+    another relay in `relay`, a subscription that is `gone` or not activated yet. `400` for what is
+    no NIP-9A body, `413` over 256 KiB, `429` over 60 a minute (after a burst of 120), `503` where
+    storing failed or 64 MiB wait already. Bodies are worked off in the order they came, for each
+    relay on its own, so that a slow one holds up nobody else's. One that a fault kept from being
+    judged is tried again each minute, and none is kept for longer than 50 minutes: after a long
+    outage an event is not told late but reported as a `gap`, because it was accepted.

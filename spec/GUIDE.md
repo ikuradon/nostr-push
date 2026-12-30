@@ -12,7 +12,7 @@ A subscription's watch set is the union of:
 
 - `attached`: the gateway's `attached_relays`, read through the relay read grant (section 2).
 - With `watches_external`: `nip65_read` (the user's `kind:10002` relays marked `read` or unmarked), `dm_relays` (`kind:10050`, DM filter only), `extra` (client-supplied, up to `max_extra_relays`) and `fallback` (`fallback_relays`).
-- With `accepts_nip9a`: `nip9a` relays, which push to callbacks. The gateway opens no REQ for these on the user's behalf.
+- With `accepts_nip9a`: `nip9a` relays, which push to callbacks. The gateway opens no REQ for these on the user's behalf but the question by event id that `refetch` allows (§1.5).
 
 Advice:
 
@@ -25,7 +25,7 @@ Advice:
 - Extension states the reference gateway may report: `connected` (connected, no accepted REQ yet), `subscribed` (REQ sent, waiting for `EOSE`), `rejected` (REQ refused for a reason other than auth). Clients treat them as not covered.
 - `readiness`: compute per group from the relay states of the enabled sources; a relay covered for one group says nothing about the other. Report `off` when all the group's categories are disabled, and never `ok` while a relay from the user's lists for that group is `not-covered` or a list it needs (for example `kind:10050` for `dm`) is missing. NIP-9A relays count only as `callback-verified`; the client narrows that to the groups in the accepted `kind:30390` revision.
 
-**Capability changes.** Store only sources the gateway offers. When an operator turns on `watches_external`, `fallback_relays` or `accepts_nip9a`, existing subscriptions keep their stored sources; start no external traffic for a subscription until its client PATCHes `relays` to opt in. When a capability is turned off, report the affected sources as `unsupported`.
+**Capability changes.** Store only sources the gateway offers. When an operator turns on `watches_external`, `fallback_relays` or `accepts_nip9a`, existing subscriptions keep their stored sources; start no external traffic for a subscription until its client PATCHes `relays` to opt in. When a capability is turned off, keep what is stored and report the affected sources as `unsupported`; a PATCH of `relays` made meanwhile keeps the stored NIP-9A relays it still names, adds none, and revokes those it leaves out.
 
 ### 1.2 Bootstrap of lists
 
@@ -99,11 +99,13 @@ A crash after a push service accepted a push but before the gateway recorded it 
 
 ### 1.5 NIP-9A ingest
 
-- Callback URL: one per subscription per relay, at least 128 bits of entropy; it alone identifies both. Form: `https://<gateway>/<path with the secret>`, no query, no fragment (`isCallbackUrl`, which also refuses userinfo as local policy).
-- Challenge: answer `GET ?challenge=` with `200` and the percent-decoded value exactly (RFC 3986 decoding: `+` stays `+`; no trailing newline), `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`. Read `challenge` from anywhere in the query; the first one wins. Mark the relay `callback-verified`.
+- Callback URL: one per subscription per relay, at least 128 bits of entropy; it alone identifies both. Form: `https://<gateway>/<path with the secret>`, no query, no fragment (`isCallbackUrl`, which also refuses userinfo as local policy). Whoever knows it can post to the user's phone in the relay's name, so a copy of the database must not give it away, and yet Settings must show it later: look it up by a hash, and derive the secret from the gateway's key and a random number of the row instead of storing it.
+- Order of a request: the address first (one read by its hash), so that a stranger costs a lookup and nothing else, then the size, then the rate, then the JSON. An unknown address answers `404` whatever else is wrong with the request, after the same lookup as a known one, and counts toward the limit per client (§1.9). A known one does not: a relay calls for all its users from one address on the network.
+- Challenge: answer `GET ?challenge=` with `200` and the percent-decoded value exactly (RFC 3986 decoding: `+` stays `+`; no trailing newline), `text/plain; charset=utf-8`, `X-Content-Type-Options: nosniff`. Read `challenge` from anywhere in the query; the first one wins. Mark the relay `callback-verified`. Set no limit to the number of challenges: relays ask again after a restart.
 - Challenge size is **local policy, not interop**: NIP-9A sets no bound, so a gateway should echo any challenge a relay can reasonably send. The reference helper `answerChallenge`, which the gateway's callback route uses from stage 2, echoes up to 4096 bytes (UTF-8, after decoding; `MAX_CHALLENGE_BYTES`) and answers `400` above that, to an absent or empty challenge, or to malformed percent-encoding. A refusal fails verification, so the relay rejects the subscription. Relays commonly send 16–32 random bytes as base64url or hex. `supports9a`, `answerChallenge`, `isCallbackUrl` and the vectors are in `@nostr-push/protocol` and its `fixtures`: `nip11Vectors`, `callbackVectors` and `challengeVectors` are portable interop vectors; `localChallengeVectors` encode this gateway's own policy (the bound, the answer to an empty challenge) and are not interop requirements.
-- `POST`: the NIP fixes what `200` acknowledges (accepted, no retry) and what `404` means (retired). The reference gateway answers `200` only after the body is durably stored, processes it asynchronously and deletes the stored body once processed. A `gone` subscription answers `200` without storing. Unknown or revoked callbacks answer `404`. Rate limit per callback URL. Ignore a body whose `relay` does not normalise to the callback's relay.
-- Missing `event`: refetch anonymously only from an attached relay, or with `watches_external` and `refetch: true` for that relay; never AUTH. Otherwise, or on failure, do not notify; report `callback-degraded`.
+- `POST`: the NIP fixes what `200` acknowledges (accepted, no retry) and what `404` means (retired). The reference gateway answers `200` only after the body is durably stored, processes it asynchronously and deletes the stored body once processed. What a restart finds stored is processed first. Stored bodies are events, private ones among them: keep none for an hour, and delete those of a relay or subscription together with its callback. A `gone` subscription answers `200` without storing, as does one that is not activated yet. Unknown or revoked callbacks answer `404`, always; the others answer `503` while the gateway does not accept callbacks. A body that cannot be stored (full disk, busy database, too many waiting) gets `503`, never `200`. Limits per callback URL: 256 KiB for a body (`413`), 60 a minute with a burst of 120 (`429` with `Retry-After`). Drop and count a body whose `relay` does not normalise to the callback's relay, and answer it with `200`: a retry would change nothing. The same goes for an event that comes twice.
+- One question by id: with `refetch: true` for that relay, or if it is an attached one, ask it once, anonymously, for the id of the event it called with. An answer shows that the public may read the event (§1.6: `from` and `preview`) and brings one the callback left out. Never AUTH; a relay that wants a sign-in has answered "not public". Wait at most 3 s and for nothing else: without an answer send the push without name and text. `watches_external` is not needed for it.
+- Missing `event` without that consent, or not found: do not notify; report `callback-degraded`.
 - Inline and refetched events pass identical checks: id equals the callback `id`, id is the correct hash, signature verifies, addressed to the subscription's pubkey. A failing event is dropped silently and counted as `callback-degraded`.
 - Then classification, preferences, mutes, zap validation, freshness and dedupe exactly as for watched events.
 - One hop: never register the gateway's own callback elsewhere, never forward events to another gateway. A relay-operated 9A sender (run by the relay operator, reporting only that relay's events) counts as part of the relay.
@@ -149,7 +151,7 @@ Coalesce before enqueueing. Past a burst limit (3 pushes in 60 s, to be tuned), 
 - Known push-service hosts: Apple, FCM, Mozilla, Microsoft (`*.notify.windows.com`), plus operator-configured bridges and UnifiedPush distributors. Advertise them in `push_origins`. Restricting endpoints to these (answer `422 endpoint` otherwise) removes activation and the aggregate cap; the pilot does this.
 - Activation for other hosts: `pending_activation`, one activation push per endpoint revision with a code of at least 64 bits bound to that revision, rate-limited resends on `/test`, `/activate` idempotent. Clients persist a code that arrives before the create response.
 - Aggregate egress cap per destination host for unactivated traffic to unknown hosts; operator-set or scaling caps for shared hosts; per-subscription caps everywhere; limit subscriptions per endpoint host per pubkey.
-- Rate limits per IP and per pubkey; caps on relays per user and in total; `/test` once a minute; `/suppress` a small multiple of `max_suppress_ids` per minute.
+- Rate limits per IP and per pubkey (per callback URL for the calls of relays, §1.5); caps on relays per user and in total; `/test` once a minute; `/suppress` a small multiple of `max_suppress_ids` per minute.
 - Bearer PUT within one `push_origins` wildcard entry (for example WNS) counts as same origin.
 - Bridge proofs (NIP Bridges): fetch the bridge's `nostr-push-bridge.json` under the endpoint rules, cache it for at most a day. On an unknown `pubkey` look again, but at most once in five minutes for each bridge: anybody can sign a proof with a key of their own. In between answer from the copy (`422`), or, if the last look failed, `503 bridge_unavailable` with the rest of the wait. Without a copy, do not repeat a failed fetch for as long as `Retry-After` tells the client to wait. Check the proof on create and on every endpoint replacement to a proof-required origin. If the document cannot be fetched (timeout, `5xx`, unparsable), answer `503 bridge_unavailable` with `Retry-After`, never `422`: a native app treats `422` as permanent. Re-encode `vapid_public_key` and `p256dh` canonically (decode, then unpadded base64url) before hashing; reject uppercase hex. A proof whose `expires_at` is more than 24 h ahead may be refused by operator policy.
 
@@ -159,7 +161,7 @@ Coalesce before enqueueing. Past a burst limit (3 pushes in 60 s, to be tuned), 
 - Tokens: store only a hash, compare in constant time, rotate only on request. A create for an existing endpoint issues a new token and invalidates the old one (`401 invalid_token`); answer `404` only for ids that do not exist.
 - Leases: 30 days in the pilot (7 to 30 generally). Send the expiring push 24 to 48 hours before expiry, only to active subscriptions. Delete at expiry; callbacks then answer `404`.
 - `max_body_bytes`: at least 512 KiB (the NIP's RECOMMENDED floor; the reference default). A client that gets `413` on create retries without `lists` and sends each list alone through bearer `POST /lists`.
-- Delete: cancel queued pushes and remove token hash, callbacks, seen ids and delivery history. Keep only the latest delivery time for List.
+- Delete: cancel queued pushes and remove token hash, callbacks and their stored bodies, seen ids and delivery history. Keep only the latest delivery time for List.
 
 ### 1.11 VAPID rotation
 
@@ -167,7 +169,7 @@ Avoid rotating. When needed: publish the new key, list the old one in `retiring_
 
 ### 1.12 Logging
 
-No event content, previews, payloads, decrypted private mutes, tokens or full endpoints. Pubkeys as salted hashes.
+No event content, previews, payloads, decrypted private mutes, tokens, callback URLs or full endpoints. Pubkeys as salted hashes. The secret of a callback stands in the path of its requests: cut paths before it in every log of requests, that of a reverse proxy in front of the gateway included.
 
 ### 1.13 REQ batching
 
@@ -279,7 +281,7 @@ Native apps cannot receive Web Push. A blind bridge accepts RFC 8030 requests an
 ## 6. Pilot stages and deferred features
 
 1. Attached relay with the read grant (patched strfry), web SDK, Service Worker, APNs bridge issuing `bridge_proof`, listed with `"proof": true` and enforcing VAPID-restricted handles. Endpoints restricted to `push_origins` (no activation, no aggregate cap). No VAPID rotation (field kept). One fixed storm cooldown.
-2. NIP-9A ingest and the client `kind:30390` flow, inline events only (`refetch` later). Callback states are required from this stage.
+2. NIP-9A ingest, with the one question by id that `refetch` allows, and the client `kind:30390` flow. Callback states are required from this stage.
 3. FCM bridge.
 
 Not yet assigned to a stage: `watches_external` (general and personal gateways), `extra` and `fallback`, and UnifiedPush (see NOTES).

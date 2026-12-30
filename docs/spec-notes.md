@@ -365,14 +365,23 @@ The draft was read again before this was written: PR #2194 still stands at `8034
     every Settings response of a subscription that has some, not only in the answer to the request
     that asked for them. A gateway that never accepted callbacks answers as before, `404 not_found`
     for the address as for any unknown path.
-49. **What a `POST` answers.** `200` for a body that is stored, and for one that is dropped for good:
-    another relay in `relay`, a subscription that is `gone` or not activated yet. `400` for what is
-    no NIP-9A body, `413` over 256 KiB, `429` over 60 a minute (after a burst of 120), `503` where
-    storing failed or 64 MiB wait already. Bodies are worked off in the order they came, for each
-    callback on its own, so that neither a slow relay nor an address that is flooded holds up
-    anybody else's. One that a fault kept from being
-    judged is tried again each minute, and none is kept for longer than 50 minutes: after a long
-    outage an event is not told late but reported as a `gap`, because it was accepted.
+49. **What a `POST` answers.** `200` for a body that is stored, and for one that is dropped for
+    good: another relay in `relay`, a subscription that is `gone`. `400` for what is no NIP-9A body,
+    `413` over 256 KiB, `429` over 60 a minute (after a burst of 120), `503` where storing failed or
+    1 MiB waits for the subscription already (each body counts 1 KiB more than its length). Bodies
+    are worked off in the order they came, for each callback on its own, so that neither a slow
+    relay nor an address that is flooded holds up anybody else's. There is no limit for all
+    subscriptions together: whoever registered with relays that never answer could use it up and
+    keep it so, and every other user's events would get `503`. What all of them can take is bounded
+    by how many there are (`MAX_SUBSCRIPTIONS_TOTAL`), and the lists each may store are larger. A
+    body without its event is stored as its id. One that a fault kept from being judged is tried
+    again each minute, and none is kept for longer than 50 minutes: after a long outage an event is
+    not told late but reported as a `gap`, because it was accepted. What comes for a subscription
+    that is not activated waits in the same way until it is. Dropping it lost events without a word
+    wherever `PUSH_ORIGINS` is not set, between a browser's change of the endpoint and the code that
+    comes back; `503` would have done for new calls, but not for a body accepted just before, and
+    relays may give up an address that answers with errors. An event whose relay the user takes away
+    while it is judged is not told.
 50. **The anonymous question.** One question by id at the relay that called, if the client allowed it
     with `refetch` or the relay is attached: at most 3 s and never an `AUTH`. Where the event came
     along, only if the push would say more for it: not about a direct message, a NIP-70 event or
@@ -433,6 +442,10 @@ The draft was read once more before this was written: PR #2194 still stands at `
 59. **An address that changed.** The gateway does not announce it (47). A relay that had fetched the
     challenge and is `callback-pending` again, or is missing in the diagnostics, tells it. The SDK
     then asks for a tap and uses a fresh `d`, because a `d` never goes with another callback.
+    A gateway that has callbacks turned off (48) leaves these relays out of the diagnostics too, and
+    a page that stayed open does not know of it. So a missing relay counts only after the metadata
+    was read again and still says `accepts_nip9a`; otherwise users would sign new registrations for
+    addresses that never changed, and the relays would call twice for each event.
 60. **What a relay says.** `OK false` comes with a text, and the likely one quotes the address that
     did not answer. The text is shown unless it holds eight characters in a row of the secret. What
     the app's own `publish` throws is not passed on at all: libraries put the event into it.

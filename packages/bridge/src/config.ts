@@ -1,14 +1,21 @@
 /** Bridge configuration from the environment (see `.env.example`). */
-import { readFileSync } from "node:fs";
+import { createPrivateKey, type KeyObject } from "node:crypto";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { getPublicKey, hexToBytes, isLowerHex } from "@nostr-push/protocol";
+import type { ApnsEnvironment } from "./store.ts";
+
+/** An APNs auth key (`.p8`). A `KeyObject` does not show the key when it is printed. */
+export interface ApnsKey {
+  keyId: string;
+  key: KeyObject;
+}
 
 export interface ApnsCredentials {
   teamId: string;
-  keyId: string;
-  /** PKCS#8 PEM of the APNs auth key (`.p8`). */
-  privateKeyPem: string;
   /** Bundle id, sent as `apns-topic`. */
   topic: string;
+  /** An environment without a key takes no registrations. */
+  keys: Partial<Record<ApnsEnvironment, ApnsKey>>;
 }
 
 export interface BridgeConfig {
@@ -66,6 +73,60 @@ export const makeConfig = (
   ...over,
 });
 
+/**
+ * Reads a key file, once at the start. A file that every user of the machine can read is
+ * refused; one for a group passes, because that is how Kubernetes hands secrets to a process
+ * without rights.
+ */
+const readKey = (setting: string, path: string): KeyObject => {
+  const fd = openSync(path, "r");
+  let pem: string;
+  try {
+    if ((fstatSync(fd).mode & 0o007) !== 0) {
+      throw new Error(`${setting}: every user of this machine can read the key file (chmod 600)`);
+    }
+    pem = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  let key: KeyObject | undefined;
+  try {
+    key = createPrivateKey(pem);
+  } catch {
+    // Below, without what the parser says about the file.
+  }
+  if (key?.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
+    throw new Error(`${setting}: not an APNs auth key (.p8)`);
+  }
+  return key;
+};
+
+/**
+ * Apple's newer keys work for the sandbox or for production, so each has its own settings;
+ * `APNS_KEY_ID` and `APNS_PRIVATE_KEY_PATH` are for one key that does both, and fill in for an
+ * environment without its own.
+ */
+const loadApns = (
+  env: NodeJS.ProcessEnv,
+  req: (k: string) => string,
+): ApnsCredentials | undefined => {
+  const load = (idSetting: string, pathSetting: string): ApnsKey | undefined =>
+    env[idSetting] || env[pathSetting]
+      ? { keyId: req(idSetting), key: readKey(pathSetting, req(pathSetting)) }
+      : undefined;
+  const both = load("APNS_KEY_ID", "APNS_PRIVATE_KEY_PATH");
+  const production = load("APNS_PRODUCTION_KEY_ID", "APNS_PRODUCTION_KEY_PATH") ?? both;
+  const sandbox = load("APNS_SANDBOX_KEY_ID", "APNS_SANDBOX_KEY_PATH") ?? both;
+  if (!production && !sandbox) {
+    return undefined;
+  }
+  return {
+    teamId: req("APNS_TEAM_ID"),
+    topic: req("APNS_TOPIC"),
+    keys: { ...(production ? { production } : {}), ...(sandbox ? { sandbox } : {}) },
+  };
+};
+
 export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig => {
   const req = (k: string): string => {
     const v = env[k];
@@ -90,15 +151,6 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
       throw new Error("BRIDGE_PREVIOUS_PUBKEYS must be lowercase hex pubkeys");
     }
   }
-  const keyPath = env.APNS_PRIVATE_KEY_PATH;
-  const apns: ApnsCredentials | undefined = keyPath
-    ? {
-        teamId: req("APNS_TEAM_ID"),
-        keyId: req("APNS_KEY_ID"),
-        privateKeyPem: readFileSync(keyPath, "utf8"),
-        topic: req("APNS_TOPIC"),
-      }
-    : undefined;
   const proofTtlSeconds = int(env.PROOF_TTL_SECONDS, 600);
   if (proofTtlSeconds < 60 || proofTtlSeconds > 86400) {
     throw new Error("PROOF_TTL_SECONDS must be between 60 and 86400");
@@ -114,7 +166,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
     secretKey,
     previousPubkeys,
     appAuthToken: req("APP_AUTH_TOKEN"),
-    apns,
+    apns: loadApns(env, req),
     apnsUrls: {
       production: env.APNS_PRODUCTION_URL || DEFAULT_APNS_URLS.production,
       sandbox: env.APNS_SANDBOX_URL || DEFAULT_APNS_URLS.sandbox,

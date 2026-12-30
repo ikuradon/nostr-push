@@ -2,10 +2,10 @@
  * APNs provider API over HTTP/2 with token-based (ES256 JWT) authentication. The bridge talks
  * to it through the `ApnsSender` interface so tests can substitute a fake.
  */
-import { createPrivateKey, type KeyObject, sign } from "node:crypto";
+import { type KeyObject, sign } from "node:crypto";
 import http2 from "node:http2";
 import { base64urlEncode, utf8Encode } from "@nostr-push/protocol";
-import type { ApnsCredentials } from "./config.ts";
+import type { ApnsCredentials, ApnsKey } from "./config.ts";
 import type { ApnsEnvironment } from "./store.ts";
 
 export interface ApnsRequest {
@@ -22,6 +22,8 @@ export interface ApnsResponse {
   reason?: string;
   apnsId?: string;
   retryAfter?: number;
+  /** With `410`: when APNs last knew the token as no longer valid (unix seconds). */
+  goneAt?: number;
 }
 
 export interface ApnsSender {
@@ -29,37 +31,76 @@ export interface ApnsSender {
   close(): void;
 }
 
-/** Provider authentication token, refreshed every 50 minutes (APNs accepts 20–60). */
+/** APNs refuses a token older than an hour, and a new one within 20 minutes of the last. */
+const RENEW_AFTER_SECONDS = 3000;
+const RENEW_AT_MOST_EVERY_SECONDS = 1200;
+
+/** The provider token of one key: one for all pushes under it, on every connection. */
 export class ApnsTokenProvider {
-  readonly #creds: ApnsCredentials;
+  readonly #teamId: string;
+  readonly #keyId: string;
   readonly #key: KeyObject;
   readonly #now: () => number;
   #cached: { token: string; at: number } | undefined;
 
-  constructor(creds: ApnsCredentials, now: () => number = () => Math.floor(Date.now() / 1000)) {
-    this.#creds = creds;
-    this.#key = createPrivateKey(creds.privateKeyPem);
+  constructor(
+    teamId: string,
+    key: ApnsKey,
+    now: () => number = () => Math.floor(Date.now() / 1000),
+  ) {
+    this.#teamId = teamId;
+    this.#keyId = key.keyId;
+    this.#key = key.key;
     this.#now = now;
   }
 
   token(): string {
     const now = this.#now();
-    if (this.#cached && now - this.#cached.at < 3000) {
+    if (this.#cached && now - this.#cached.at < RENEW_AFTER_SECONDS) {
       return this.#cached.token;
     }
     const enc = (o: unknown) => base64urlEncode(utf8Encode(JSON.stringify(o)));
-    const input = `${enc({ alg: "ES256", kid: this.#creds.keyId })}.${enc({ iss: this.#creds.teamId, iat: now })}`;
+    const input = `${enc({ alg: "ES256", kid: this.#keyId })}.${enc({ iss: this.#teamId, iat: now })}`;
     const sig = sign("sha256", Buffer.from(input), { key: this.#key, dsaEncoding: "ieee-p1363" });
     const token = `${input}.${base64urlEncode(new Uint8Array(sig))}`;
     this.#cached = { token, at: now };
     return token;
   }
 
-  /** Forces a new token after APNs answers `ExpiredProviderToken`. */
-  invalidate(): void {
+  /**
+   * APNs called `token` expired: whether another one can be tried. A token that is still young
+   * means that this machine's clock is wrong; a new one for each push would only bring
+   * `TooManyProviderTokenUpdates` on top.
+   */
+  expired(token: string): boolean {
+    if (this.#cached?.token !== token) {
+      return true;
+    }
+    if (this.#now() - this.#cached.at < RENEW_AT_MOST_EVERY_SECONDS) {
+      return false;
+    }
     this.#cached = undefined;
+    return true;
   }
 }
+
+/** One provider for each environment that has a key; the same one where they share it. */
+export const tokenProviders = (
+  creds: ApnsCredentials | undefined,
+  now?: () => number,
+): Partial<Record<ApnsEnvironment, ApnsTokenProvider>> => {
+  if (!creds) {
+    return {};
+  }
+  const { sandbox, production } = creds.keys;
+  const provider = (key: ApnsKey) => new ApnsTokenProvider(creds.teamId, key, now);
+  const forProduction = production ? provider(production) : undefined;
+  const forSandbox = sandbox === production ? forProduction : sandbox && provider(sandbox);
+  return {
+    ...(forProduction ? { production: forProduction } : {}),
+    ...(forSandbox ? { sandbox: forSandbox } : {}),
+  };
+};
 
 const retryAfterOf = (v: unknown): number | undefined => {
   if (typeof v !== "string") {
@@ -73,15 +114,29 @@ const retryAfterOf = (v: unknown): number | undefined => {
   return Number.isNaN(d) ? undefined : Math.max(0, Math.ceil((d - Date.now()) / 1000));
 };
 
+/** `{"reason": "...", "timestamp": <milliseconds>}`; empty for a success. */
+const errorOf = (body: string): { reason?: string; goneAt?: number } => {
+  try {
+    const { reason, timestamp } = JSON.parse(body) as { reason?: unknown; timestamp?: unknown };
+    return {
+      // It goes into the log: a word as APNs lists them, nothing else.
+      ...(typeof reason === "string" && /^\w{1,64}$/.test(reason) ? { reason } : {}),
+      ...(typeof timestamp === "number" ? { goneAt: Math.floor(timestamp / 1000) } : {}),
+    };
+  } catch {
+    return {};
+  }
+};
+
 export class Http2ApnsClient implements ApnsSender {
-  readonly #urls: { production: string; sandbox: string };
-  readonly #tokens: ApnsTokenProvider;
+  readonly #urls: Record<ApnsEnvironment, string>;
+  readonly #tokens: Partial<Record<ApnsEnvironment, ApnsTokenProvider>>;
   readonly #timeoutMs: number;
   readonly #sessions = new Map<string, http2.ClientHttp2Session>();
 
   constructor(opts: {
-    urls: { production: string; sandbox: string };
-    tokens: ApnsTokenProvider;
+    urls: Record<ApnsEnvironment, string>;
+    tokens: Partial<Record<ApnsEnvironment, ApnsTokenProvider>>;
     timeoutMs?: number;
   }) {
     this.#urls = opts.urls;
@@ -89,51 +144,68 @@ export class Http2ApnsClient implements ApnsSender {
     this.#timeoutMs = opts.timeoutMs ?? 10000;
   }
 
-  #session(url: string): http2.ClientHttp2Session {
-    const cur = this.#sessions.get(url);
+  /**
+   * One connection for each environment, since APNs takes one key on each, and for each push
+   * type: APNs closes a connection with too many refusals, and anybody can cause those with
+   * invented device tokens. These go over the connection of the background pushes, so the
+   * alerts are not held up.
+   */
+  #session(environment: ApnsEnvironment, pushType: string): [string, http2.ClientHttp2Session] {
+    const name = `${environment} ${pushType}`;
+    const cur = this.#sessions.get(name);
     if (cur && !cur.closed && !cur.destroyed) {
-      return cur;
+      return [name, cur];
     }
-    const s = http2.connect(url);
-    s.on("error", () => this.#sessions.delete(url));
-    s.on("close", () => this.#sessions.delete(url));
-    s.on("goaway", () => this.#sessions.delete(url));
-    this.#sessions.set(url, s);
-    return s;
+    const s = http2.connect(this.#urls[environment]);
+    s.on("error", () => this.#drop(name, s));
+    s.on("close", () => this.#drop(name, s));
+    s.on("goaway", () => this.#drop(name, s));
+    this.#sessions.set(name, s);
+    return [name, s];
+  }
+
+  /** The next push opens a new connection; what is on its way on this one may still finish. */
+  #drop(name: string, session: http2.ClientHttp2Session): void {
+    if (this.#sessions.get(name) === session) {
+      this.#sessions.delete(name);
+    }
+    if (!session.closed && !session.destroyed) {
+      session.close();
+    }
   }
 
   async send(req: ApnsRequest): Promise<ApnsResponse> {
-    const res = await this.#once(req);
-    if (res.status === 403 && res.reason === "ExpiredProviderToken") {
-      this.#tokens.invalidate();
-      return this.#once(req);
+    const provider = this.#tokens[req.environment];
+    if (!provider) {
+      return { status: 403, reason: "MissingProviderToken" };
+    }
+    const token = provider.token();
+    const res = await this.#once(req, token);
+    if (res.status === 403 && res.reason === "ExpiredProviderToken" && provider.expired(token)) {
+      return this.#once(req, provider.token());
     }
     return res;
   }
 
-  #once(req: ApnsRequest): Promise<ApnsResponse> {
-    const url = this.#urls[req.environment];
+  #once(req: ApnsRequest, token: string): Promise<ApnsResponse> {
     return new Promise((resolve, reject) => {
-      let stream: http2.ClientHttp2Stream;
-      try {
-        stream = this.#session(url).request({
-          ":method": "POST",
-          ":path": `/3/device/${encodeURIComponent(req.deviceToken)}`,
-          authorization: `bearer ${this.#tokens.token()}`,
-          "content-type": "application/json",
-          ...req.headers,
-        });
-      } catch (e) {
-        reject(e);
-        return;
-      }
-      const timer = setTimeout(() => stream.close(http2.constants.NGHTTP2_CANCEL), this.#timeoutMs);
-      let status = 0;
-      let headers: http2.IncomingHttpHeaders = {};
+      const [name, session] = this.#session(req.environment, req.headers["apns-push-type"] ?? "");
+      const stream = session.request({
+        ":method": "POST",
+        ":path": `/3/device/${encodeURIComponent(req.deviceToken)}`,
+        authorization: `bearer ${token}`,
+        "content-type": "application/json",
+        ...req.headers,
+      });
+      const timer = setTimeout(() => {
+        // A connection that died without a word would swallow every push after this one, too.
+        this.#drop(name, session);
+        stream.close(http2.constants.NGHTTP2_CANCEL);
+      }, this.#timeoutMs);
+      let headers: http2.IncomingHttpHeaders | undefined;
       const chunks: Buffer[] = [];
       stream.on("response", (h) => {
         headers = h;
-        status = Number(h[":status"]);
       });
       stream.on("data", (c: Buffer) => chunks.push(c));
       stream.on("error", (e) => {
@@ -142,24 +214,15 @@ export class Http2ApnsClient implements ApnsSender {
       });
       stream.on("close", () => {
         clearTimeout(timer);
-        if (status === 0) {
+        if (!headers) {
           reject(new Error("apns stream closed without response"));
           return;
-        }
-        let reason: string | undefined;
-        if (chunks.length > 0) {
-          try {
-            reason = (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { reason?: string })
-              .reason;
-          } catch {
-            reason = undefined;
-          }
         }
         const apnsId = headers["apns-id"];
         const retryAfter = retryAfterOf(headers["retry-after"]);
         resolve({
-          status,
-          ...(reason ? { reason } : {}),
+          status: Number(headers[":status"]),
+          ...errorOf(Buffer.concat(chunks).toString("utf8")),
           ...(typeof apnsId === "string" ? { apnsId } : {}),
           ...(retryAfter !== undefined ? { retryAfter } : {}),
         });

@@ -9,16 +9,19 @@ import {
   type VapidKeys,
   vapidAuthorization,
 } from "@nostr-push/protocol/webpush";
-import type { ApnsRequest, ApnsResponse, ApnsSender } from "../src/apns.ts";
-import { Bridge } from "../src/bridge.ts";
-import { type BridgeConfig, makeConfig } from "../src/config.ts";
-import { createLogger } from "../src/log.ts";
-import { createBridgeServer, listen } from "../src/server.ts";
-import { HandleStore } from "../src/store.ts";
+import type { ApnsRequest, ApnsResponse, ApnsSender } from "../../src/apns.ts";
+import { Bridge } from "../../src/bridge.ts";
+import { type BridgeConfig, makeConfig } from "../../src/config.ts";
+import { createLogger } from "../../src/log.ts";
+import { createBridgeServer, listen } from "../../src/server.ts";
+import { HandleStore } from "../../src/store.ts";
+import { appleKey } from "./apple.ts";
 
 export const APP_TOKEN = "app-token-for-tests-only";
 export const NOW = 1764720000;
 export const DEVICE_TOKEN = "ab".repeat(32);
+export const APPLE = { teamId: "TEAMID0000", topic: "com.example.app" };
+export const KEY = appleKey("KEYID00000");
 
 /** Fake APNs: records requests and answers from a queue (default 200). */
 export class FakeApns implements ApnsSender {
@@ -66,12 +69,7 @@ export const setup = async (over: Partial<BridgeConfig> = {}, port = 0): Promise
   const config = makeConfig({
     secretKey: TEST_SECRET_KEYS.bridge,
     appAuthToken: APP_TOKEN,
-    apns: {
-      teamId: "TEAMID0000",
-      keyId: "KEYID00000",
-      privateKeyPem: "",
-      topic: "com.example.app",
-    },
+    apns: { ...APPLE, keys: { production: KEY, sandbox: KEY } },
     previousPubkeys: [getPublicKey(TEST_SECRET_KEYS.carol)],
     ...over,
   });

@@ -5,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FALLBACK_ALERT } from "../src/bridge.ts";
 import {
   APP_TOKEN,
+  APPLE,
   type Ctx,
   call,
   DEVICE_TOKEN,
   issue,
+  KEY,
   lastChallenge,
   NOW,
   newDevice,
@@ -16,7 +18,7 @@ import {
   setup,
   verify,
   wpOf,
-} from "./support.ts";
+} from "./support/bridge.ts";
 
 let ctx: Ctx;
 beforeEach(async () => {
@@ -56,6 +58,22 @@ describe("key document and issuance", () => {
       const r = await call(ctx, "POST", "/v1/handles", b, auth);
       expect(r).toMatchObject({ status: 400, body: { error: code } });
     }
+  });
+
+  it("refuses a handle for an environment it has no key for, and says so", async () => {
+    await ctx.close();
+    ctx = await setup({ apns: { ...APPLE, keys: { sandbox: KEY } } });
+    const auth = { authorization: `Bearer ${APP_TOKEN}` };
+    const body = { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey };
+    expect(await call(ctx, "POST", "/v1/handles", body, auth)).toMatchObject({
+      status: 400,
+      body: {
+        error: "environment_unavailable",
+        message: "this bridge has no APNs key for the production environment",
+      },
+    });
+    expect(ctx.apns.sent).toHaveLength(0);
+    await issue(ctx, { environment: "sandbox" });
   });
 
   it("issues an endpoint and a bridge_proof the gateway accepts", async () => {

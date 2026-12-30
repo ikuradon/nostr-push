@@ -27,9 +27,14 @@ export interface BridgeResult {
   body?: unknown;
 }
 
-const error = (status: number, code: string, headers?: Record<string, string>): BridgeResult => ({
+const error = (
+  status: number,
+  code: string,
+  headers?: Record<string, string>,
+  message?: string,
+): BridgeResult => ({
   status,
-  body: { error: code },
+  body: { error: code, ...(message ? { message } : {}) },
   ...(headers ? { headers } : {}),
 });
 
@@ -194,6 +199,10 @@ export class Bridge {
     }
     if (!isP256Point(b.vapid_public_key)) {
       return error(400, "vapid_public_key");
+    }
+    if (!this.#c.apns?.keys[environment as ApnsEnvironment]) {
+      const message = `this bridge has no APNs key for the ${environment} environment`;
+      return error(400, "environment_unavailable", undefined, message);
     }
     const secret = randomId(256);
     const row: HandleRow = {

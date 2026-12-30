@@ -9,7 +9,7 @@ import { utf8Encode } from "@nostr-push/protocol";
 import { encryptAes128gcm, vapidAuthorization } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { HandleStore, SCHEMA_VERSION } from "../src/store.ts";
-import { type Ctx, call, issue, newDevice, setup, verify } from "./support.ts";
+import { type Ctx, call, issue, newDevice, setup, verify } from "./support/bridge.ts";
 
 let ctx: Ctx;
 beforeEach(async () => {

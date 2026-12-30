@@ -10,7 +10,7 @@ import { base64urlEncode, getPublicKey, utf8Decode } from "@nostr-push/protocol"
 import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { decryptAes128gcm } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Ctx, call, DEVICE_TOKEN, newDevice, setup, verify, wpOf } from "./support.ts";
+import { type Ctx, call, DEVICE_TOKEN, newDevice, setup, verify, wpOf } from "./support/bridge.ts";
 
 const freePort = async (): Promise<number> => {
   const s = createServer();

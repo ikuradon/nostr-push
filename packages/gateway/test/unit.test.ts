@@ -745,6 +745,35 @@ describe("review round 2: sender fairness", () => {
     void sender.stop();
   });
 
+  it("leaves the gateway its time when a long queue takes long to look through", async () => {
+    const store = new Store(":memory:");
+    let looks = 0;
+    store.dueQueueFair = () => {
+      looks++;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+      return [];
+    };
+    const sender = new Sender({
+      store,
+      config,
+      logger: createLogger({ sink: () => {} }),
+      metrics: new Metrics(),
+      now: () => NOW,
+      onGone: () => {},
+      transport: async () => ({ status: 201 }),
+    });
+    const began = performance.now();
+    sender.start();
+    // One registration after the other, each of which queues a push.
+    for (let i = 0; i < 50; i++) {
+      sender.kick();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await sender.stop();
+    expect(looks).toBeGreaterThan(0);
+    expect(looks * 30).toBeLessThan((performance.now() - began) / 3);
+  });
+
   it("selects due rows round-robin across hosts, capped per host", () => {
     const store = new Store(":memory:");
     for (const [id, ep] of [

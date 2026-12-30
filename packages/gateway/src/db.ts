@@ -70,6 +70,9 @@ export interface QueueRow {
   created_at: number;
 }
 
+/** A push that is due, with the host it goes to; for a subscription that is no more, neither. */
+export type DueRow = QueueRow & { host: string; endpoint: string | null };
+
 /** What was wrong with a relay's last call (NIP-WP `callback-degraded`). */
 export type CallbackFault = "other_relay" | "no_event" | "invalid" | "not_addressed";
 
@@ -731,7 +734,8 @@ export class Store {
   /**
    * Due rows for the sender, fair across push hosts: at most `perHost` rows per host (in
    * due order), interleaved host by host, skipping rows in flight and hosts already at their
-   * cap. One host's backlog therefore never hides another host's due rows.
+   * cap. One host's backlog therefore never hides another host's due rows. `take` has the last
+   * word on each, so that what it leaves out does not use up `limit`.
    */
   dueQueueFair(
     now: number,
@@ -739,24 +743,32 @@ export class Store {
     perHost: number,
     exclude: number[],
     saturatedHosts: string[],
-  ): (QueueRow & { host: string })[] {
-    return this.db
+    take: (row: DueRow) => boolean = () => true,
+  ): DueRow[] {
+    const due: DueRow[] = [];
+    const offered = this.db
       .prepare(
         `WITH due AS (
-           SELECT q.*, COALESCE(s.push_host, '') AS host
+           SELECT q.*, COALESCE(s.push_host, '') AS host, s.endpoint AS endpoint
            FROM queue q LEFT JOIN subscriptions s ON s.id = q.sub_id
            WHERE q.next_at <= ? AND q.id NOT IN (SELECT value FROM json_each(?))
          ), ranked AS (
            SELECT *, ROW_NUMBER() OVER (PARTITION BY host ORDER BY next_at, id) AS rn FROM due
            WHERE host NOT IN (SELECT value FROM json_each(?))
          )
-         SELECT * FROM ranked WHERE rn <= ? ORDER BY rn, next_at, id LIMIT ?`,
+         SELECT * FROM ranked WHERE rn <= ? ORDER BY rn, next_at, id`,
       )
-      .all(now, JSON.stringify(exclude), JSON.stringify(saturatedHosts), perHost, limit)
-      .map((r) => {
-        const { rn: _rn, ...row } = r as Record<string, unknown>;
-        return row as unknown as QueueRow & { host: string };
-      });
+      .iterate(now, JSON.stringify(exclude), JSON.stringify(saturatedHosts), perHost);
+    for (const { rn: _rn, ...rest } of offered) {
+      if (due.length >= limit) {
+        break;
+      }
+      const row = rest as unknown as DueRow;
+      if (take(row)) {
+        due.push(row);
+      }
+    }
+    return due;
   }
 
   updateQueue(id: number, fields: Partial<QueueRow>): void {

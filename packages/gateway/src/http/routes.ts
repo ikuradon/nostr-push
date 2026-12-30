@@ -49,7 +49,7 @@ import {
   verifyNip98,
   WELL_KNOWN_PATH,
 } from "@nostr-push/protocol";
-import { atHost, type BridgeVerifier, type OpenActivations } from "../bridge.ts";
+import { atHost, type BridgeVerifier, isUnlisted, type OpenActivations } from "../bridge.ts";
 import type { Callbacks } from "../callbacks.ts";
 import type { GatewayConfig } from "../config.ts";
 import type { CallbackRow, Store, SubscriptionRow } from "../db.ts";
@@ -213,7 +213,10 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
   };
 
-  /** Endpoint rules, push_origins and bridge proof. Returns whether activation is needed. */
+  /**
+   * Endpoint rules, push_origins and bridge proof. Returns whether activation is needed, and
+   * whether a proof was asked for and held.
+   */
   const checkEndpoint = async (
     client: string,
     endpoint: string,
@@ -259,12 +262,11 @@ export const buildRouter = (ctx: ApiContext): Router => {
     return { activation: !entry, proven };
   };
 
-  const isUnlistedBridge = (endpoint: string): boolean =>
-    config.pushOrigins !== undefined && !matchPushOrigin(endpoint, config.pushOrigins);
-
   /** Room for one more activation push to a bridge nobody listed; run before anything is stored. */
   const admitActivation = (endpoint: string): void => {
-    const wait = isUnlistedBridge(endpoint) ? ctx.activations.open(endpoint, ctx.now()) : 0;
+    const wait = isUnlisted(endpoint, config.pushOrigins)
+      ? ctx.activations.open(endpoint, ctx.now())
+      : 0;
     if (wait > 0) {
       ctx.logger.warn("too many activations are open", { host: endpointHost(endpoint) });
       throw new ApiError(429, "rate", "too many activations are open at this bridge", {}, wait);
@@ -525,7 +527,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       sub: sub.id,
       user: ctx.logger.user(pubkey),
       // For `REFUSED_HOSTS`: a bridge the operator did not name.
-      ...(isUnlistedBridge(sub.endpoint) ? { host: endpointHost(sub.endpoint) } : {}),
+      ...(isUnlisted(sub.endpoint, config.pushOrigins) ? { host: endpointHost(sub.endpoint) } : {}),
     });
     if (activation && sub.activation_code) {
       ctx.enqueueControl(sub, activationPayload(sub.pubkey, sub.id, sub.activation_code));

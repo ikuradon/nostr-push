@@ -316,6 +316,44 @@ describe("a bridge nobody listed", () => {
     expect(open.open(at("one"), 4600)).toBe(0);
   });
 
+  it("cannot hold up a browser's push, whatever number of hosts somebody brings", async () => {
+    const waiting: (() => void)[] = [];
+    const sent: string[] = [];
+    await start(
+      { limits: { max_subscriptions_per_pubkey: 100 } },
+      {
+        bridgeKeys: async () => ({ pubkeys: [TEST_PUBKEYS.bridge] }),
+        transport: async (endpoint) => {
+          sent.push(endpoint);
+          if (!endpoint.startsWith(h.push.origin)) {
+            // Its host takes the push and never gets to the end of its answer.
+            await new Promise<void>((done) => waiting.push(done));
+          }
+          return { status: 201 };
+        },
+      },
+    );
+    for (let i = 0; i < 40; i++) {
+      const body = await registration(`https://b${i % 10}.example.org`);
+      expect(await create(body)).toEqual([201, "pending_activation"]);
+    }
+    const browser = await h.push.device("browser");
+    const { id, token } = await h.subscribe(bob, browser);
+    await h.bearer(token, "POST", `/subscriptions/${id}/test`);
+    try {
+      await waitFor(() => sent.includes(browser.endpoint), 3000, "the browser's push");
+      expect(waiting).toHaveLength(8);
+    } finally {
+      // The others are not forgotten: they come when a place is free.
+      await waitFor(() => {
+        for (const done of waiting.splice(0)) {
+          done();
+        }
+        return sent.length === 41;
+      });
+    }
+  });
+
   it.each([
     ["on", true],
     ["off again", false],

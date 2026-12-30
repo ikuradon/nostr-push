@@ -13,6 +13,8 @@ import {
   type BridgeKeyDocument,
   type BridgeProof,
   bridgeKeyDocumentSchema,
+  matchPushOrigin,
+  type PushOrigin,
   validate,
   verifyBridgeProof,
 } from "@nostr-push/protocol";
@@ -193,6 +195,13 @@ export const atHost = (endpoint: string, hosts: readonly string[]): boolean => {
   const host = hostOf(endpoint);
   return hosts.some((h) => host === h || host.endsWith(`.${h}`));
 };
+
+/**
+ * Whether `PUSH_ORIGINS` leaves the endpoint's origin out: since `ACCEPT_BRIDGES` anybody can bring
+ * as many of these as they like. Without `PUSH_ORIGINS` no origin is known from any other.
+ */
+export const isUnlisted = (endpoint: string, pushOrigins: PushOrigin[] | undefined): boolean =>
+  pushOrigins !== undefined && !matchPushOrigin(endpoint, pushOrigins);
 
 const HOUR = 3600;
 /** One phone with a few accounts. More would let a single one use up the room of its bridge. */

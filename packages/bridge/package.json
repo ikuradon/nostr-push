@@ -22,7 +22,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/main.js",
-    "dev": "node --conditions=@nostr-push/source src/main.ts"
+    "dev": "node --conditions=@nostr-push/source src/main.ts",
+    "apple": "node --conditions=@nostr-push/source test/commands/apple.ts"
   },
   "dependencies": {
     "@nostr-push/protocol": "workspace:*"

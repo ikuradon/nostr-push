@@ -33,6 +33,26 @@ docker run -d --env-file bridge.env -v nostr-push-bridge:/data -v ./keys:/keys:r
   log says so once). The path of a request holds the handle, and the client address is the phone's:
   turn the proxy's access log off for the bridge.
 
+## Trying it without a key of Apple's
+
+```sh
+pnpm --filter @nostr-push/bridge apple
+```
+
+starts a made-up Apple on your machine (`--port`, 8082 by default; `--topic` for the app's bundle id).
+It makes a throwaway key and prints the settings a bridge needs to push there instead of to Apple:
+put them into `.env`, with `BRIDGE_ORIGIN=http://127.0.0.1:8081` and a `BRIDGE_SECRET_KEY`
+(`openssl rand -hex 32`), and start the bridge.
+
+It speaks APNs' provider API over HTTP/2 without TLS. It refuses what Apple refuses (the provider
+token, the topic, the headers, a payload over 4096 bytes), and shows each push as a line of JSON: the
+code for `verify` stands in `np_challenge`. Type an answer to get it for the next push, for example
+`410 Unregistered`, `429 TooManyRequests 40`, `silence`, or `cut` for a connection that ends in the
+middle.
+
+No phone gets anything this way. `xcrun simctl push` can show such a payload in a simulator, but only
+the words for when the extension does not run: the simulator starts no extensions.
+
 ## What protects it
 
 Anybody can ask for a handle. There is no password in the app, because every copy would carry it

@@ -29,6 +29,28 @@ export interface Received {
   answered: AppleAnswer;
 }
 
+/**
+ * An answer as one types it: `silence`, `cut`, or a status with Apple's reason and a number: the
+ * `Retry-After`, or with `410` the time, which is now unless it is given.
+ */
+export const parseAnswer = (line: string): AppleAnswer | undefined => {
+  const word = line.trim();
+  if (word === "silence" || word === "cut") {
+    return word;
+  }
+  const m = /^([2-5]\d\d)(?:\s+([A-Za-z]+))?(?:\s+(\d+))?$/.exec(word);
+  if (!m) {
+    return undefined;
+  }
+  const [status, reason, number] = [Number(m[1]), m[2], m[3] && Number(m[3])];
+  return {
+    status,
+    ...(reason ? { reason } : {}),
+    ...(status === 410 ? { timestamp: number || Date.now() } : {}),
+    ...(status !== 410 && number ? { retryAfter: number } : {}),
+  };
+};
+
 /** A throwaway key as Apple gives them out, and what Apple keeps of it. */
 export const appleKey = (keyId: string): ApnsKey & { publicKey: KeyObject } => {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -47,6 +69,7 @@ export class MadeUpApple {
   readonly #topic: string;
   readonly #keys: Map<string, KeyObject>;
   readonly #now: () => number;
+  readonly #onPush: ((push: Received) => void) | undefined;
   readonly #sessions = new Set<http2.ServerHttp2Session>();
   #server: http2.Http2Server | undefined;
   url = "";
@@ -56,11 +79,13 @@ export class MadeUpApple {
     topic: string;
     keys: { keyId: string; publicKey: KeyObject }[];
     now?: () => number;
+    onPush?: (push: Received) => void;
   }) {
     this.#teamId = opts.teamId;
     this.#topic = opts.topic;
     this.#keys = new Map(opts.keys.map((k) => [k.keyId, k.publicKey]));
     this.#now = opts.now ?? (() => Math.floor(Date.now() / 1000));
+    this.#onPush = opts.onPush;
   }
 
   /** The pushes of one type that reached the phone. */
@@ -101,12 +126,14 @@ export class MadeUpApple {
 
   #push(stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders, body: Buffer): void {
     const answer = this.#refusal(headers, body) ?? this.answers.shift() ?? { status: 200 };
-    this.received.push({
+    const push = {
       deviceToken: /^\/3\/device\/([^/]*)$/.exec(headers[":path"] ?? "")?.[1] ?? "",
       headers,
       payload: body.toString("utf8"),
       answered: answer,
-    });
+    };
+    this.received.push(push);
+    this.#onPush?.(push);
     if (answer === "silence") {
       return;
     }

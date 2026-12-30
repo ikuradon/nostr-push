@@ -629,12 +629,15 @@ export class FakeGateway {
           readiness: { public: "ok", dm: "off" },
           missing_lists: [],
           gap: null,
-          relays: [...(sub.callbacks ?? [])].map(([url, { state, message }]) => ({
-            url,
-            sources: ["nip9a"],
-            state: { callback: state },
-            message,
-          })),
+          // While it takes no calls it says nothing of them, and keeps the addresses.
+          relays: [...((this.meta.accepts_nip9a && sub.callbacks) || [])].map(
+            ([url, { state, message }]) => ({
+              url,
+              sources: ["nip9a"],
+              state: { callback: state },
+              message,
+            }),
+          ),
         });
       default:
         return this.#json(404, { error: "not_found" });

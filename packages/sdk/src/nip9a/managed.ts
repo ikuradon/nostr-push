@@ -317,8 +317,7 @@ export class Nip9aManager {
     try {
       await this.#look(here, false);
       if (registrationsAt(await this.#load(here.account), here).length > 0) {
-        await this.#diagnose(here);
-        if (await this.#resend(here)) {
+        if ((await this.#diagnose(here)) && (await this.#resend(here))) {
           await this.#diagnose(here);
         }
       }
@@ -356,13 +355,26 @@ export class Nip9aManager {
     return { ...record, look };
   }
 
-  /** Asks the gateway (with the token) whether the relays fetched the challenge. */
-  async #diagnose(here: Here): Promise<void> {
+  /**
+   * Asks the gateway (with the token) whether the relays fetched the challenge. False: it takes no
+   * calls now.
+   */
+  async #diagnose(here: Here): Promise<boolean> {
     const before = registrationsAt(await this.#load(here.account), here);
     const client = this.#m.client(neverSigner(here.account), here.gw, here.account);
     const { relays } = await client.diagnostics(here.sub);
+    const entryOf = (reg: Registration) =>
+      relays.find((r) => r.state.callback && sameRelay(r.url, reg.url));
+    if (!before.every(entryOf)) {
+      // It says nothing of relays while the operator has calls turned off, and keeps their
+      // addresses. This page may have read its metadata before that.
+      const gw = await this.#m.loadGateway(here.gw.origin);
+      if ("ok" in gw || !accepts(gw.meta)) {
+        return false;
+      }
+    }
     for (const reg of before) {
-      const entry = relays.find((r) => r.state.callback && sameRelay(r.url, reg.url));
+      const entry = entryOf(reg);
       const said = entry?.state.callback;
       const state =
         said === "callback-verified" ? "on" : said === "callback-degraded" ? "degraded" : "pending";
@@ -382,6 +394,7 @@ export class Nip9aManager {
         ),
       );
     }
+    return true;
   }
 
   /** Whether anything was due. */

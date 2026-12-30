@@ -569,6 +569,22 @@ describe("in the background", () => {
     expect(next.push.state.nip9a?.status).toBe("on");
   });
 
+  it("a server that takes no calls for a while: the page left open loses no address", async () => {
+    const t = await enabled({ [A]: calls() });
+    await t.push.connectRelays();
+    const before = t.push.state.nip9a;
+    t.gateway.meta.accepts_nip9a = false;
+    t.clock.advance(2 * 3_600_000);
+    t.document.dispatch("visibilitychange");
+    await rested(t);
+    expect(t.push.state.nip9a).toMatchObject({ status: "notOffered", signatures: 0 });
+    t.gateway.meta.accepts_nip9a = true;
+    t.clock.advance(2 * 3_600_000);
+    const next = await reopened(t, { options: { relays: [A] } });
+    expect(next.push.state.nip9a).toEqual(before);
+    expect(next.push.state.nip9a).toMatchObject({ status: "on", signatures: 0 });
+  });
+
   it("a relay whose last call was wrong covers nothing until it is right again", async () => {
     const t = await enabled({ [A]: calls() });
     await t.push.connectRelays();

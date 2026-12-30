@@ -2,6 +2,7 @@
 import type { FilterGroup, NostrEvent } from "@nostr-push/protocol";
 import type { NostrPush, NostrPushCoreOptions, PushState } from "../manager/types.ts";
 import type { Outcome } from "../outcome.ts";
+import type { Verifier } from "../verifier.ts";
 
 /** A relay's `OK`: its second value and its text. */
 export interface PublishAnswer {
@@ -137,3 +138,11 @@ export interface Nip9aPush extends Omit<NostrPush, "state" | "getSnapshot" | "su
    */
   disconnectRelays(): Promise<Outcome>;
 }
+
+/** What `nip9aSwitch` needs. */
+export type Nip9aSwitchOptions = Nip9aHooks & {
+  /** Checks what the signers return. */
+  verifier: Verifier;
+  /** Bound on one signer call (ms, default 120000). */
+  signTimeoutMs?: number;
+};

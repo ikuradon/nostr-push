@@ -421,14 +421,15 @@ The draft was read once more before this was written: PR #2194 still stands at `
 57. **How many signatures.** One for each relay, and two for the gateway when it has to give out an
     address: reading the settings and changing them are NIP-98 requests of their own. The SDK names
     the sum before the first and does not go beyond it: a `409 generation` ends the attempt instead
-    of reading again. A filter names the kinds of the enabled categories and no others, as the
-    NIP's table of who sees what says, so each change of them costs one signature for each relay.
+    of reading again, and a request refused with `401` is not signed once more. A filter names the
+    kinds of the enabled categories and no others, as the NIP's table of who sees what says, so
+    each change of them costs one signature for each relay.
     Reply and mention share their kinds except for one. Until the relay took the new revision, a
     group that gained a kind counts as pending there; one that lost a kind stays covered, because
     the gateway applies the stored preferences to all that comes.
-58. **`429 limit` in the SDK.** Point 46 stands. The SDK sends `relays.nip9a` only with a PATCH and
-    no more relays than `max_nip9a_relays` says (10 where a gateway that accepts callbacks names no
-    number). A create that answers `429 limit` still means too many devices.
+58. **`429 limit` in the SDK.** Point 46 stands. The SDK sends no more relays than
+    `max_nip9a_relays` says (10 where a gateway that accepts callbacks names no number), so that a
+    create that answers `429 limit` still means too many devices.
 59. **An address that changed.** The gateway does not announce it (47). A relay that had fetched the
     challenge and is `callback-pending` again, or is missing in the diagnostics, tells it. The SDK
     then asks for a tap and uses a fresh `d`, because a `d` never goes with another callback.

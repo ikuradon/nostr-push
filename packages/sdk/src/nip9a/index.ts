@@ -18,6 +18,7 @@ export type { FailOutcome, FailReason, Outcome, OutcomeAction } from "../outcome
 export { classifyError, safeSummary } from "../outcome.ts";
 export type { Verifier } from "../verifier.ts";
 export { NIP9A_STATEMENTS } from "./statements.ts";
+export { nip9aSwitch } from "./switch.ts";
 export type * from "./types.ts";
 
 /** The managed API around `m`, with `opts`' hooks. Internal: the testing kit uses it too. */

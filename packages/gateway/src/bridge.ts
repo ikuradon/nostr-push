@@ -2,7 +2,8 @@
  * Bridge proof checks (NIP-WP "Bridges", GUIDE §1.9): fetch the bridge key document under
  * the endpoint rules and keep a copy for at most a day. A `pubkey` the copy does not list makes
  * the gateway look again, but at most once in five minutes: anybody can sign a proof with a key
- * of their own, and the bridge must not get a request for each.
+ * of their own, and the bridge must not get a request for each. While there is no copy and the
+ * bridge cannot be reached, it looks once a minute.
  */
 import {
   BRIDGE_WELL_KNOWN_PATH,
@@ -40,7 +41,7 @@ export const httpKeyFetcher =
 const DAY = 86400;
 /** Between two looks for a key the copy does not list (seconds). */
 const LOOK_AGAIN = 300;
-/** `Retry-After` where there is no copy to answer from (seconds). */
+/** The same, and `Retry-After`, where there is no copy to answer from (seconds). */
 const RETRY = 60;
 
 interface Copy {
@@ -55,6 +56,8 @@ export class BridgeVerifier {
   readonly #copies = new Map<string, Copy>();
   /** Fetches on their way, shared by everybody who waits for the same bridge. */
   readonly #fetching = new Map<string, Promise<Copy>>();
+  /** When a bridge without a copy could not be reached. */
+  readonly #failed = new Map<string, number>();
   readonly #now: () => number;
 
   constructor(fetcher: KeyFetcher, now: () => number = () => Math.floor(Date.now() / 1000)) {
@@ -82,9 +85,17 @@ export class BridgeVerifier {
   async #keys(origin: string, pubkey: string): Promise<string[] | number> {
     const copy = this.#copies.get(origin);
     if (!copy || this.#now() - copy.at >= DAY) {
+      const failed = this.#failed.get(origin);
+      const rest = failed === undefined ? 0 : failed + RETRY - this.#now();
+      if (rest > 0) {
+        return rest;
+      }
       return this.#fetchOnce(origin).then(
         (c) => c.pubkeys,
-        () => RETRY,
+        () => {
+          this.#failed.set(origin, this.#now());
+          return RETRY;
+        },
       );
     }
     if (copy.pubkeys.includes(pubkey)) {

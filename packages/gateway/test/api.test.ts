@@ -420,9 +420,9 @@ describe("bridge proofs with a reachable key document", () => {
     const h2 = await createHarness();
     const bridgeOrigin = "https://bridge.example.org";
     // Behind, so that it can go on without leaving the 300 s of NIP-98.
-    let clock = Math.floor(Date.now() / 1000) - 200;
+    let clock = Math.floor(Date.now() / 1000) - 230;
     /** What the bridge publishes; `undefined`: it cannot be reached. */
-    let published: string[] | undefined = [BRIDGE_PROOF_VECTOR.bridgePubkey];
+    let published: string[] | undefined;
     let fetches = 0;
     await h2.start(
       { pushOrigins: [{ origin: bridgeOrigin, proof: true }] },
@@ -463,6 +463,16 @@ describe("bridge proofs with a reachable key document", () => {
     const listed = hexToBytes(BRIDGE_PROOF_VECTOR.bridgeSecretKey);
     const refused = [422, "bridge_proof", null];
     try {
+      // Away since the start: who is told to wait does not make the gateway knock again.
+      expect(await create(carol)).toEqual([503, "bridge_unavailable", "60"]);
+      clock += 20;
+      expect(await create(carol)).toEqual([503, "bridge_unavailable", "40"]);
+      expect(await create(listed)).toEqual([503, "bridge_unavailable", "40"]);
+      expect(fetches).toBe(1);
+      clock += 40;
+      fetches = 0;
+      published = [BRIDGE_PROOF_VECTOR.bridgePubkey];
+
       // The first look is fresh enough for an unknown key too.
       expect(await create(carol)).toEqual(refused);
       expect(fetches).toBe(1);

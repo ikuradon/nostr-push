@@ -325,4 +325,7 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     a bridge that signs with a new key before it has listed it for five minutes can get a `422`,
     which a native app takes for a refusal for good, so GUIDE §3 asks bridges to list keys ahead.
     Where the look failed, nobody knows whether the key is new: `503` with the rest of the five
-    minutes, while proofs with listed keys go on from the copy.
+    minutes, while proofs with listed keys go on from the copy. A bridge that cannot be reached
+    while there is no copy, or only one older than a day, is asked once a minute, as long as the
+    `503` tells clients to wait, and not every five: nobody can register through it until it
+    answers.

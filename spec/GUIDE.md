@@ -178,7 +178,7 @@ Avoid rotating. When needed: publish the new key, list the old one in `retiring_
 
 ### 1.12 Logging
 
-No event content, previews, payloads, decrypted private mutes, tokens, callback URLs or full endpoints. Pubkeys as salted hashes. The secret of a callback stands in the path of its requests: cut paths before it in every log of requests, that of a reverse proxy in front of the gateway included.
+No event content, previews, payloads, decrypted private mutes, tokens, callback URLs or full endpoints. Pubkeys as salted hashes. The secret of a callback stands in the path of its requests: cut paths before it in every log of requests, that of a reverse proxy in front of the gateway included. Neither a client's network address nor a relay together with somebody who uses it; relays that users name (§1.14) not at all, few people may use one.
 
 ### 1.13 REQ batching
 
@@ -213,6 +213,21 @@ Non-normative; how the reference gateway does `watches_external`. One instance r
 - **Messages** (`dm_relays`) are a choice of their own, off by default. Most relays serve gift wraps only to their recipient after a sign-in, and answer everybody else with nothing or not at all; a gateway that offers `dm` on such relays promises what it cannot keep. If on: only the relays of the user's `kind:10050`, `unverified` until a closed message really came, `auth-required` where the relay asks for a sign-in, never covered by silence. While it is off and no attached relay or callback can bring messages, `dm` is not advertised.
 - **Readiness.** A registration with outside relays is `ok` only with the lists they need: `kind:10002` for `nip65_read`, `kind:10050` for `dm_relays`, `kind:3` where a category uses `follows`. A missing `kind:10000` does not count: many people never made one.
 - **Health.** An outside relay never makes the gateway unhealthy: a restart would not bring it back.
+
+Manners. These relays were not asked by the gateway's operator, only by their own users, so:
+
+- **Say who asks.** Every WebSocket and NIP-11 request carries `User-Agent: <program>/<version> (+<origin>; <contact>)`. The page at the origin says what the gateway does, for whom, and how an operator can have their relay left out. Do not start this mode without a contact.
+- **Read NIP-11 before the first question.** `limitation.auth_required` or `payment_required`: open no connection, report `auth-required`, look again a day later.
+- **A refusal is heeded.** These are refusals: HTTP `403`, `429`, or any answer with `Retry-After`; the close codes `1008` and `1013`; `CLOSED` or `NOTICE` with `blocked`, `rate-limited` or `restricted` (but `auth-required:` is a refusal of its own, and "too many subscriptions" is a limit to plan with). Wait 30 seconds, twice as long each time, up to an hour, and as long as `Retry-After` says, up to a day; add up to a quarter by chance, never subtract. After ten refusals in a row ask once a day. A row ends once the relay has answered without a refusal for as long as the last wait was. While waiting ask nothing new. What the relay answers already may stay open; where nothing is, hang up.
+- **A relay that is away** is tried again after a second, then after twice as long each time, up to an hour, so it is never asked again later than after as long as it was away. After three days of silence once a day, and it is `not-covered` for its users.
+- **Left out**: relays whose operators do not want to be watched, by address or by host with all below it. Never asked, whoever names them.
+- **No more than five connections to one host or one network address**, whatever names lead there.
+
+What strangers can do with it is bounded, because a key costs them nothing:
+
+- **Registering**: 10 new registrations an hour for each client address (IPv6 by /64), and a bound for each push origin; a cap for all of them together (`503`, with `Retry-After`).
+- **Knocking at others' doors.** A relay address that a user names is `wss:` on a public address, checked again at each connection. At most 20 names an hour that never answered before, for all users together, the most wanted first; one that three times does not answer like a relay is left alone for a day.
+- **Floods.** Each relay may bring 50 events and 1 MB a second, and 256 KiB in one event. What answers an open question and verifies counts by its size only, or an outage could not be caught up with. What nobody asked for is dropped before its signature is looked at. Over the bound stop reading, which holds the relay back and loses nothing; a relay that stays over it for a minute is left, as after a refusal.
 
 ## 2. Relay operators
 

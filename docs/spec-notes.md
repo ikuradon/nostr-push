@@ -542,3 +542,20 @@ The draft was read once more before this was written: PR #2194 still stands at `
 80. **A new list of relays reads the old ones for up to a minute more.** The order of GUIDE §1.1 ("new
     relays before retiring old ones") wins over the NIP's "enabled sources" for that minute. When a
     source is turned off, it does not.
+81. **What a refusal is.** The words `blocked`, `rate-limited` and `restricted` are looked for anywhere in
+    a `NOTICE`, whose text is free, and in a `CLOSED` that is not `auth-required:`. HTTP `403` and `429`
+    count where the WebSocket is refused. For the NIP-11 document only `429` does, because a proxy
+    often serves nothing but WebSockets and says `403` to everything else.
+82. **Ten in a row.** A relay that takes most questions and refuses one now and then must not end at
+    one attempt a day, and one that accepts each connection only to close it must. So neither a connection nor an answer ends
+    the row by itself, but answers for as long as the last wait was (an hour at most).
+83. **`rejected` or `not-covered`.** A relay that refused is `rejected`, with its own words, as a refused question
+    always was in the reference gateway. Where the gateway decides (nothing came for three days, the address
+    never answered, a flood, five connections to that host, left out by the operator) it is `not-covered` with the gateway's words.
+84. **A name that never answered** is known by what is stored: a relay that ever covered somebody has a
+    checkpoint. Otherwise a restart while a good relay is away for a minute would leave it alone
+    for a day. The operator's fallback relays count as known.
+85. **A budget for live events.** 50 a second would turn each longer outage into a refusal of the gateway's
+    own: a relay with 3,000 users brings thousands of events when it is asked what was missed.
+    They were asked for, so they cost their size only. Everything else counts: events that are new,
+    unasked, forged or too long.

@@ -499,3 +499,46 @@ The draft was read once more before this was written: PR #2194 still stands at `
     off, or takes an entry away. So the subscription keeps that a proof held for its endpoint.
     The other way round, a browser's push service that is taken out of `PUSH_ORIGINS` does not
     become a bridge.
+
+## Outside relays (`watches_external`, GUIDE §1.14)
+
+72. **Asking on instead of halving.** GUIDE §1.13 halved a truncated answer at once. With 1,000 people in
+    a question and an outage of some hours that ends in single users, or in a `gap` where the relay's
+    subscription limit leaves no room to split, although the relay has every event. `until` at the
+    oldest one received gets them with one more REQ each, so that comes first, on attached relays as well. Five
+    answers of 500 on top of the first bring close to 3,000 events. A `gap` now covers only what was
+    not reached, and is told for a user who is alone in the question too: before, a single user's
+    answer at the cap counted as whole.
+73. **`max_read_relays`** is new in `limits`. "For each registration" is read as for each of its two
+    lists, `kind:10002` and `kind:10050`, because only one of them matters to a filter group. A user
+    with more read relays than that gets `degraded`, never `ok`: the NIP forbids `ok` while a
+    relay of the user's lists is `not-covered`. It is true, and it will not change; clients can
+    show the `message` of these relays.
+74. **A challenge is no refusal.** Many public relays send `AUTH` to every new connection and then
+    answer public questions all the same. By the NIP's table, a quiet user's public group
+    would be `auth-required` at each of them until somebody mentions the user. An `EOSE` is an
+    answer, so the table now says that a challenge alone does not count for `public`. For `dm` it does.
+75. **Wanted from when on.** The baseline of GUIDE §1.4 rule 1 begins with the first REQ. Between the
+    registration and that REQ lie a connection, a turn after a start, or days without a place. The
+    gateway keeps the time at which a registration came to want an outside relay (`anon-b` among
+    the checkpoints) and begins there. For messages, whose dates are blurred, nothing can be told from
+    before the first REQ: they are marked as seen, and a wait of more than an hour is a `gap`.
+76. **Lists and readiness.** The NIP wants "no list the group needs" missing, and says which only for
+    relays without outside sources. Read here: the relay list of an enabled source, and
+    `kind:3` where `follows` is used. A missing mute list does not count, because a client cannot
+    supply what its user never made, and the registration would be `degraded` for ever.
+77. **Relays of lists nobody asked for.** With any outside source on, the relays of a `kind:10002` or
+    `kind:10050` the gateway holds are listed as `not-covered` with empty `sources` if none of the
+    enabled sources reads them, because the NIP forbids `ok` then. Without outside sources they are
+    ignored, as before.
+78. **`dm_relays` while messages are off.** The metadata has no field for "outside relays, but no
+    messages there". A client sees that `dm` is missing in `preferences.categories`; where an
+    attached relay or a callback brings messages it is there all the same, and `dm_relays` is then
+    answered with `unsupported`, like any source that is not offered.
+79. **Who left stays in an open question for up to an hour.** The NIP forbids to open REQs about a user
+    outside the enabled sources, and a merged REQ that is open names many. Sending it anew at once
+    for each of them would let a thousand people's questions follow one person's change. So it is
+    sent anew once an hour at most, and what comes for them until then is dropped unread.
+80. **A new list of relays reads the old ones for up to a minute more.** The order of GUIDE §1.1 ("new
+    relays before retiring old ones") wins over the NIP's "enabled sources" for that minute. When a
+    source is turned off, it does not.

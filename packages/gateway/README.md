@@ -22,6 +22,8 @@ node --env-file=.env packages/gateway/dist/main.js
   storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
+  Schema 5 keeps the storm counters by class. An older gateway does not work on an upgraded
+  file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
   for mixed-ACL kinds) and one **anonymous** connection for public kinds. The privileged
@@ -56,8 +58,9 @@ node --env-file=.env packages/gateway/dist/main.js
   `max_payload_bytes`, RFC 8292 VAPID, TTL/Urgency per category, deadline-bounded retries,
   `404/410 → gone` only for the current endpoint revision, `413 →` one wake-only retry, `429`
   backoff per push host, never `gone` on `401/403` from a proof-required bridge, storm
-  coalescing into one counted wake-only push (the count is fixed in the queue row, so retries
-  and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
+  coalescing into one counted wake-only push for each of two classes, what somebody said and
+  what they tapped, so that reactions never hold back a reply (GUIDE §1.8; the count is fixed
+  in the queue row, so retries and restarts keep it). Up to 32 sends in flight, at most 4 per push host; due rows are
   picked host by host in SQL, so a slow host's backlog never hides another host's rows.
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught

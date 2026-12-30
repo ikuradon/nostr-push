@@ -18,7 +18,7 @@ import {
   tagValues,
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "./config.ts";
-import type { ConnRole, Store, SubscriptionRow } from "./db.ts";
+import type { ConnRole, Store, StormClass, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
 import type { PrivateMuteCache } from "./private-mutes.ts";
@@ -86,6 +86,10 @@ export const deliveryClass = (
       return { ttl: 3600, urgency: "low" };
   }
 };
+
+/** What a category counts as in a burst: a repost or a reaction is a tap (GUIDE §1.8). */
+const stormClass = (category: Category): StormClass =>
+  category === "repost" || category === "reaction" ? "tapped" : "said";
 
 export interface IntakeDeps {
   store: Store;
@@ -297,7 +301,8 @@ export class Intake {
     const { store, config } = this.#d;
     const now = ctx.receivedAt;
     const { burstLimit, burstWindowSeconds } = config.timing;
-    const cls = deliveryClass(category);
+    const delivery = deliveryClass(category);
+    const cls = stormClass(category);
     return store.tx(() => {
       // The lease, status and endpoint revision come from the live row, never from the
       // watcher's snapshot: a renew, re-create or endpoint replacement may have changed them.
@@ -313,17 +318,18 @@ export class Intake {
       if (role) {
         store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, now);
       }
-      const storm = store.getStorm(sub.id);
+      const storm = store.getStorm(sub.id, cls);
       const inWindow = storm !== undefined && now < storm.window_start + burstWindowSeconds;
       if (inWindow && storm.sent >= burstLimit) {
-        store.putStorm(sub.id, { ...storm, suppressed: storm.suppressed + 1 });
-        if (!store.hasCoalesced(sub.id)) {
+        store.putStorm(sub.id, cls, { ...storm, suppressed: storm.suppressed + 1 });
+        if (!store.hasCoalesced(sub.id, cls)) {
           store.enqueue({
             sub_id: sub.id,
             endpoint_rev: sub.endpoint_rev,
             payload: null,
             kind: "coalesced",
             category: null,
+            storm_class: cls,
             ttl: 86400,
             urgency: "normal",
             deadline: Math.min(storm.window_start + burstWindowSeconds + 86400, sub.expires_at),
@@ -335,6 +341,7 @@ export class Intake {
       }
       store.putStorm(
         sub.id,
+        cls,
         inWindow
           ? { ...storm, sent: storm.sent + 1 }
           : { window_start: now, sent: 1, suppressed: storm?.suppressed ?? 0 },
@@ -345,9 +352,9 @@ export class Intake {
         payload: JSON.stringify(payload),
         kind: "event",
         category,
-        ttl: cls.ttl,
-        urgency: cls.urgency,
-        deadline: Math.min(now + cls.ttl, sub.expires_at),
+        ttl: delivery.ttl,
+        urgency: delivery.urgency,
+        deadline: Math.min(now + delivery.ttl, sub.expires_at),
         next_at: now,
         created_at: now,
       });

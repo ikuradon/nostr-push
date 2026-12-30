@@ -126,7 +126,7 @@ If the payload is still too large after the preview cap, send wake-only. Measure
 
 ### 1.8 Storm coalescing
 
-Coalesce before enqueueing. Past a burst limit (3 pushes in 60 s, to be tuned), count further notifications instead of sending; at the end of the cooldown send one wake-only with `count`. Keep counts durable so a restart does not lose or repeat a summary. Start with one fixed cooldown; escalation (60 s, 5 min, 1 h) can follow if the pilot shows a need.
+Coalesce before enqueueing. Past a burst limit (3 pushes in 60 s, to be tuned), count further notifications instead of sending; at the end of the cooldown send one wake-only with `count`. Count in two classes, each with its own limit, cooldown and summary: what somebody said to the user (`dm`, `reply`, `mention`, `zap`) and what they tapped (`repost`, `reaction`). Counted together, three reactions within a minute swallow the reply after them; a full second class must never hold back the first. `count` is the number of notifications held back in the summary's own class. Keep counts durable so a restart does not lose or repeat a summary. Start with one fixed cooldown; escalation (60 s, 5 min, 1 h) can follow if the pilot shows a need.
 
 ### 1.9 Endpoints, activation and abuse
 

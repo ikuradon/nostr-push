@@ -257,3 +257,15 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     and keeps `generation`. This helps only clients that send `none` without checking metadata;
     an earlier managed SDK stops sending it once it is not advertised. A transition reading, not
     a wire value: clients never send it, and a gateway may drop it once no client does.
+
+## What notifies, and how it reads (`packages/gateway`, `packages/protocol`)
+
+38. **Two summaries in one minute.** The NIP allows one wake-only push "with `count` for a
+    coalesced burst" and does not say what a burst is. The gateway counts what somebody said
+    (`dm`, `reply`, `mention`, later `zap`) and what they tapped (`repost`, `reaction`) apart
+    (GUIDE §1.8), so two wakes can follow each other closely, each with the count of its own
+    class. The payload does not name the class: a client cannot add the two up, and a web client
+    that derives its tag as the NIP says (the push type in place of `id`) shows the later one in
+    place of the earlier, as it did for two bursts in a row. Schema 5 keeps the counters by
+    class; a counter written before is kept as one of taps, so its summary still comes with its
+    count.

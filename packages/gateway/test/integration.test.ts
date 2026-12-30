@@ -255,6 +255,51 @@ describe("integration", () => {
     expect(ps.find((p) => p.wake)).toEqual({ v: 1, to: A, sub: sub.id, wake: true, count: 3 });
   });
 
+  it("reactions never hold back a reply: two classes, each with its own summary", async () => {
+    let clock = unixNow();
+    await h.start({ timing: { burstLimit: 3, burstWindowSeconds: 60 } }, { now: () => clock });
+    const dev = await h.push.device("alice");
+    const sub = await h.subscribe(alice, dev);
+    await h.ready();
+    const got = (key: string) => h.push.for("alice").filter((p) => p[key] !== undefined);
+
+    const mine = note(alice, [], "my note");
+    for (let i = 0; i < 5; i++) {
+      const tags = [
+        ["e", mine.id],
+        ["p", A],
+      ];
+      h.relay.publish(note(bob, tags, `+${i}`, clock, i === 0 ? 6 : 7));
+    }
+    await waitFor(() => got("id").length === 3, 8000, "three taps");
+    const replyTags = [
+      ["e", mine.id, "", "root", A],
+      ["p", A],
+    ];
+    const replies = Array.from({ length: 6 }, (_, i) => note(bob, replyTags, `reply ${i}`, clock));
+    for (const e of replies) {
+      h.relay.publish(e);
+    }
+    await waitFor(() => got("id").length === 6, 8000, "three replies next to the full taps");
+    expect(
+      got("id")
+        .slice(3)
+        .map((p) => p.id),
+    ).toEqual(replies.slice(0, 3).map((e) => e.id));
+    expect(got("wake")).toEqual([]);
+
+    clock += 61;
+    await waitFor(() => got("wake").length === 2, 8000, "one summary for each class");
+    expect(got("wake").sort((a, b) => Number(a.count) - Number(b.count))).toEqual([
+      { v: 1, to: A, sub: sub.id, wake: true, count: 2 },
+      { v: 1, to: A, sub: sub.id, wake: true, count: 3 },
+    ]);
+    // Told: nothing is counted twice afterwards.
+    clock += 61;
+    await sleep(100);
+    expect(got("wake")).toHaveLength(2);
+  });
+
   it("leases: one expiring push before expiry, deletion at expiry", async () => {
     let clock = unixNow();
     await h.start({}, { now: () => clock });

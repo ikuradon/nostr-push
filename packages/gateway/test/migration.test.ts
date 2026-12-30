@@ -225,6 +225,33 @@ describe("schema migrations", () => {
     store.close();
   });
 
+  it("schema 4 storm counters keep their count and hold back no reply", () => {
+    // A burst counted by the older gateway, its summary still queued.
+    const v4 = new Store(path);
+    const table = (name: string) =>
+      PREVIOUS_SCHEMA.match(new RegExp(`CREATE TABLE IF NOT EXISTS ${name} \\([^;]+;`))?.[0] ?? "";
+    v4.db.exec(`DROP TABLE storm; DROP TABLE queue; ${table("storm")} ${table("queue")}
+      INSERT INTO storm VALUES ('s1', 1000, 3, 7);
+      INSERT INTO queue (sub_id, endpoint_rev, payload, kind, category, ttl, urgency, deadline,
+        next_at, created_at)
+        VALUES ('s1', 1, NULL, 'coalesced', NULL, 86400, 'normal', 87460, 1060, 1010),
+          ('s1', 1, '{"id":"x"}', 'event', 'reply', 86400, 'high', 87400, 1000, 1000);
+      PRAGMA user_version = 4`);
+    v4.close();
+
+    const store = new Store(path);
+    expect(store.getStorm("s1", "said")).toBeUndefined();
+    expect(store.getStorm("s1", "tapped")).toEqual({ window_start: 1000, sent: 3, suppressed: 7 });
+    const [event, wake] = store.dueQueue(2000, 10, []);
+    expect(event).toMatchObject({ kind: "event", payload: '{"id":"x"}', storm_class: null });
+    expect(store.buildCoalesced(wake?.id ?? 0, "s1", (n) => `${n} held back`)).toBe("7 held back");
+    store.close();
+    // Opening again is a no-op.
+    const again = new Store(path);
+    expect(again.queueDepth()).toBe(2);
+    again.close();
+  });
+
   it("fills push_host for subscriptions written before it existed", () => {
     const old = new DatabaseSync(path);
     old.exec(PREVIOUS_SCHEMA);

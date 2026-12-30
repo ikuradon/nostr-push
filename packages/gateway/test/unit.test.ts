@@ -574,6 +574,7 @@ describe("review round 1: sender", () => {
           : null,
       kind,
       category: kind === "event" ? "reply" : null,
+      ...(kind === "coalesced" ? { storm_class: "said" as const } : {}),
       ttl: 86400,
       urgency: "normal",
       deadline: NOW + 86400,
@@ -585,7 +586,7 @@ describe("review round 1: sender", () => {
     const store = new Store(":memory:");
     const sub = subRow();
     store.insertSubscription(sub);
-    store.putStorm(sub.id, { window_start: NOW - 30, sent: 10, suppressed: 3 });
+    store.putStorm(sub.id, "said", { window_start: NOW - 30, sent: 10, suppressed: 3 });
     enqueue(store, sub, "coalesced");
     const statuses = [500, 201];
     const { sender, clock } = deps(store, async () => ({ status: statuses.shift() ?? 201 }));
@@ -594,10 +595,10 @@ describe("review round 1: sender", () => {
     await sender.stop();
     const row = store.dueQueue(NOW + 86400, 10, [])[0];
     expect(JSON.parse(row?.payload ?? "{}")).toMatchObject({ count: 3 });
-    expect(store.getStorm(sub.id)?.suppressed).toBe(0);
+    expect(store.getStorm(sub.id, "said")?.suppressed).toBe(0);
     // New suppressions during the retry wait start a separate wake; the built one keeps 3.
-    store.putStorm(sub.id, { window_start: NOW - 30, sent: 10, suppressed: 2 });
-    expect(store.hasCoalesced(sub.id)).toBe(false);
+    store.putStorm(sub.id, "said", { window_start: NOW - 30, sent: 10, suppressed: 2 });
+    expect(store.hasCoalesced(sub.id, "said")).toBe(false);
     clock.advance(3600);
     sender.start();
     await new Promise((r) => setTimeout(r, 60));

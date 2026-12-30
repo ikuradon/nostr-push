@@ -2,9 +2,10 @@ import type { ErrorCode } from "@nostr-push/protocol";
 
 /**
  * Codes of this gateway beyond the NIP's table (clients branch on those, otherwise on the
- * status): `capacity`, a gateway-wide cap (503, try later).
+ * status): `capacity`, a gateway-wide cap, and `unavailable`, a callback that is not taken at
+ * present (both 503, try later).
  */
-export type GatewayErrorCode = ErrorCode | "capacity";
+export type GatewayErrorCode = ErrorCode | "capacity" | "unavailable";
 
 /** An API error answered as `{"error": code, "message": text, ...extra}`. */
 export class ApiError extends Error {

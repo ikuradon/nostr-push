@@ -32,18 +32,29 @@ export interface Response {
 
 export type Handler = (req: Request) => Promise<Response> | Response;
 
+/** What is known of a request before its body is read. */
+export type Head = Omit<Request, "body" | "rawBody">;
+
+/**
+ * Runs before the body is read, in place of the limit per client: throws to refuse the request.
+ * `countClient` counts it toward that limit after all, and throws `429` when it is over.
+ */
+export type Admission = (head: Head, countClient: () => void) => void;
+
 interface Route {
   /** The path as registered (`/v1/subscriptions/:id`): the metrics label. */
   path: string;
   pattern: RegExp;
   keys: string[];
   methods: Map<string, Handler>;
+  admission: Admission | undefined;
 }
 
 export class Router {
   readonly #routes: Route[] = [];
 
-  add(method: string, path: string, handler: Handler): this {
+  /** `admission` holds for every method of the path. */
+  add(method: string, path: string, handler: Handler, admission?: Admission): this {
     const keys: string[] = [];
     const pattern = new RegExp(
       `^${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/:(\w+)/g, (_m, k: string) => {
@@ -53,7 +64,7 @@ export class Router {
     );
     let route = this.#routes.find((r) => r.pattern.source === pattern.source);
     if (!route) {
-      route = { path, pattern, keys, methods: new Map() };
+      route = { path, pattern, keys, methods: new Map(), admission };
       this.#routes.push(route);
     }
     route.methods.set(method, handler);
@@ -216,8 +227,23 @@ export const createServer = (opts: ServerOptions): http.Server => {
         .map((h) => h.trim())
         .filter(Boolean);
       const ip = (opts.trustProxy ? hops.at(-1) : undefined) ?? req.socket.remoteAddress ?? "";
-      if (!allow(ip)) {
-        throw new ApiError(429, "rate", "rate limited", {}, 60);
+      const countClient = () => {
+        if (!allow(ip)) {
+          throw new ApiError(429, "rate", "rate limited", {}, 60);
+        }
+      };
+      const head: Head = {
+        method,
+        path,
+        url: `${opts.origin}${rawUrl}`,
+        headers: req.headers,
+        params: m.params,
+        ip,
+      };
+      if (m.route.admission) {
+        m.route.admission(head, countClient);
+      } else {
+        countClient();
       }
       const declared = Number(req.headers["content-length"] ?? 0);
       if (declared > opts.maxBodyBytes) {
@@ -242,16 +268,7 @@ export const createServer = (opts: ServerOptions): http.Server => {
           throw new ApiError(400, "bad_request", "body is not valid UTF-8");
         }
       }
-      return handler({
-        method,
-        path,
-        url: `${opts.origin}${rawUrl}`,
-        headers: req.headers,
-        body,
-        rawBody,
-        params: m.params,
-        ip,
-      });
+      return handler({ ...head, body, rawBody });
     };
     handle()
       .then(answer)

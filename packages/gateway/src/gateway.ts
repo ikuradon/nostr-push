@@ -12,6 +12,7 @@ import {
   WIRE_VERSION,
 } from "@nostr-push/protocol";
 import { BridgeVerifier, httpKeyFetcher, type KeyFetcher } from "./bridge.ts";
+import { Callbacks } from "./callbacks.ts";
 import type { GatewayConfig } from "./config.ts";
 import { type ConnRole, Store, type SubscriptionRow } from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
@@ -25,7 +26,7 @@ import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { neededLists } from "./relay/lists.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
 
-/** `meta` key: the gateway pubkey the stored private mutes are encrypted to. */
+/** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
 export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
 
 /** Diagnostics message for a stored `dm` preference while DM notifications are off. */
@@ -50,6 +51,8 @@ export class Gateway {
   readonly intake: Intake;
   /** Decrypted private mutes, in memory only (never logged). */
   readonly privateMutes: PrivateMuteCache;
+  /** The addresses relays call (NIP-9A). */
+  readonly callbacks: Callbacks;
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
@@ -66,6 +69,11 @@ export class Gateway {
     this.privateMutes = new PrivateMuteCache(config.secretKey, {
       onError: () => this.metrics.inc("nostr_push_private_mutes_unreadable_total"),
     });
+    this.callbacks = new Callbacks(
+      this.store,
+      config.secretKey,
+      `${config.origin}${config.apiPath}/9a/`,
+    );
     this.sender = new Sender({
       store: this.store,
       config,
@@ -107,6 +115,7 @@ export class Gateway {
       store: this.store,
       logger: this.logger,
       bridge,
+      callbacks: this.callbacks,
       now: this.now,
       metadata: () => this.metadata(),
       privateMutes: this.privateMutes,
@@ -153,20 +162,26 @@ export class Gateway {
   }
 
   /**
-   * Stored private mutes are encrypted to the gateway pubkey: after a key change none of them
-   * decrypts, so all are cleared (clients see `has_private_mutes: false` and the pubkey change,
-   * and send them again). Runs before anything reads them.
+   * After a change of the gateway's key. Stored private mutes are encrypted to its pubkey: none of
+   * them decrypts any more, so all are cleared (clients see `has_private_mutes: false` and the
+   * pubkey change, and send them again). Callbacks get the addresses the new key makes. Runs
+   * before anything reads either.
    */
-  #sweepPrivateMutes(): void {
-    const cleared = this.store.tx(() => {
+  #sweepAfterKeyChange(): void {
+    const { cleared, renewed } = this.store.tx(() => {
       const was = this.store.getMeta(PRIVATE_MUTES_KEY);
-      const n =
-        was !== undefined && was !== this.config.pubkey ? this.store.clearPrivateMutes() : 0;
+      const changed = was !== undefined && was !== this.config.pubkey;
       this.store.setMeta(PRIVATE_MUTES_KEY, this.config.pubkey);
-      return n;
+      return {
+        cleared: changed ? this.store.clearPrivateMutes() : 0,
+        renewed: changed ? this.callbacks.renew() : 0,
+      };
     });
     if (cleared > 0) {
       this.logger.info("private mutes cleared after a gateway key change", { count: cleared });
+    }
+    if (renewed > 0) {
+      this.logger.info("callbacks renewed after a gateway key change", { count: renewed });
     }
   }
 
@@ -178,7 +193,7 @@ export class Gateway {
 
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
-    this.#sweepPrivateMutes();
+    this.#sweepAfterKeyChange();
     for (const sub of this.store.listSubscriptions("active")) {
       this.#forEachWatcher((w) => w.setSubscription(sub));
     }
@@ -220,6 +235,7 @@ export class Gateway {
 
   metadata(): GatewayMetadata {
     const c = this.config;
+    const { max_nip9a_relays, ...limits } = c.limits;
     return {
       version: WIRE_VERSION,
       name: c.name,
@@ -228,13 +244,13 @@ export class Gateway {
       vapid_public_key: c.vapid.publicKey,
       retiring_vapid_keys: [],
       watches_external: false,
-      accepts_nip9a: false,
+      accepts_nip9a: c.acceptNip9a,
       attached_relays: c.attachedRelays,
       fallback_relays: [],
       ...(c.pushOrigins ? { push_origins: c.pushOrigins } : {}),
       access: c.access,
       payment_url: null,
-      limits: c.limits,
+      limits: c.acceptNip9a ? { ...limits, max_nip9a_relays } : limits,
       preferences: {
         // `dm` only while DM notifications are on (`config.dm`): a category the gateway would
         // never deliver is not offered, so creating or changing a subscription with it gets
@@ -342,6 +358,16 @@ export class Gateway {
           }
         }
         relays.push({ url: w.url, sources: ["attached"], state, message });
+      }
+    }
+    for (const c of this.config.acceptNip9a ? this.store.listCallbacks(sub.id) : []) {
+      const callback = c.verified_at === null ? "callback-pending" : "callback-verified";
+      const attached = relays.find((r) => r.url === c.relay);
+      if (attached) {
+        attached.sources.push("nip9a");
+        attached.state.callback = callback;
+      } else {
+        relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message: null });
       }
     }
     const gap = this.store.getGap(sub.id);

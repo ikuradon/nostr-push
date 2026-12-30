@@ -252,6 +252,27 @@ describe("schema migrations", () => {
     again.close();
   });
 
+  it("schema 5 files get the tables for callbacks and keep their subscriptions", () => {
+    const v5 = new Store(path);
+    v5.db.exec(`
+      INSERT INTO subscriptions (id, pubkey, endpoint, p256dh, auth, vapid_key, status, generation,
+        created_at, expires_at, preferences, relays, token_hash)
+        VALUES ('s1', 'pk', 'https://push.example.net/x', 'p', 'a', 'v', 'active', 4, 1, 2, '{}',
+          '{"attached":true,"nip9a":[]}', 'h');
+      DROP TABLE callbacks;
+      PRAGMA user_version = 5`);
+    v5.close();
+
+    const store = new Store(path);
+    expect(store.getSubscription("s1")).toMatchObject({ generation: 4, relays: { nip9a: [] } });
+    store.insertCallback("s1", "wss://relay.example.com/", "nonce", "hash");
+    expect(store.findCallback("hash")).toMatchObject({ sub_id: "s1", verified_at: null });
+    expect(
+      (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SCHEMA_VERSION);
+    store.close();
+  });
+
   it("fills push_host for subscriptions written before it existed", () => {
     const old = new DatabaseSync(path);
     old.exec(PREVIOUS_SCHEMA);

@@ -1,8 +1,9 @@
-/** The NIP-WP operation table, well-known metadata, NIP-9A placeholders, health and metrics. */
+/** The NIP-WP operation table, well-known metadata, NIP-9A callbacks, health and metrics. */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   activateSchema,
   activationPayload,
+  answerChallenge,
   type BridgeProof,
   base64urlDecode,
   base64urlEncode,
@@ -25,7 +26,9 @@ import {
   type ListsBody,
   listsSchema,
   matchPushOrigin,
+  type Nip9aRelay,
   type NostrEvent,
+  normalizeRelayUrl,
   offeredRelays,
   type RelaysInput,
   type RenewBody,
@@ -37,6 +40,7 @@ import {
   type SourceName,
   type SuppressBody,
   sameEndpointOrigin,
+  sameRelay,
   suppressSchema,
   testPayload,
   unsupportedSources,
@@ -46,20 +50,22 @@ import {
   WELL_KNOWN_PATH,
 } from "@nostr-push/protocol";
 import type { BridgeVerifier } from "../bridge.ts";
+import type { Callbacks } from "../callbacks.ts";
 import type { GatewayConfig } from "../config.ts";
-import type { Store, SubscriptionRow } from "../db.ts";
+import type { CallbackRow, Store, SubscriptionRow } from "../db.ts";
 import type { Logger } from "../log.ts";
 import { foldWords, MAX_MUTED_WORD } from "../mutes.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
 import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
 import { ApiError, badRequest, notFound } from "./errors.ts";
-import { type Request, type Response, Router } from "./server.ts";
+import { type Admission, type Request, type Response, Router } from "./server.ts";
 
 export interface ApiContext {
   config: GatewayConfig;
   store: Store;
   logger: Logger;
   bridge: BridgeVerifier;
+  callbacks: Callbacks;
   now(): number;
   metadata(): GatewayMetadata;
   /** Decrypted private mutes (a cleared payload is dropped at once). */
@@ -99,7 +105,7 @@ const parse = <T>(schema: JsonSchema, body: string | undefined): T => {
 };
 
 export const buildRouter = (ctx: ApiContext): Router => {
-  const { config, store } = ctx;
+  const { config, store, callbacks } = ctx;
   const api = config.apiPath;
   const r = new Router();
 
@@ -264,6 +270,23 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
   };
 
+  /**
+   * The NIP-9A relays to store. While callbacks are turned off those are the stored ones that the
+   * request still names: a client that changes another source must not revoke them.
+   */
+  const nip9aOf = (asked: Nip9aRelay[] = [], stored: Nip9aRelay[] = []): Nip9aRelay[] => {
+    const relays = asked
+      .filter((a) => config.acceptNip9a || stored.some((s) => sameRelay(s.url, a.url)))
+      .map(({ url, d, refetch = false }) => ({ url, d, refetch }));
+    if (relays.length > config.limits.max_nip9a_relays) {
+      throw new ApiError(429, "limit", "max_nip9a_relays reached");
+    }
+    if (new Set(relays.map((a) => normalizeRelayUrl(a.url))).size < relays.length) {
+      throw badRequest("relays.nip9a names a relay twice");
+    }
+    return relays;
+  };
+
   const grantExpiry = (requested: number | undefined): number => {
     const now = ctx.now();
     const max = now + config.limits.max_expiry_seconds;
@@ -284,8 +307,11 @@ export const buildRouter = (ctx: ApiContext): Router => {
     endpoint_origin: endpointOrigin(sub.endpoint),
     preferences: sub.preferences,
     relays: sub.relays,
-    callbacks: {},
-    unsupported,
+    callbacks: callbacks.addresses(sub),
+    unsupported:
+      !config.acceptNip9a && sub.relays.nip9a.length > 0 && !unsupported.includes("nip9a")
+        ? [...unsupported, "nip9a"]
+        : unsupported,
     has_private_mutes: sub.private_mutes !== null,
     lists: store.listRefs(sub.id),
   });
@@ -363,6 +389,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     // inserts (a re-create ignores the field: stored settings stay).
     offerPrivateMutes(body.private_mutes);
     checkPrefs(body);
+    const nip9a = nip9aOf(body.relays?.nip9a);
     const { activation } = await checkEndpoint(
       body.endpoint,
       pubkey,
@@ -441,7 +468,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       created_at: now,
       expires_at: grantExpiry(body.expires_at),
       preferences: dropLegacyOff(fillPreferences(body.preferences, meta.preferences)),
-      relays: offeredRelays(fillRelays(body.relays), unsupported),
+      relays: { ...offeredRelays(fillRelays(body.relays), unsupported), nip9a },
       private_mutes: privateMutes ?? null,
       token_hash: hashToken(token),
       last_delivery_at: null,
@@ -452,6 +479,10 @@ export const buildRouter = (ctx: ApiContext): Router => {
     };
     store.tx(() => {
       store.insertSubscription(sub);
+      callbacks.assign(
+        sub.id,
+        nip9a.map((a) => a.url),
+      );
       for (const l of lists) {
         store.putList(sub.id, l);
       }
@@ -503,7 +534,10 @@ export const buildRouter = (ctx: ApiContext): Router => {
       fields.preferences = dropLegacyOff(fillPreferences(body.preferences, meta.preferences));
     }
     if (body.relays) {
-      fields.relays = offeredRelays(fillRelays(body.relays), unsupported);
+      fields.relays = {
+        ...offeredRelays(fillRelays(body.relays), unsupported),
+        nip9a: nip9aOf(body.relays.nip9a, sub.relays.nip9a),
+      };
     }
     if (body.label !== undefined) {
       fields.label = body.label;
@@ -513,6 +547,12 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
     store.tx(() => {
       store.updateSubscription(sub.id, fields);
+      if (fields.relays) {
+        callbacks.assign(
+          sub.id,
+          fields.relays.nip9a.map((a) => a.url),
+        );
+      }
       for (const l of lists) {
         store.putList(sub.id, l);
       }
@@ -689,6 +729,53 @@ export const buildRouter = (ctx: ApiContext): Router => {
   r.add("GET", `${api}/subscriptions/:id/relays`, async (req) =>
     ok(ctx.diagnostics(await bearerOrNip98(req))),
   );
+
+  // --- NIP-9A callbacks (GUIDE §1.5) --------------------------------------------------
+
+  /** `404` makes relays delete a registration for good, `503` does not. */
+  const callbackOf = (secret: string | undefined, onStranger?: () => void): CallbackRow => {
+    const callback = callbacks.find(secret, ctx.now());
+    if (!callback) {
+      onStranger?.();
+      throw notFound();
+    }
+    if (!config.acceptNip9a) {
+      throw new ApiError(503, "unavailable", "callbacks are turned off", {}, 3600);
+    }
+    return callback;
+  };
+
+  /**
+   * Only strangers count toward the limit per client: a relay calls for all its users from one
+   * address on the network, and asks for all challenges at once after a restart.
+   */
+  const admitCallback: Admission = (head, countClient) => {
+    callbackOf(head.params.secret, countClient);
+  };
+
+  // Without a callback a gateway that takes none has no such address, as before NIP-9A.
+  if (config.acceptNip9a || store.listCallbacks().length > 0) {
+    r.add(
+      "GET",
+      `${api}/9a/:secret`,
+      (req) => {
+        const callback = callbackOf(req.params.secret);
+        const answer = answerChallenge(req.url.slice(req.url.indexOf("?") + 1));
+        if (answer.status !== 200) {
+          throw badRequest("no challenge that can be answered");
+        }
+        if (callback.verified_at === null) {
+          store.verifyCallback(callback.hash, ctx.now());
+        }
+        return {
+          status: 200,
+          text: answer.body,
+          headers: { "X-Content-Type-Options": "nosniff" },
+        };
+      },
+      admitCallback,
+    );
+  }
 
   return r;
 };

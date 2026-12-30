@@ -1,8 +1,9 @@
 # @nostr-push/gateway
 
-Reference [NIP-WP](../../spec/NIP-WP.md) push gateway, pilot stage 1: **relay-attached mode**
-(`watches_external: false`, `accepts_nip9a: false`). It implements the operation table of the
-NIP and follows [GUIDE §1–2](../../spec/GUIDE.md).
+Reference [NIP-WP](../../spec/NIP-WP.md) push gateway in **relay-attached mode**
+(`watches_external: false`), which can also let other relays call it (`ACCEPT_NIP9A`, see
+**NIP-9A callbacks**). It implements the operation table of the NIP and follows
+[GUIDE §1–2](../../spec/GUIDE.md).
 
 ```sh
 cp .env.example .env   # fill in keys; never commit them
@@ -22,7 +23,7 @@ node --env-file=.env packages/gateway/dist/main.js
   storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
-  Schema 5 keeps the storm counters by class. An older gateway does not work on an upgraded
+  Schema 5 keeps the storm counters by class, schema 6 adds the NIP-9A callbacks. An older gateway does not work on an upgraded
   file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
@@ -110,6 +111,39 @@ a configuration error). With DM off:
   message `dm notifications are not offered by this gateway` unless the relay already reported
   one. A PATCH must drop `dm`; the SDK's
   manager does that on the next edit.
+
+## NIP-9A callbacks
+
+[NIP-9A](https://github.com/nostr-protocol/nips/pull/2194) turns the direction round: a relay
+calls the gateway when something for a user comes in. The gateway needs no connection to that
+relay, and gets protected events too, because the relay itself decides whom it tells what.
+
+`ACCEPT_NIP9A=1` turns it on. It is off by default, and a gateway that leaves it off stays exactly
+as it is. Turned on:
+
+- **The gateway takes events of other relays for its registered users**, also one that so far
+  only read its attached relay. Which relays, each user decides: their client names them
+  (`relays.nip9a`) and registers the gateway there with an event the user signs. Nothing comes for
+  users whose client does not ask, and no relay but those named is let in.
+- The metadata says `accepts_nip9a: true` and `limits.max_nip9a_relays` (`MAX_NIP9A_RELAYS`, 10 by
+  default, for each subscription; more get `429 limit`).
+- Each subscription gets one secret address for each such relay, `<api>/9a/<secret>`, shown in
+  `callbacks` of its Settings. Whoever knows it can post in the relay's name. The database holds a
+  hash and a random number; the secret is made from the latter with `GATEWAY_SECRET_KEY`, so a
+  copy of the database gives none away. **A reverse proxy in front of the gateway writes the path
+  into its access log: cut it before `/9a/` there**, or leave these requests out. The gateway
+  itself logs no paths, and its metrics know only `/v1/9a/:secret`.
+- A relay asks once for proof that the address wants its calls (`GET ?challenge=`). The user's
+  diagnostics show `callback-pending` until then and `callback-verified` afterwards. Calls and
+  challenges to a known address do not count toward `RATE_LIMIT_PER_MINUTE`, because a relay calls
+  for all its users from one address on the network; those to unknown ones do.
+- An address answers `404` once the user has removed the relay, or the subscription is deleted or
+  expired, and the relay deletes the registration. The relay added again gets a new address.
+
+**Turned off again** (`ACCEPT_NIP9A=0`), the gateway keeps the addresses and answers `503`, so that
+relays keep the registrations; Settings name `nip9a` in `unsupported`. Turned on, all of them work
+as before. **A new `GATEWAY_SECRET_KEY`** gives every callback a new address: the old ones answer
+`404`, and pushes from those relays come back when the user's client has registered the new ones.
 
 ## REQ batching
 

@@ -65,6 +65,12 @@ export interface GatewayConfig {
    * with private mutes: delivery counters on a quiet gateway can reveal a mute decision.
    */
   metricsToken: string | null;
+  /**
+   * `ACCEPT_NIP9A`: relays may call the gateway with events for its users (NIP-9A). Off by
+   * default. Turned off again, the callbacks issued so far answer `503` and count when it is
+   * back on.
+   */
+  acceptNip9a: boolean;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -171,6 +177,7 @@ export const DEFAULT_LIMITS: Required<GatewayLimits> = {
   max_mute_entries: 2000,
   max_suppress_ids: 50,
   max_body_bytes: 524288,
+  max_nip9a_relays: 10,
 };
 
 const required = (env: Record<string, string | undefined>, name: string): string => {
@@ -430,6 +437,10 @@ export const makeConfig = (
   if (privateMutes && metricsToken === null) {
     throw new Error("PRIVATE_MUTES=1 needs METRICS_TOKEN (metrics can reveal mute decisions)");
   }
+  const acceptNip9a = c.acceptNip9a ?? false;
+  if (acceptNip9a && !origin.startsWith("https:") && !c.allowInsecureEndpoints) {
+    throw new Error("ACCEPT_NIP9A=1 needs an https: GATEWAY_ORIGIN (relays call only https:)");
+  }
   const rateLimitPerMinute = c.rateLimitPerMinute ?? 600;
   if (!Number.isSafeInteger(rateLimitPerMinute) || rateLimitPerMinute < 1) {
     throw new Error("RATE_LIMIT_PER_MINUTE must be a positive integer");
@@ -465,6 +476,7 @@ export const makeConfig = (
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
     privateMutes,
     metricsToken,
+    acceptNip9a,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -529,6 +541,7 @@ export const loadConfig = (
       max_expiry_seconds: int(env.MAX_EXPIRY_SECONDS, 30 * 86400),
       max_payload_bytes: int(env.MAX_PAYLOAD_BYTES, 2400),
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
+      max_nip9a_relays: int(env.MAX_NIP9A_RELAYS, DEFAULT_LIMITS.max_nip9a_relays),
     },
     capacity: {
       maxSubscriptions: int(env.MAX_SUBSCRIPTIONS_TOTAL, 0),
@@ -541,6 +554,7 @@ export const loadConfig = (
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
     privateMutes: flag("PRIVATE_MUTES", env.PRIVATE_MUTES, false),
     metricsToken: env.METRICS_TOKEN || null,
+    acceptNip9a: flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, false),
     logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",

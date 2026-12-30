@@ -1,9 +1,10 @@
 # @nostr-push/gateway
 
-Reference [NIP-WP](../../spec/NIP-WP.md) push gateway in **relay-attached mode**
-(`watches_external: false`), which can also let other relays call it, or live on such calls alone
-(`ACCEPT_NIP9A`, see **NIP-9A callbacks**). It implements the operation table of the NIP and follows
-[GUIDE §1–2](../../spec/GUIDE.md).
+Reference [NIP-WP](../../spec/NIP-WP.md) push gateway. It reads the relays it is **attached** to,
+which know it and let it read. Two switches, both off by default, add other sources, or replace that
+one: relays that call it (`ACCEPT_NIP9A`, see **NIP-9A callbacks**), and relays that do not know it, for
+users who ask for that (`WATCH_EXTERNAL`, see **Outside relays**). It implements the operation table of
+the NIP and follows [GUIDE §1–2](../../spec/GUIDE.md).
 
 ```sh
 cp .env.example .env   # fill in keys; never commit them
@@ -74,7 +75,8 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it; a privileged connection that
   is not opened is not part of it, and its `privileged` field says which; without an attached relay
-  see **NIP-9A callbacks**); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
+  it is `200` as long as the database can be written, and outside relays count for nothing in it);
+  `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
   REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
   newer lists read (`nostr_push_lists_read_total`), cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
   requests by route, method and status, and counters. Rate limits
@@ -199,6 +201,73 @@ relays keep the registrations; Settings name `nip9a` in `unsupported`. Turned on
 as before. **A new `GATEWAY_SECRET_KEY`** gives every callback a new address: the old ones answer
 `404`, and pushes from those relays come back when the user's client has registered the new ones.
 
+## Outside relays
+
+`WATCH_EXTERNAL=1` lets the gateway read relays it does not belong to: well-known ones the operator
+names (`FALLBACK_RELAYS`), and the relays each user reads (the `kind:10002` their client sends along).
+`ATTACHED_RELAYS` may then be empty. The switch is off by default, and a gateway that leaves it off
+stays exactly as it is. None of these relays has agreed to anything, so (GUIDE §1.14):
+
+- **The gateway never signs in there.** It gets what anybody gets, and what such a relay shows is
+  public: pushes carry names and text.
+- **It asks a relay about a user only if that user's registration turned the source on**:
+  `relays.fallback` for the operator's list, `relays.nip65_read` for the user's own. Both are off unless
+  a client asks. **Registrations that are stored stay as they are** when you turn the switch on or
+  add relays to a list nobody asked for: no connection is opened until a client changes `relays`.
+  Whoever has `fallback` on follows the list as you change it.
+- **It tells a relay little.** There are two kinds of questions, with reposts and reactions and
+  without; everything else somebody chose is sorted in the gateway. A relay still sees which keys are
+  watched from this address.
+
+How it goes:
+
+- **One connection for each relay, for everybody**, opened when the first registration wants it and
+  closed ten minutes after the last one left. The gateway reads the first `MAX_READ_RELAYS` (6,
+  advertised as `limits.max_read_relays`) of a user's list, and `MAX_EXTERNAL_RELAYS` (200) in all. At that
+  cap the fallback relays keep their places, and the relay most registrations want gets the next free
+  one. What is not read stands in the user's diagnostics as `not-covered`, with the reason.
+- **After a start** twenty relays catch up at once, the fallback relays first.
+- **A new list of relays** counts at once when the client sends it, and is asked for once a day on the
+  relays the registration uses, with follows and mutes, in one question for many people. The new relays
+  are read before the old ones go.
+- **An event rings once**, however many relays bring it, and its signature is checked once. An id
+  counts as known only after that check, so a forged copy that comes first does not hide the real one.
+- **A relay that is full** keeps whom it has. Others wait as `not-covered` and get in when somebody
+  leaves.
+
+What fits one relay, measured with a fake one on a laptop. Five of its subscriptions stay free for
+the probe, for lists, and for asking on after an outage:
+
+| Relay | Reckoned | Measured |
+| --- | --- | --- |
+| 8 subscriptions, messages of 131,072 bytes | 3,000 people | 3,000, in 3 questions of 1,000 people (67,524 bytes each) |
+| 8 subscriptions, messages of 65,535 bytes | 2,910 (970 in a question) | 2,898, in 3 questions of 966 |
+| 20 subscriptions, messages of 131,072 bytes | 15,000 people | 15,000, in 15 questions |
+
+So the length of a message decides as well: 1,000 people in one question need a relay that takes more
+than 65,535 bytes. Where a relay does not say what it takes, 20 subscriptions and 65,536 bytes are
+assumed; `RELAY_LIMITS` holds for fallback relays too. With 5,000 people registered the gateway was up
+in 0.2 s and those who fit were caught up 0.3 s later; with 16,000 it took 0.6 s and 1.8 s. When
+somebody comes to a full relay or leaves it, everything else waits for a moment: 0.15 s with 5,000
+people, 0.6 s with 16,000. 5,000 events for one user after three days away were read in 5 s and rang as
+three pushes and one summary; if reading takes longer than a minute, there is one summary for each minute.
+
+**Direct messages** are a switch of their own, `EXTERNAL_DM=1`, off by default. Many relays give
+closed messages to nobody but the signed-in recipient, and answer everybody else with nothing. Turned
+on, the gateway asks only the relays of a user's `kind:10050` (`relays.dm_relays`). The diagnostics
+say `unverified` until a message really came and `auth-required` where the relay asks for a sign-in; a
+relay that stays silent never counts as covered. Without the switch, an attached relay or
+`ACCEPT_NIP9A`, `dm` is not among the categories.
+
+**Health and metrics.** An outside relay never makes `/healthz` red, because restarting the gateway
+does not bring it back. `nostr_push_outside_relays{state}` counts them (`caught_up`, `catching_up`,
+`disconnected`, `waiting` for a place or a turn), and `nostr_push_outside_unplaced_reqs` the
+registrations that wait at full relays. The other relay metrics have one label, `external`, for all relays
+that users name, and the log names none of them; fallback relays appear by name.
+
+**Turned off again**, the gateway closes these connections and keeps the settings; clients see the
+sources in `unsupported`.
+
 ## Bridges of phone apps
 
 A phone app gets its pushes through the [bridge](../bridge/README.md) of whoever publishes it. A
@@ -265,7 +334,8 @@ rx-nostr (GUIDE §1.13):
   65536. Subscribing never waits for NIP-11. The privileged connection keeps one subscription
   for the liveness probe, the anonymous one also `ANON_LOOKUP_CONCURRENCY` (default 4, fewer
   under a low limit) for anonymous reads by id, which queue beyond that, and one for the users'
-  lists (from `max_subscriptions` 4). A relay that refuses
+  lists (from `max_subscriptions` 4). An outside relay is never asked for single ids; there
+  three are kept for asking on (below). A relay that refuses
   REQs past an undeclared limit with text naming it (`CLOSED`, or strfry's `NOTICE "too many
   concurrent REQs"`) has its limit learned for the connection's lifetime. A dialed relay's
   text is withheld, so set `RELAY_LIMITS` for it. An effective `max_subscriptions` of 2 or
@@ -424,7 +494,7 @@ available in CI.
 
 ## Not yet
 
-External relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
+`relays.extra`, zaps, words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

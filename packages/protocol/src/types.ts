@@ -46,6 +46,8 @@ export interface GatewayLimits {
   max_body_bytes?: number;
   /** Relays in `relays.nip9a`; advertised with `accepts_nip9a`. */
   max_nip9a_relays?: number;
+  /** Relays read of each of a user's relay lists; advertised with `watches_external`. */
+  max_read_relays?: number;
 }
 
 export interface AdvertisedPreferences {

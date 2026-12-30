@@ -88,6 +88,8 @@ export interface ApiContext {
   onRemoved(id: string): void;
   /** Lease, token or endpoint changed: refresh the watchers' copy without re-REQ. */
   onRefreshed(sub: SubscriptionRow): void;
+  /** Newer lists of a subscription were stored: they may name other relays. */
+  onLists(id: string): void;
   /** Queue a control push (activation or test). */
   enqueueControl(sub: SubscriptionRow, payload: object): void;
   diagnostics(sub: SubscriptionRow): Diagnostics;
@@ -326,6 +328,19 @@ export const buildRouter = (ctx: ApiContext): Router => {
     return Math.min(requested ?? max, max);
   };
 
+  /** The sources a request names, or a registration has, that are not offered. */
+  const unsupportedOf = (relays: RelaysInput | undefined): SourceName[] => {
+    const out = unsupportedSources(relays, ctx.metadata());
+    if (relays?.dm_relays && !config.externalDm && !out.includes("dm_relays")) {
+      out.push("dm_relays");
+    }
+    return out;
+  };
+
+  /** What was offered when it was stored, and is not now. `attached` is on by default. */
+  const noLongerOffered = (sub: SubscriptionRow): SourceName[] =>
+    unsupportedOf(sub.relays).filter((s) => s !== "attached");
+
   const settingsOf = (sub: SubscriptionRow, unsupported: SourceName[] = []): Settings => ({
     id: sub.id,
     label: sub.label,
@@ -338,10 +353,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     preferences: sub.preferences,
     relays: sub.relays,
     callbacks: callbacks.addresses(sub),
-    unsupported:
-      !config.acceptNip9a && sub.relays.nip9a.length > 0 && !unsupported.includes("nip9a")
-        ? [...unsupported, "nip9a"]
-        : unsupported,
+    unsupported: [...new Set([...unsupported, ...noLongerOffered(sub)])],
     has_private_mutes: sub.private_mutes !== null,
     lists: store.listRefs(sub.id),
   });
@@ -487,7 +499,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       admitActivation(body.endpoint);
     }
     const meta = ctx.metadata();
-    const unsupported = unsupportedSources(body.relays, meta);
+    const unsupported = unsupportedOf(body.relays);
     const sub: SubscriptionRow = {
       id: randomId(128),
       pubkey,
@@ -569,7 +581,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     checkPrefs(body);
     const lists = checkLists(sub.pubkey, body.lists);
     const meta = ctx.metadata();
-    const unsupported = body.relays ? unsupportedSources(body.relays, meta) : [];
+    const unsupported = unsupportedOf(body.relays);
     const fields: Partial<SubscriptionRow> = { generation: sub.generation + 1 };
     if (body.preferences) {
       fields.preferences = dropLegacyOff(fillPreferences(body.preferences, meta.preferences));
@@ -604,6 +616,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     }
     if (body.preferences || body.relays) {
       ctx.onChanged(updated);
+    } else if (lists.length > 0) {
+      ctx.onLists(sub.id);
     }
     return ok(settingsOf(updated, unsupported));
   });
@@ -617,6 +631,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         store.putList(sub.id, l);
       }
     });
+    ctx.onLists(sub.id);
     return ok(undefined, 204);
   });
 

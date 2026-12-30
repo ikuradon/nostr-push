@@ -32,9 +32,9 @@ export const neededLists = (sub: Pick<SubscriptionRow, "preferences" | "relays">
 /** Replaceable events, so an answer holds at most one of each kind for each person. */
 const LISTS_PER_PERSON = 4;
 /** Filters in one question, where the relay allows more. */
-const MAX_FILTERS = 50;
+export const MAX_FILTERS = 50;
 /** Bytes that `authors` in place of the planner's `#p` adds to a filter, and some more. */
-const AUTHORS_BYTES = 8;
+export const AUTHORS_BYTES = 8;
 const HOUR = 3600;
 /** After so many failures in a row, a person asked for alone is passed over for this socket. */
 const PATIENCE = 5;
@@ -73,7 +73,20 @@ export interface ListReaderDeps {
   onList: (event: NostrEvent) => void;
 }
 
-export class ListReader {
+/** The questions for lists on one connection, as its watcher drives them. */
+export interface ListQuestions {
+  /** Whether one is open. */
+  readonly open: boolean;
+  update(needs: ReadonlyMap<string, { kinds: number[]; again: boolean }>): void;
+  ask(): void;
+  pause(): void;
+  disconnected(): void;
+  onEvent(id: string, raw: unknown): void;
+  onEose(id: string): void;
+  onClosed(id: string): void;
+}
+
+export class ListReader implements ListQuestions {
   readonly #d: ListReaderDeps;
   readonly #people = new Map<string, Person>();
   #open: Question | undefined;

@@ -154,6 +154,8 @@ export class RelayConnection {
   authMessage: string | null = null;
   /** An AUTH challenge arrived on the current socket (privileged connections only). */
   challenged = false;
+  /** An AUTH challenge arrived on the current socket, which is anonymous: it gets no answer. */
+  unanswered = false;
   /** A challenge was answered and its `OK` has not arrived yet. */
   authPending = false;
   /** Characters the relay may still send before it is hung up on; no limit when absent. */
@@ -176,6 +178,11 @@ export class RelayConnection {
     this.label = opts.label;
     this.#opts = opts;
     this.#handlers = handlers;
+  }
+
+  /** The last attempt to connect failed, or the socket was lost and is not back yet. */
+  get failing(): boolean {
+    return this.#retry > 0;
   }
 
   /** True when REQs may be sent (the socket is open). */
@@ -283,6 +290,7 @@ export class RelayConnection {
       this.refused = null;
       this.state = "open";
       this.challenged = false;
+      this.unanswered = false;
       this.authPending = false;
       this.authEpoch = 0;
       this.authMessage = null;
@@ -406,6 +414,7 @@ export class RelayConnection {
     const sign = this.#opts.signAuth;
     if (!sign) {
       // Anonymous connection: never answer AUTH.
+      this.unanswered = true;
       return;
     }
     if (this.#answered.has(challenge)) {

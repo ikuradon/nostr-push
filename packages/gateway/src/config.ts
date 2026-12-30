@@ -8,7 +8,7 @@ import {
   normalizeRelayUrl,
   type PushOrigin,
 } from "@nostr-push/protocol";
-import { checkDialUrl, RelayRefused } from "./relay/connection.ts";
+import { checkDialUrl, checkRelayUrl, RelayRefused } from "./relay/connection.ts";
 import { LIMIT_FIELDS, LIMIT_RANGES, type LimitField, type LimitValues } from "./relay/planner.ts";
 
 export type MayReadMode =
@@ -80,6 +80,20 @@ export interface GatewayConfig {
    * back on.
    */
   acceptNip9a: boolean;
+  /**
+   * `WATCH_EXTERNAL`: also read relays the gateway does not belong to, for the registrations whose
+   * client asks for it (`nip65_read`, `fallback`; GUIDE §1.14). Off by default.
+   */
+  watchExternal: boolean;
+  /** Relays read for every registration with `fallback` on. Without `watchExternal` unused. */
+  fallbackRelays: string[];
+  /** Outside relays open at once. */
+  maxExternalRelays: number;
+  /**
+   * `EXTERNAL_DM`: offer `dm_relays`, and with it the `dm` category on outside relays. Off by
+   * default: most relays show closed messages to nobody who has not signed in.
+   */
+  externalDm: boolean;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -168,6 +182,8 @@ export interface GatewayTiming {
    * the last one, and how long a relay that gave no answer is not asked again (milliseconds).
    */
   anonymousLingerMs: number;
+  /** How long an outside relay stays connected after the last registration left it (seconds). */
+  outsideLingerSeconds: number;
 }
 
 export const DEFAULT_TIMING: GatewayTiming = {
@@ -182,6 +198,7 @@ export const DEFAULT_TIMING: GatewayTiming = {
   senderPollMs: 250,
   anonymousFetchTimeoutMs: 3000,
   anonymousLingerMs: 30000,
+  outsideLingerSeconds: 600,
 };
 
 export const DEFAULT_LIMITS: Required<GatewayLimits> = {
@@ -193,6 +210,7 @@ export const DEFAULT_LIMITS: Required<GatewayLimits> = {
   max_suppress_ids: 50,
   max_body_bytes: 524288,
   max_nip9a_relays: 10,
+  max_read_relays: 6,
 };
 
 const required = (env: Record<string, string | undefined>, name: string): string => {
@@ -307,12 +325,13 @@ const parseDialUrls = (v: string | undefined): Record<string, string> => {
 };
 
 /**
- * Validates operator relay limits: keys `*` or an attached relay (normalized), values objects
+ * Validates operator relay limits: keys `*` or a relay the operator names (normalized), values objects
  * of NIP-11 limitation fields with integers in `LIMIT_RANGES`.
  */
 const relayLimits = (
   raw: Record<string, unknown>,
-  attached: readonly string[],
+  /** The attached relays and the operator's fallback ones. */
+  named: readonly string[],
 ): Record<string, LimitValues> => {
   const out: Record<string, LimitValues> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -323,8 +342,10 @@ const relayLimits = (
       } catch {
         key = undefined;
       }
-      if (key === undefined || !attached.includes(key)) {
-        throw new Error("RELAY_LIMITS: a key is neither * nor one of ATTACHED_RELAYS");
+      if (key === undefined || !named.includes(key)) {
+        throw new Error(
+          "RELAY_LIMITS: a key is neither * nor one of ATTACHED_RELAYS or FALLBACK_RELAYS",
+        );
       }
     }
     if (key in out) {
@@ -367,7 +388,7 @@ const parseRelayLimits = (v: string | undefined): Record<string, unknown> => {
 
 const reqPlanning = (
   c: Partial<Omit<ReqPlanning, "limits">> & { limits?: Record<string, unknown> },
-  attached: readonly string[],
+  named: readonly string[],
 ): ReqPlanning => {
   const p = { ...DEFAULT_REQ_PLANNING, ...c };
   const check = (name: string, v: number, lo: number, hi: number) => {
@@ -379,7 +400,21 @@ const reqPlanning = (
   check("REQ_MAX_PUBKEYS_PER_FILTER", p.maxPubkeysPerFilter, 1, 10000);
   check("ANON_LOOKUP_CONCURRENCY", p.maxConcurrentLookups, 1, 1000);
   check("relayInfoTimeoutMs", p.relayInfoTimeoutMs, 1, 60000);
-  return { ...p, limits: relayLimits(c.limits ?? {}, attached) };
+  return { ...p, limits: relayLimits(c.limits ?? {}, named) };
+};
+
+/** The operator's fallback relays, each once. Unlike attached ones they get no exceptions. */
+const fallback = (relays: readonly string[], insecure: boolean): string[] => {
+  const urls = relays.map((relay) => {
+    try {
+      const url = normalizeRelayUrl(relay);
+      checkRelayUrl(url, insecure);
+      return url;
+    } catch (e) {
+      throw new Error(`FALLBACK_RELAYS: ${relay}: ${e instanceof Error ? e.message : "refused"}`);
+    }
+  });
+  return [...new Set(urls)];
 };
 
 /** Decodes a VAPID key given as base64url (`=` padding tolerated). */
@@ -443,13 +478,24 @@ export const makeConfig = (
     throw new Error("VAPID subject must be a mailto: or https: URI");
   }
   const acceptNip9a = c.acceptNip9a ?? false;
-  if (c.attachedRelays.length === 0 && !acceptNip9a) {
+  const watchExternal = c.watchExternal ?? false;
+  if (c.attachedRelays.length === 0 && !acceptNip9a && !watchExternal) {
     throw new Error("at least one attached relay is required (relay-attached mode)");
   }
   const attachedRelays = c.attachedRelays.map((u) => normalizeRelayUrl(u));
   const relayDialUrls = dialUrls(c.relayDialUrls ?? {}, attachedRelays);
   const timing = { ...DEFAULT_TIMING, ...c.timing };
-  const planning = reqPlanning(c.reqPlanning ?? {}, attachedRelays);
+  const maxExternalRelays = c.maxExternalRelays ?? 200;
+  const fallbackRelays = watchExternal
+    ? fallback(c.fallbackRelays ?? [], c.allowInsecureEndpoints ?? false)
+    : [];
+  if (!Number.isSafeInteger(maxExternalRelays) || maxExternalRelays < 1) {
+    throw new Error("MAX_EXTERNAL_RELAYS must be a positive integer");
+  }
+  if (fallbackRelays.length > maxExternalRelays) {
+    throw new Error("FALLBACK_RELAYS names more relays than MAX_EXTERNAL_RELAYS allows");
+  }
+  const planning = reqPlanning(c.reqPlanning ?? {}, [...attachedRelays, ...fallbackRelays]);
   const limits = { ...DEFAULT_LIMITS, ...c.limits };
   if (limits.max_body_bytes < 524288) {
     throw new Error("max_body_bytes should be at least 524288");
@@ -457,6 +503,9 @@ export const makeConfig = (
   // One aes128gcm record of rs 4096: padded plaintext + 16-byte tag must stay below rs.
   if (limits.max_payload_bytes > 4079 || limits.max_payload_bytes < 256) {
     throw new Error("max_payload_bytes must be between 256 and 4079");
+  }
+  if (!Number.isSafeInteger(limits.max_read_relays) || limits.max_read_relays < 1) {
+    throw new Error("MAX_READ_RELAYS must be a positive integer");
   }
   const capacity = { maxSubscriptions: 0, maxPubkeys: 0, ...c.capacity };
   const privateMutes = c.privateMutes ?? false;
@@ -512,11 +561,18 @@ export const makeConfig = (
     rateLimitPerMinute,
     dbPath: c.dbPath ?? ":memory:",
     mayRead: c.mayRead ?? { type: "deny" },
-    dm: c.dm ?? (c.mayRead ?? { type: "deny" }).type !== "deny",
+    // Nothing could bring one without an attached relay or one that calls.
+    dm:
+      (attachedRelays.length > 0 || acceptNip9a) &&
+      (c.dm ?? (c.mayRead ?? { type: "deny" }).type !== "deny"),
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
     privateMutes,
     metricsToken,
     acceptNip9a,
+    watchExternal,
+    fallbackRelays,
+    maxExternalRelays,
+    externalDm: watchExternal && (c.externalDm ?? false),
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -556,6 +612,10 @@ const dmNotifications = (
   return on;
 };
 
+/** Whether anything can bring direct messages: an attached relay, one that calls, or outside ones. */
+export const offersDm = (c: Pick<GatewayConfig, "dm" | "externalDm">): boolean =>
+  c.dm || c.externalDm;
+
 /** Reads the configuration from environment variables. */
 export const loadConfig = (
   env: Record<string, string | undefined> = process.env,
@@ -564,9 +624,16 @@ export const loadConfig = (
   const contact = env.GATEWAY_CONTACT;
   const mayRead = parseMayRead(env.MAY_READ);
   const acceptNip9a = flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, false);
-  // A gateway that relays call needs none of its own.
-  const attachedRelays = list(acceptNip9a ? env.ATTACHED_RELAYS : required(env, "ATTACHED_RELAYS"));
+  const watchExternal = flag("WATCH_EXTERNAL", env.WATCH_EXTERNAL, false);
+  const externalDm = flag("EXTERNAL_DM", env.EXTERNAL_DM, false);
+  // A gateway that relays call, or that reads others, needs none of its own.
+  const attachedRelays = list(
+    acceptNip9a || watchExternal ? env.ATTACHED_RELAYS : required(env, "ATTACHED_RELAYS"),
+  );
   const dm = dmNotifications(env.DM_NOTIFICATIONS, mayRead, attachedRelays.length > 0);
+  if (dm === false && watchExternal && externalDm) {
+    throw new Error("EXTERNAL_DM=1 contradicts DM_NOTIFICATIONS=0");
+  }
   return makeConfig({
     origin: required(env, "GATEWAY_ORIGIN"),
     apiPath: env.GATEWAY_API_PATH ?? "/v1",
@@ -593,6 +660,7 @@ export const loadConfig = (
       max_payload_bytes: int(env.MAX_PAYLOAD_BYTES, 2400),
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
       max_nip9a_relays: int(env.MAX_NIP9A_RELAYS, DEFAULT_LIMITS.max_nip9a_relays),
+      max_read_relays: int(env.MAX_READ_RELAYS, DEFAULT_LIMITS.max_read_relays),
     },
     capacity: {
       maxSubscriptions: int(env.MAX_SUBSCRIPTIONS_TOTAL, 0),
@@ -606,6 +674,10 @@ export const loadConfig = (
     privateMutes: flag("PRIVATE_MUTES", env.PRIVATE_MUTES, false),
     metricsToken: env.METRICS_TOKEN || null,
     acceptNip9a,
+    watchExternal,
+    fallbackRelays: list(env.FALLBACK_RELAYS),
+    maxExternalRelays: int(env.MAX_EXTERNAL_RELAYS, 200),
+    externalDm,
     logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",

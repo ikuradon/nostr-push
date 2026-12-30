@@ -120,8 +120,10 @@ export interface CheckpointRow {
  *   never used once the relay asks for AUTH.
  * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
  *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
+ * - `anon-b`: since when the registration wants this outside relay (GUIDE §1.14); fixed. The first
+ *   anonymous REQ there catches up from here.
  */
-export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
+export type ConnRole = "anon" | "anon-b" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
 export const SCHEMA_VERSION = 7;
@@ -688,6 +690,15 @@ export class Store {
          ON CONFLICT(sub_id, relay, grp, conn) DO NOTHING`,
       )
       .run(subId, relay, grp, conn, ts, subId);
+  }
+
+  /** Forgets how far a subscription was read on all but these relays. */
+  keepCheckpoints(subId: string, relays: readonly string[]): void {
+    this.db
+      .prepare(
+        "DELETE FROM checkpoints WHERE sub_id = ? AND relay NOT IN (SELECT value FROM json_each(?))",
+      )
+      .run(subId, JSON.stringify(relays));
   }
 
   allCheckpoints(): CheckpointRow[] {

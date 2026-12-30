@@ -440,6 +440,17 @@ export class TestRelay {
     }
   }
 
+  /** Sends an event as it is to every open subscription but probes: a relay that lies. */
+  force(e: NostrEvent): void {
+    for (const c of this.#clients) {
+      for (const subId of c.subs.keys()) {
+        if (!subId.startsWith("probe:")) {
+          c.ws.send(JSON.stringify(["EVENT", subId, e]));
+        }
+      }
+    }
+  }
+
   /** Stores an event without delivering it live (as if written while nobody listened). */
   store(e: NostrEvent): void {
     this.events.push(e);

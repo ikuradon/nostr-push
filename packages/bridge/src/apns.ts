@@ -6,6 +6,7 @@ import { type KeyObject, sign } from "node:crypto";
 import http2 from "node:http2";
 import { base64urlEncode, utf8Encode } from "@nostr-push/protocol";
 import type { ApnsCredentials, ApnsKey } from "./config.ts";
+import type { Metrics } from "./metrics.ts";
 import type { ApnsEnvironment } from "./store.ts";
 
 export interface ApnsRequest {
@@ -30,6 +31,22 @@ export interface ApnsSender {
   send(req: ApnsRequest): Promise<ApnsResponse>;
   close(): void;
 }
+
+/** A sender whose answers are counted. */
+export const counted = (apns: ApnsSender, metrics: Metrics): ApnsSender => ({
+  async send(req) {
+    const pushType = req.headers["apns-push-type"] ?? "";
+    try {
+      const res = await apns.send(req);
+      metrics.apns(req.environment, pushType, res.status, res.reason);
+      return res;
+    } catch (e) {
+      metrics.apns(req.environment, pushType, "none");
+      throw e;
+    }
+  },
+  close: () => apns.close(),
+});
 
 /** APNs refuses a token older than an hour, and a new one within 20 minutes of the last. */
 const RENEW_AFTER_SECONDS = 3000;

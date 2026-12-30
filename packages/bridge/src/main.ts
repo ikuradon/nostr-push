@@ -3,6 +3,9 @@
 import { loadConfig } from "./config.ts";
 import { runBridge } from "./run.ts";
 
+// The database holds device tokens: other users of the machine do not get to read a new one.
+process.umask(0o077);
+
 const bridge = await runBridge(loadConfig());
 
 const shutdown = async () => {

@@ -1,8 +1,9 @@
 /** HTTP front end of the bridge (node:http). */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Bridge, BridgeResult } from "./bridge.ts";
+import { type Bridge, type BridgeResult, safeEqual } from "./bridge.ts";
 import type { Logger } from "./log.ts";
+import type { Metrics } from "./metrics.ts";
 
 class TooLarge extends Error {}
 
@@ -45,9 +46,35 @@ const json = (b: Uint8Array): unknown => {
 const DELIVERY = /^\/v1\/apns\/([a-z]+)\/([A-Za-z0-9_-]{1,64})$/;
 const HANDLE = /^\/v1\/handles\/([A-Za-z0-9_-]{1,64})(\/proof|\/token|\/verify)?$/;
 
+const ROUTES = new Set([
+  "/.well-known/nostr-push-bridge.json",
+  "/healthz",
+  "/metrics",
+  "/v1/handles",
+]);
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"]);
+
+/** The route as it stands in the metrics: the path itself holds a handle. */
+const routeOf = (path: string): string => {
+  if (ROUTES.has(path)) {
+    return path;
+  }
+  if (DELIVERY.test(path)) {
+    return "/v1/apns/:environment/:handle";
+  }
+  const h = HANDLE.exec(path);
+  return h ? `/v1/handles/:handle${h[2] ?? ""}` : "unmatched";
+};
+
 export const createBridgeServer = (
   bridge: Bridge,
-  opts: { maxBodyBytes: number; log: Logger; trustProxy?: boolean },
+  opts: {
+    maxBodyBytes: number;
+    log: Logger;
+    trustProxy?: boolean;
+    metrics?: Metrics;
+    metricsToken?: string;
+  },
 ): Server => {
   let warned = false;
   const addressOf = (req: IncomingMessage): string => {
@@ -64,6 +91,11 @@ export const createBridgeServer = (
   return createServer(async (req, res) => {
     const path = (req.url ?? "/").split("?")[0] as string;
     const method = req.method ?? "GET";
+    const { metrics } = opts;
+    if (metrics) {
+      const known = METHODS.has(method) ? method : "other";
+      res.on("finish", () => metrics.request(routeOf(path), known, res.statusCode));
+    }
     try {
       if (path === "/.well-known/nostr-push-bridge.json") {
         const cors = { "access-control-allow-origin": "*" };
@@ -84,7 +116,16 @@ export const createBridgeServer = (
         return;
       }
       if (path === "/healthz") {
-        send(res, { status: 200, body: { ok: true } });
+        send(res, bridge.health());
+        return;
+      }
+      if (path === "/metrics" && metrics) {
+        const expected = opts.metricsToken ? `Bearer ${opts.metricsToken}` : undefined;
+        if (expected && !safeEqual(req.headers.authorization ?? "", expected)) {
+          send(res, { status: 401, body: { error: "auth" } });
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/plain; version=0.0.4" }).end(metrics.text());
         return;
       }
       const d = DELIVERY.exec(path);

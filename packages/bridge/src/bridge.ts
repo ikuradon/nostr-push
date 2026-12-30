@@ -74,7 +74,7 @@ const isP256Point = (s: unknown): s is string => {
   }
 };
 
-const safeEqual = (a: string, b: string): boolean => {
+export const safeEqual = (a: string, b: string): boolean => {
   const x = Buffer.from(a);
   const y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
@@ -126,6 +126,21 @@ export class Bridge {
   /** `/.well-known/nostr-push-bridge.json`: current and previous signing keys. */
   keyDocument(): { pubkeys: string[] } {
     return { pubkeys: [this.pubkey, ...this.#c.previousPubkeys.filter((p) => p !== this.pubkey)] };
+  }
+
+  /**
+   * `/healthz`: whether the bridge can do its work, which takes a table it can write and a key for
+   * at least one environment. It does not ask Apple: a key that Apple refuses shows in the log
+   * and the metrics.
+   */
+  health(): BridgeResult {
+    const database = this.#store.writable();
+    const keys = {
+      production: this.#c.apns?.keys.production !== undefined,
+      sandbox: this.#c.apns?.keys.sandbox !== undefined,
+    };
+    const ok = database && (keys.production || keys.sandbox);
+    return { status: ok ? 200 : 503, body: { ok, database, keys } };
   }
 
   endpointOf(row: Pick<HandleRow, "environment" | "handle">): string {

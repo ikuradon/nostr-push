@@ -268,6 +268,27 @@ export class HandleStore {
     return went;
   }
 
+  /** Whether the table can be changed: also a full disk shows only when something is written. */
+  writable(): boolean {
+    try {
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** How many handles there are of each kind. */
+  counts(): { environment: string; state: string; n: number }[] {
+    return this.db
+      .prepare(
+        `SELECT environment, COUNT(*) AS n, CASE WHEN over_at IS NOT NULL THEN 'over'
+           WHEN verified = 1 THEN 'confirmed' ELSE 'unconfirmed' END AS state
+         FROM handles GROUP BY environment, state ORDER BY environment, state`,
+      )
+      .all() as { environment: string; state: string; n: number }[];
+  }
+
   close(): void {
     this.db.close();
   }

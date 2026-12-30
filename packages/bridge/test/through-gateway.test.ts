@@ -120,7 +120,7 @@ describe("through a gateway to Apple and back", () => {
     await arrives("four");
   });
 
-  it("leaves no secret, person or place in the bridge's log of all that", async () => {
+  it("leaves no secret, person or place in the bridge's log, metrics and health", async () => {
     await arrives("private words");
     const first = phone.deviceToken;
     phone.deviceToken = Phone.newDeviceToken();
@@ -139,7 +139,11 @@ describe("through a gateway to Apple and back", () => {
     await phone.request("DELETE", "");
     expect(world.logs.length).toBeGreaterThan(5);
     const { received } = world.apple.production;
-    const log = world.logs.join("\n");
+    const [metrics, health] = await Promise.all(
+      ["/metrics", "/healthz"].map(async (path) => (await fetch(`${world.base}${path}`)).text()),
+    );
+    expect(metrics).toContain('push="alert",status="410",reason="Unregistered"} 1');
+    const log = [...world.logs, metrics, health].join("\n");
     for (const needle of [
       handle,
       handle_secret,

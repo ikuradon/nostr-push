@@ -4,6 +4,7 @@ export * from "./config.ts";
 export * from "./envelope.ts";
 export * from "./limits.ts";
 export * from "./log.ts";
+export * from "./metrics.ts";
 export * from "./run.ts";
 export * from "./server.ts";
 export * from "./store.ts";

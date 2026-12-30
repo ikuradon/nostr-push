@@ -54,6 +54,11 @@ it("starts with the published limits, without a password, and refuses a limit of
   );
 });
 
+it("refuses a password for the metrics that can be guessed", () => {
+  expect(loadConfig(base).metricsToken).toBe("");
+  expect(() => loadConfig({ ...base, METRICS_TOKEN: "short" })).toThrow(/at least 16/);
+});
+
 describe("the words iOS shows when the extension does not run", () => {
   it("come from the settings; each is its own key unless it is given one", () => {
     expect(loadConfig(base).alert).toEqual({

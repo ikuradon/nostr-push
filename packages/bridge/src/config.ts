@@ -62,6 +62,8 @@ export interface BridgeConfig {
   maxEnvelopeBytes: number;
   /** Largest Web Push body accepted. */
   maxBodyBytes: number;
+  /** If not empty, `/metrics` needs it as a bearer token. */
+  metricsToken: string;
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
 }
@@ -96,6 +98,7 @@ export const makeConfig = (
   proofTtlSeconds: 600,
   maxEnvelopeBytes: 4096,
   maxBodyBytes: 4096,
+  metricsToken: "",
   logSalt: "",
   logLevel: "info",
   ...over,
@@ -208,6 +211,10 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
     }
     return n;
   };
+  const metricsToken = env.METRICS_TOKEN ?? "";
+  if (metricsToken !== "" && metricsToken.length < 16) {
+    throw new Error("METRICS_TOKEN must be at least 16 characters");
+  }
   const level = env.LOG_LEVEL ?? "info";
   if (!["debug", "info", "warn", "error"].includes(level)) {
     throw new Error("LOG_LEVEL must be debug, info, warn or error");
@@ -237,6 +244,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
     proofTtlSeconds,
     maxEnvelopeBytes,
     maxBodyBytes: int(env.MAX_BODY_BYTES, 4096),
+    metricsToken,
     // Without a salt anybody with a list of handles could find them in the log.
     logSalt: env.LOG_SALT || randomId(128),
     logLevel: level as BridgeConfig["logLevel"],

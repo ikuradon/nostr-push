@@ -14,7 +14,7 @@ import {
 import { BridgeVerifier, httpKeyFetcher, type KeyFetcher } from "./bridge.ts";
 import { Callbacks } from "./callbacks.ts";
 import type { GatewayConfig } from "./config.ts";
-import { type ConnRole, Store, type SubscriptionRow } from "./db.ts";
+import { type CallbackFault, type ConnRole, Store, type SubscriptionRow } from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
@@ -24,6 +24,7 @@ import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
+import { Asker } from "./relay/asker.ts";
 import { neededLists } from "./relay/lists.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
 
@@ -32,6 +33,14 @@ export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
 
 /** Diagnostics message for a stored `dm` preference while DM notifications are off. */
 export const DM_OFF_MESSAGE = "dm notifications are not offered by this gateway";
+
+/** Diagnostics messages for `callback-degraded`: what was wrong with the relay's last call. */
+export const FAULT_MESSAGES: Record<CallbackFault, string> = {
+  other_relay: "the relay calls itself by another name than the one registered",
+  no_event: "the relay calls without the event, and the gateway could not read it there",
+  invalid: "the relay sent an event whose id or signature is wrong",
+  not_addressed: "the relay sent an event that is not for this user",
+};
 
 export interface GatewayOptions {
   logger?: Logger;
@@ -56,6 +65,8 @@ export class Gateway {
   readonly callbacks: Callbacks;
   /** What relays posted there. */
   readonly inbox: Inbox;
+  /** Asks those relays for single events. */
+  readonly asker: Asker;
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
@@ -86,21 +97,35 @@ export class Gateway {
       now: this.now,
       onGone: (sub) => this.#forEachWatcher((w) => w.removeSubscription(sub.id)),
     });
+    const attached = (relay: string) => this.watchers.find((w) => w.url === relay);
     this.intake = new Intake({
       store: this.store,
       config,
       policy: this.policy,
-      anonymousLookup: (relay, id) =>
-        this.watchers.find((w) => w.url === relay)?.anonymousLookup(id) ?? Promise.resolve(false),
+      anonymousLookup: async (relay, id) => {
+        const watcher = attached(relay);
+        return watcher
+          ? ((await watcher.anonymousLookup(id)) ?? null) !== null
+          : this.asker.isPublic(relay, id);
+      },
       metrics: this.metrics,
       logger: this.logger,
       onQueued: () => this.sender.kick(),
       now: this.now,
       privateMutes: this.privateMutes,
     });
+    this.asker = new Asker({
+      timeoutMs: config.timing.anonymousFetchTimeoutMs,
+      lingerMs: config.timing.anonymousLingerMs,
+      concurrency: config.reqPlanning.maxConcurrentLookups,
+      // Not `allowPrivateRelays`: that is for the operator's own relays, and users name these.
+      allowPrivate: config.allowInsecureEndpoints,
+    });
     this.inbox = new Inbox({
       store: this.store,
       intake: this.intake,
+      isAttached: (relay) => attached(relay) !== undefined,
+      ask: (relay, id) => attached(relay)?.anonymousLookup(id) ?? this.asker.event(relay, id),
       metrics: this.metrics,
       logger: this.logger,
       now: this.now,
@@ -233,8 +258,10 @@ export class Gateway {
       this.server.close(() => resolve());
       this.server.closeAllConnections();
     });
-    await Promise.all(this.watchers.map((w) => w.stop()));
+    // First, so that what it has asked the relays is still answered.
     await this.inbox.stop();
+    this.asker.stop();
+    await Promise.all(this.watchers.map((w) => w.stop()));
     await this.sender.stop();
     this.store.setMeta("last_alive", String(this.now()));
     this.policy.close();
@@ -375,13 +402,16 @@ export class Gateway {
       }
     }
     for (const c of this.config.acceptNip9a ? this.store.listCallbacks(sub.id) : []) {
-      const callback = c.verified_at === null ? "callback-pending" : "callback-verified";
+      const asked = c.verified_at === null ? "callback-pending" : "callback-verified";
+      const callback = c.fault === null ? asked : "callback-degraded";
+      const message = c.fault === null ? null : FAULT_MESSAGES[c.fault];
       const attached = relays.find((r) => r.url === c.relay);
       if (attached) {
         attached.sources.push("nip9a");
         attached.state.callback = callback;
+        attached.message ??= message;
       } else {
-        relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message: null });
+        relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message });
       }
     }
     const gap = this.store.getGap(sub.id);

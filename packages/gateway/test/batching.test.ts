@@ -174,7 +174,7 @@ describe("C1 relay limits", () => {
       ...stored.map((e) => watcher().anonymousLookup(e.id)),
       watcher().anonymousLookup("00".repeat(32)),
     ]);
-    expect(results).toEqual([...stored.map(() => true), false]);
+    expect(results.map((e) => e?.id)).toEqual([...stored.map((e) => e.id), undefined]);
     expect(h.relay.peakLookups).toBe(2);
     expect(watcher().planning().queuedLookups).toBe(0);
   });

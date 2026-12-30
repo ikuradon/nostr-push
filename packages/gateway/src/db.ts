@@ -68,6 +68,9 @@ export interface QueueRow {
   created_at: number;
 }
 
+/** What was wrong with a relay's last call (NIP-WP `callback-degraded`). */
+export type CallbackFault = "other_relay" | "no_event" | "invalid" | "not_addressed";
+
 /** A NIP-9A callback: the address one relay calls for one subscription (`callbacks.ts`). */
 export interface CallbackRow {
   /** SHA-256 of the secret in the address. */
@@ -79,6 +82,8 @@ export interface CallbackRow {
   nonce: string;
   /** When the relay first fetched the challenge. */
   verified_at: number | null;
+  /** `null` once a call is in order again. */
+  fault: CallbackFault | null;
   /** Of its subscription. */
   status: SubscriptionStatus;
   expires_at: number;
@@ -190,14 +195,14 @@ CREATE TABLE IF NOT EXISTS storm (
 CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS callbacks (
   hash TEXT PRIMARY KEY, sub_id TEXT NOT NULL, relay TEXT NOT NULL, nonce TEXT NOT NULL,
-  verified_at INTEGER,
+  verified_at INTEGER, fault TEXT,
   UNIQUE (sub_id, relay)
 );
 CREATE TABLE IF NOT EXISTS callback_bodies (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sub_id TEXT NOT NULL, relay TEXT NOT NULL,
   body TEXT NOT NULL, received_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS callback_bodies_relay ON callback_bodies(relay);
+CREATE INDEX IF NOT EXISTS callback_bodies_callback ON callback_bodies(sub_id, relay);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -865,8 +870,17 @@ export class Store {
   /** A new address for a callback, which its relay has yet to ask for a challenge. */
   renewCallback(subId: string, relay: string, hash: string): void {
     this.db
-      .prepare("UPDATE callbacks SET hash = ?, verified_at = NULL WHERE sub_id = ? AND relay = ?")
+      .prepare(
+        `UPDATE callbacks SET hash = ?, verified_at = NULL, fault = NULL
+         WHERE sub_id = ? AND relay = ?`,
+      )
       .run(hash, subId, relay);
+  }
+
+  setCallbackFault(subId: string, relay: string, fault: CallbackFault | null): void {
+    this.db
+      .prepare("UPDATE callbacks SET fault = ? WHERE sub_id = ? AND relay = ? AND fault IS NOT ?")
+      .run(fault, subId, relay, fault);
   }
 
   verifyCallback(hash: string, now: number): void {
@@ -880,22 +894,28 @@ export class Store {
       .run(subId, relay, body, now);
   }
 
-  /** The oldest body of a relay after `id`. */
-  nextCallbackBody(relay: string, id: number): CallbackBodyRow | undefined {
+  /** The oldest body of a callback after `id`. */
+  nextCallbackBody(subId: string, relay: string, id: number): CallbackBodyRow | undefined {
     return this.db
-      .prepare("SELECT * FROM callback_bodies WHERE relay = ? AND id > ? ORDER BY id LIMIT 1")
-      .get(relay, id) as CallbackBodyRow | undefined;
+      .prepare(
+        `SELECT * FROM callback_bodies WHERE sub_id = ? AND relay = ? AND id > ?
+         ORDER BY id LIMIT 1`,
+      )
+      .get(subId, relay, id) as CallbackBodyRow | undefined;
   }
 
   deleteCallbackBody(id: number): void {
     this.db.prepare("DELETE FROM callback_bodies WHERE id = ?").run(id);
   }
 
-  waitingCallbackBodies(): { bytes: number; relays: string[] } {
-    const rows = this.db
-      .prepare("SELECT relay, SUM(octet_length(body)) AS bytes FROM callback_bodies GROUP BY relay")
-      .all() as { relay: string; bytes: number }[];
-    return { bytes: rows.reduce((n, r) => n + r.bytes, 0), relays: rows.map((r) => r.relay) };
+  /** The bodies that wait, by callback. */
+  waitingCallbackBodies(): { sub_id: string; relay: string; count: number; bytes: number }[] {
+    return this.db
+      .prepare(
+        `SELECT sub_id, relay, COUNT(*) AS count, SUM(octet_length(body)) AS bytes
+         FROM callback_bodies GROUP BY sub_id, relay`,
+      )
+      .all() as { sub_id: string; relay: string; count: number; bytes: number }[];
   }
 
   /**

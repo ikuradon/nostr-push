@@ -40,6 +40,8 @@ export interface IntakeContext {
   group: FilterGroup;
   /** Which REQ brought it, or that the relay called with it (NIP-9A). */
   conn: "anon" | "priv" | "callback";
+  /** Of a callback's event: whether everybody may read it; `ask` the relay that called. */
+  isPublic?: boolean | "ask";
   /**
    * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
    * after a failed commit on the REQ, which keeps the checkpoint frozen. A function is
@@ -106,7 +108,7 @@ export interface IntakeDeps {
   store: Store;
   config: GatewayConfig;
   policy: ReadPolicy;
-  /** Anonymous read of one event id from the relay (the "anonymous read" of GUIDE §1.6). */
+  /** Whether an anonymous read finds the event on the relay (GUIDE §1.6). */
   anonymousLookup: (relay: string, id: string) => Promise<boolean>;
   metrics: Metrics;
   logger: Logger;
@@ -187,7 +189,7 @@ export class Intake {
       anonymousReadable = !protectedEvent;
     } else if (ctx.conn === "callback") {
       // The relay called for this user, so they may read it. Whether everybody may, it has not
-      // said: the push names neither the sender nor the text.
+      // said: it is asked below, once it is clear that the event will be told.
       recipientMay = true;
     } else {
       if (PUBLIC_KINDS.includes(event.kind) && !protectedEvent) {
@@ -251,6 +253,16 @@ export class Intake {
         }
       });
       return "stale";
+    }
+
+    if (ctx.isPublic === "ask" && category !== "dm" && !protectedEvent) {
+      anonymousReadable = await this.#d.anonymousLookup(ctx.relay, event.id);
+      await this.turn();
+      if (store.isSeen(sub.id, event.id)) {
+        return "duplicate";
+      }
+    } else if (ctx.isPublic === true) {
+      anonymousReadable = true;
     }
 
     const payload: EventPayload = {

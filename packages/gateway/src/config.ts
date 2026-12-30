@@ -154,6 +154,11 @@ export interface GatewayTiming {
   senderPollMs: number;
   /** Anonymous readability lookup timeout (milliseconds). */
   anonymousFetchTimeoutMs: number;
+  /**
+   * How long the connection for such a question to a relay that calls (NIP-9A) stays open after
+   * the last one, and how long a relay that gave no answer is not asked again (milliseconds).
+   */
+  anonymousLingerMs: number;
 }
 
 export const DEFAULT_TIMING: GatewayTiming = {
@@ -167,6 +172,7 @@ export const DEFAULT_TIMING: GatewayTiming = {
   maintenanceIntervalSeconds: 60,
   senderPollMs: 250,
   anonymousFetchTimeoutMs: 3000,
+  anonymousLingerMs: 30000,
 };
 
 export const DEFAULT_LIMITS: Required<GatewayLimits> = {

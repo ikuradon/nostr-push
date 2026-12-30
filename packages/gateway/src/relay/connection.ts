@@ -55,7 +55,8 @@ export interface ConnectionOptions {
   url: string;
   /** Signs the NIP-42 AUTH event; absent for anonymous connections. */
   signAuth?: (t: EventTemplate) => NostrEvent;
-  logger: Logger;
+  /** Absent for relays that users name: the log does not say which those are. */
+  logger?: Logger;
   label: "anon" | "priv";
   /** Operator exception: allow `ws:` and private addresses (colocated relay). */
   allowPrivate?: boolean;
@@ -155,6 +156,8 @@ export class RelayConnection {
   challenged = false;
   /** A challenge was answered and its `OK` has not arrived yet. */
   authPending = false;
+  /** Characters the relay may still send before it is hung up on; no limit when absent. */
+  allowance: number | undefined;
   /** Challenges answered on the current socket: a REQ sent before the latest is stale. */
   authEpoch = 0;
   #ws: WebSocket | undefined;
@@ -185,14 +188,19 @@ export class RelayConnection {
     this.#connect();
   }
 
-  stop(): void {
+  /** `abrupt`: without waiting for the relay to say goodbye. */
+  stop(abrupt = false): void {
     this.#stopped = true;
     clearTimeout(this.#timer);
     this.#ready = false;
     this.state = "disconnected";
     this.authPending = false;
     try {
-      this.#ws?.close();
+      if (abrupt) {
+        this.#ws?.terminate();
+      } else {
+        this.#ws?.close();
+      }
     } catch {
       // ignore
     }
@@ -264,7 +272,7 @@ export class RelayConnection {
     } catch (e) {
       if (e instanceof RelayRefused) {
         this.refused = e.message;
-        this.#opts.logger.warn("relay refused by policy", { relay: this.url, reason: e.message });
+        this.#opts.logger?.warn("relay refused by policy", { relay: this.url, reason: e.message });
       }
       this.#scheduleReconnect();
       return;
@@ -286,7 +294,17 @@ export class RelayConnection {
       this.readyAt = unixNow();
       this.#handlers.onReady();
     };
-    ws.onmessage = (m) => this.#onMessage(typeof m.data === "string" ? m.data : String(m.data));
+    ws.onmessage = (m) => {
+      const data = typeof m.data === "string" ? m.data : String(m.data);
+      if (this.allowance !== undefined) {
+        this.allowance -= data.length;
+        if (this.allowance < 0) {
+          ws.terminate();
+          return;
+        }
+      }
+      this.#onMessage(data);
+    };
     ws.onclose = () => {
       if (this.#ws !== ws) {
         return;

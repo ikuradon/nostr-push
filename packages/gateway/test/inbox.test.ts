@@ -104,8 +104,16 @@ describe("a relay that calls", () => {
     const p = await phone();
     const wrap = note(carol, [["p", A]], "closed", unixNow() - 86400, 1059);
     await p.relay.publish(wrap);
+    // Another event is not told when it comes more than an hour late.
+    h.gateway.store.updateSubscription(p.settings.id, { created_at: unixNow() - 86400 });
+    const stale = () =>
+      h.gateway.metrics.get("nostr_push_events_evaluated_total", { outcome: "stale" });
+    const before = stale();
+    const [late, fine] = [7300, 3000].map((s) => note(bob, [["p", A]], "hello", unixNow() - s));
+    await p.relay.publish(late as NostrEvent, fine as NostrEvent);
     await settled();
-    expect(p.rang()).toEqual([wrap.id]);
+    expect(p.rang()).toEqual(ids(wrap, fine as NostrEvent));
+    expect(stale() - before).toBe(1);
   });
 
   it("one event rings once: sent twice, sent again after an answer that got lost, or watched too", async () => {
@@ -184,10 +192,9 @@ describe("a relay that calls", () => {
   it("a flood at one address is slowed there and holds up no other", async () => {
     const [loud, calm] = [await phone(), await phone(R2)];
     loud.relay.tries = 1;
-    const forged = { ...toAlice(), content: "forged" };
-    for (let i = 0; i < 150; i++) {
-      await loud.relay.post(loud.callback, { id: forged.id, relay: R1, event: forged });
-    }
+    loud.relay.times = 150;
+    loud.relay.forge = (e) => ({ ...e, content: "forged" });
+    await loud.relay.publish(toAlice());
     const { answers } = loud.relay;
     expect(answers.slice(0, 120)).toEqual(Array(120).fill(200));
     expect(answers).toContain(429);

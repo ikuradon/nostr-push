@@ -7,14 +7,17 @@ import {
   DM_KINDS,
   isLowerHex,
   type NostrEvent,
+  sameRelay,
+  tagValues,
   tryNormalizeRelayUrl,
   verifyEvent,
 } from "@nostr-push/protocol";
-import type { CallbackBodyRow, CallbackRow, Store } from "./db.ts";
+import type { CallbackBodyRow, CallbackFault, CallbackRow, Store, SubscriptionRow } from "./db.ts";
 import { ApiError, badRequest } from "./http/errors.ts";
-import type { Intake } from "./intake.ts";
+import type { Intake, IntakeContext } from "./intake.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
+import type { Answer } from "./relay/lookups.ts";
 
 /** A body holds one event; what relays accept is far below this. */
 export const MAX_CALLBACK_BODY = 256 * 1024;
@@ -28,13 +31,17 @@ const MAX_WAITING_BYTES = 64 * 1024 * 1024;
 export interface InboxDeps {
   store: Store;
   intake: Intake;
+  /** Asks a relay for one event by its id, as anybody could. */
+  ask: (relay: string, id: string) => Promise<Answer>;
+  /** May be asked without the user's consent (NIP-WP `refetch`). */
+  isAttached: (relay: string) => boolean;
   metrics: Metrics;
   logger: Logger;
   now: () => number;
 }
 
 /** Why a body is dropped for good. */
-type Dropped = "other_relay" | "inactive" | "no_event" | "invalid" | "too_old";
+type Dropped = CallbackFault | "inactive" | "too_old";
 
 interface Delivery {
   id: string;
@@ -57,7 +64,7 @@ const parseDelivery = (text: string | undefined): Delivery => {
 
 export class Inbox {
   readonly #d: InboxDeps;
-  /** Relays whose bodies are being worked off. */
+  /** Callbacks whose bodies are being worked off, by subscription and relay. */
   readonly #lanes = new Map<string, Promise<void>>();
   #waitingBytes = 0;
   #stopped = false;
@@ -76,10 +83,10 @@ export class Inbox {
 
   /** Takes in a body for `callback`. When it returns, the relay need not send it again. */
   take(callback: CallbackRow, text: string | undefined): void {
-    const { store, metrics, logger } = this.#d;
+    const { store, metrics, logger, now } = this.#d;
     const { relay } = parseDelivery(text);
     if (tryNormalizeRelayUrl(relay) !== callback.relay) {
-      this.#drop("other_relay");
+      this.#faulty(callback, "other_relay");
       return;
     }
     if (callback.status !== "active") {
@@ -93,7 +100,7 @@ export class Inbox {
       throw later();
     }
     try {
-      store.addCallbackBody(callback.sub_id, callback.relay, body, this.#d.now());
+      store.addCallbackBody(callback.sub_id, callback.relay, body, now());
     } catch (e) {
       // A full disk, a busy database: whatever it was, the relay has to come again.
       logger.error("callback body not stored", { sub: callback.sub_id, error: e });
@@ -101,7 +108,7 @@ export class Inbox {
     }
     this.#waitingBytes += bytes;
     metrics.inc("nostr_push_callback_bodies_stored_total");
-    this.#work(callback.relay);
+    this.#work(callback.sub_id, callback.relay);
   }
 
   /**
@@ -112,10 +119,10 @@ export class Inbox {
     const { store, now } = this.#d;
     const old = store.dropCallbackBodies(now() - KEEP_SECONDS, now());
     this.#drop("too_old", old);
-    const { bytes, relays } = store.waitingCallbackBodies();
-    this.#waitingBytes = bytes;
-    for (const relay of relays) {
-      this.#work(relay);
+    const waiting = store.waitingCallbackBodies();
+    this.#waitingBytes = waiting.reduce((n, w) => n + w.bytes, 0);
+    for (const { sub_id, relay } of waiting) {
+      this.#work(sub_id, relay);
     }
   }
 
@@ -130,12 +137,20 @@ export class Inbox {
     }
   }
 
+  /** Drops a body that shows something wrong with the relay's calls, which the user can see. */
+  #faulty(at: { sub_id: string; relay: string }, fault: CallbackFault): void {
+    this.#d.store.setCallbackFault(at.sub_id, at.relay, fault);
+    this.#drop(fault);
+  }
+
   /**
-   * Works off the bodies of a relay in the order they came, after the answer to the relay. Each
-   * relay has a lane of its own: what is slow about one holds up nobody else.
+   * Works off the bodies of a callback in the order they came, after the answer to the relay.
+   * Each has a lane of its own: neither a slow relay nor somebody whose address is flooded
+   * holds up anybody else.
    */
-  #work(relay: string): void {
-    if (this.#lanes.has(relay)) {
+  #work(subId: string, relay: string): void {
+    const key = `${subId} ${relay}`;
+    if (this.#lanes.has(key)) {
       return;
     }
     const lane = new Promise((resolve) => setImmediate(resolve))
@@ -143,50 +158,80 @@ export class Inbox {
         const { store, logger } = this.#d;
         let last = 0;
         while (!this.#stopped) {
-          const row = store.nextCallbackBody(relay, last);
+          const row = store.nextCallbackBody(subId, relay, last);
           if (!row) {
             break;
           }
           last = row.id;
           try {
-            await this.#judge(row);
-            store.deleteCallbackBody(row.id);
-            this.#waitingBytes -= Buffer.byteLength(row.body);
+            // What is not settled stays for the next sweep, and the others go on.
+            if (await this.#judge(row)) {
+              store.deleteCallbackBody(row.id);
+              this.#waitingBytes -= Buffer.byteLength(row.body);
+            }
           } catch (e) {
-            // It stays for the next sweep, and the others go on.
             logger.error("callback body not worked off", { sub: row.sub_id, error: e });
           }
         }
       })
       .catch((e: unknown) => this.#d.logger.error("callback bodies not read", { error: e }))
-      .finally(() => this.#lanes.delete(relay));
-    this.#lanes.set(relay, lane);
+      .finally(() => this.#lanes.delete(key));
+    this.#lanes.set(key, lane);
   }
 
-  async #judge(row: CallbackBodyRow): Promise<void> {
-    const { store, intake } = this.#d;
+  /** Whether the relay may be asked for the event it called with. */
+  #mayAsk(sub: SubscriptionRow, relay: string): boolean {
+    return (
+      this.#d.isAttached(relay) ||
+      sub.relays.nip9a.some((a) => a.refetch && sameRelay(a.url, relay))
+    );
+  }
+
+  /** Judges the event of a body. False: only later can it be told. */
+  async #judge(row: CallbackBodyRow): Promise<boolean> {
+    const { store, intake, ask } = this.#d;
+    const { id, event: sent } = parseDelivery(row.body);
     // A signature takes a millisecond or two, and anybody can send a hundred wrong ones.
     await intake.turn();
-    const sub = store.getSubscription(row.sub_id);
-    if (sub?.status !== "active") {
-      this.#drop("inactive");
-      return;
+    let sub = this.#active(row);
+    let event = sent;
+    let isPublic: IntakeContext["isPublic"] = sub && this.#mayAsk(sub, row.relay) ? "ask" : false;
+    if (sub && (event === undefined || event === null)) {
+      if (store.isSeen(sub.id, id)) {
+        return true;
+      }
+      event = isPublic === "ask" ? await ask(row.relay, id) : null;
+      if (event === undefined) {
+        return false;
+      }
+      if (event === null) {
+        this.#faulty(row, "no_event");
+        return true;
+      }
+      isPublic = true;
+      await intake.turn();
+      sub = this.#active(row);
     }
-    const { id, event } = parseDelivery(row.body);
-    if (event === undefined || event === null) {
-      this.#drop("no_event");
-      return;
+    if (!sub) {
+      this.#drop("inactive");
+      return true;
     }
     if ((event as Partial<NostrEvent>).id !== id || !verifyEvent(event)) {
-      this.#drop("invalid");
-      return;
+      this.#faulty(row, "invalid");
+      return true;
     }
+    if (event.pubkey !== sub.pubkey && !tagValues(event, "p").includes(sub.pubkey)) {
+      this.#faulty(row, "not_addressed");
+      return true;
+    }
+    store.setCallbackFault(row.sub_id, row.relay, null);
     await intake.process(
       {
         sub,
         relay: row.relay,
         group: DM_KINDS.includes(event.kind) ? "dm" : "public",
         conn: "callback",
+        isPublic,
         primary: false,
         phase: "live",
         checkpoint: undefined,
@@ -194,5 +239,11 @@ export class Inbox {
       },
       event,
     );
+    return true;
+  }
+
+  #active(row: CallbackBodyRow): SubscriptionRow | undefined {
+    const sub = this.#d.store.getSubscription(row.sub_id);
+    return sub?.status === "active" ? sub : undefined;
   }
 }

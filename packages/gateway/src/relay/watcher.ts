@@ -53,6 +53,7 @@ import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
 import { RelayConnection } from "./connection.ts";
 import { ListReader, neededLists } from "./lists.ts";
+import { type Answer, Lookups } from "./lookups.ts";
 import { fetchRelayLimits } from "./nip11.ts";
 import {
   budget,
@@ -203,19 +204,6 @@ interface Planned {
   effects: (() => void)[];
 }
 
-interface Lookup {
-  id: string;
-  /** Generation of the anonymous socket the lookup was sent on. */
-  gen: number;
-  resolve: (found: boolean) => void;
-  timer: NodeJS.Timeout;
-}
-
-interface QueuedLookup {
-  id: string;
-  resolve: (found: boolean) => void;
-}
-
 interface Probe {
   id: string;
   conn: Role;
@@ -290,9 +278,8 @@ export class RelayWatcher {
   /** Open (and relay-closed, until dropped) wires by wire id. */
   readonly #wires = new Map<string, Wire>();
   readonly #chains = new Map<string, Promise<unknown>>();
-  readonly #lookups = new Map<string, Lookup>();
-  /** Anonymous-read lookups waiting for a free slot (FIFO). */
-  #lookupQueue: QueuedLookup[] = [];
+  /** Anonymous reads by id, on the anonymous connection. */
+  readonly #lookups: Lookups;
   /** Consecutive failed attempts per logical REQ (non-auth CLOSED, policy errors): backoff. */
   readonly #closedRetries = new Map<string, number>();
   /** Backoff retry per logical REQ (re-targets the current attempt). */
@@ -356,6 +343,11 @@ export class RelayWatcher {
     );
     this.privileged = deps.config.dm || deps.config.privilegedPublicKinds.length > 0;
     const { timing, reqPlanning } = deps.config;
+    this.#lookups = new Lookups({
+      conn: this.anon,
+      room: () => this.#budget("anon").lookups,
+      timeoutMs: timing.anonymousFetchTimeoutMs,
+    });
     this.#lists = new ListReader({
       room: () => this.#roomForLists(),
       limits: () => this.#limits("anon"),
@@ -399,7 +391,7 @@ export class RelayWatcher {
       clearTimeout(t);
     }
     this.#retryTimers.clear();
-    this.#resolveLookups();
+    this.#lookups.drop();
     this.anon.stop();
     this.priv.stop();
     await Promise.allSettled([...this.#chains.values()]);
@@ -455,19 +447,6 @@ export class RelayWatcher {
       return "auth";
     }
     return c.state === "open" && !c.challenged ? "unverified" : "none";
-  }
-
-  #resolveLookups(): void {
-    for (const l of this.#lookups.values()) {
-      clearTimeout(l.timer);
-      l.resolve(false);
-    }
-    this.#lookups.clear();
-    const queued = this.#lookupQueue;
-    this.#lookupQueue = [];
-    for (const q of queued) {
-      q.resolve(false);
-    }
   }
 
   #handlers(c: Role) {
@@ -562,7 +541,7 @@ export class RelayWatcher {
         this.#softCaps[c].clear();
         this.#probes = this.#probes.filter((p) => p.conn !== c);
         if (c === "anon") {
-          this.#resolveLookups();
+          this.#lookups.drop();
           this.#lists.disconnected();
         }
       },
@@ -750,7 +729,7 @@ export class RelayWatcher {
         this.#flush(c);
       }
     }
-    this.#pumpLookups();
+    this.#lookups.pump();
     if (this.#lists.open !== this.#roomForLists()) {
       this.#lists.ask();
     }
@@ -1465,19 +1444,8 @@ export class RelayWatcher {
     }
     if (reqId.startsWith("lk:")) {
       // Anonymous-read lookups count only on the anonymous socket they were sent on.
-      const lookup = this.#lookups.get(reqId);
-      if (
-        conn === "anon" &&
-        lookup &&
-        lookup.gen === this.anon.generation &&
-        (raw as { id?: unknown })?.id === lookup.id &&
-        verifyEvent(raw)
-      ) {
-        clearTimeout(lookup.timer);
-        this.#lookups.delete(reqId);
-        this.anon.close(reqId);
-        lookup.resolve(true);
-        this.#pumpLookups();
+      if (conn === "anon") {
+        this.#lookups.onEvent(reqId, raw);
       }
       return;
     }
@@ -1594,13 +1562,8 @@ export class RelayWatcher {
       return;
     }
     if (reqId.startsWith("lk:")) {
-      const lookup = this.#lookups.get(reqId);
-      if (conn === "anon" && lookup && lookup.gen === this.anon.generation) {
-        clearTimeout(lookup.timer);
-        this.#lookups.delete(reqId);
-        this.anon.close(reqId);
-        lookup.resolve(false);
-        this.#pumpLookups();
+      if (conn === "anon") {
+        this.#lookups.onEose(reqId);
       }
       return;
     }
@@ -1745,12 +1708,8 @@ export class RelayWatcher {
       return;
     }
     if (reqId.startsWith("lk:")) {
-      const lookup = this.#lookups.get(reqId);
-      if (conn === "anon" && lookup) {
-        clearTimeout(lookup.timer);
-        this.#lookups.delete(reqId);
-        lookup.resolve(false);
-        this.#pumpLookups();
+      if (conn === "anon") {
+        this.#lookups.onClosed(reqId, message);
       }
       return;
     }
@@ -1833,7 +1792,7 @@ export class RelayWatcher {
       return false;
     }
     const probes = this.#probes.filter((p) => p.conn === conn && p.gen === c.generation).length;
-    const lookups = conn === "anon" ? this.#lookups.size + (this.#lists.open ? 1 : 0) : 0;
+    const lookups = conn === "anon" ? this.#lookups.open + (this.#lists.open ? 1 : 0) : 0;
     const accepted = others + probes + lookups;
     if (accepted >= this.#limits(conn).maxSubscriptions) {
       return false;
@@ -1894,35 +1853,11 @@ export class RelayWatcher {
 
   /**
    * Anonymous read of one event id on the unauthenticated connection: confirms that the
-   * public may read it (GUIDE §1.6). Only an answer on that same socket counts. At most the
-   * connection's lookup budget are open at once; the others wait in order, and the timeout
-   * counts from the lookup's send.
+   * public may read it (GUIDE §1.6). At most the connection's lookup budget are open at once,
+   * and the timeout counts from the lookup's send.
    */
-  anonymousLookup(id: string): Promise<boolean> {
-    if (!this.anon.ready) {
-      return Promise.resolve(false);
-    }
-    return new Promise((resolve) => {
-      this.#lookupQueue.push({ id, resolve });
-      this.#pumpLookups();
-    });
-  }
-
-  #pumpLookups(): void {
-    const L = this.#budget("anon").lookups;
-    while (this.anon.ready && this.#lookups.size < L && this.#lookupQueue.length > 0) {
-      const { id, resolve } = this.#lookupQueue.shift() as QueuedLookup;
-      const reqId = `lk:${++this.#seq}`;
-      const timer = setTimeout(() => {
-        this.#lookups.delete(reqId);
-        this.anon.close(reqId);
-        resolve(false);
-        this.#pumpLookups();
-      }, this.#d.config.timing.anonymousFetchTimeoutMs);
-      timer.unref();
-      this.#lookups.set(reqId, { id, gen: this.anon.generation, resolve, timer });
-      this.anon.req(reqId, [{ ids: [id], limit: 1 }]);
-    }
+  anonymousLookup(id: string): Promise<Answer> {
+    return this.anon.ready ? this.#lookups.ask(id) : Promise.resolve(undefined);
   }
 
   /** Diagnostic state per enabled group, from every REQ the group needs on this relay. */
@@ -2031,7 +1966,7 @@ export class RelayWatcher {
         priv: this.#limits("priv").maxSubscriptions,
       },
       unplaced: this.#unplaced.anon + this.#unplaced.priv,
-      queuedLookups: this.#lookupQueue.length,
+      queuedLookups: this.#lookups.queued,
     };
   }
 }

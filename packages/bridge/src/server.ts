@@ -47,9 +47,21 @@ const HANDLE = /^\/v1\/handles\/([A-Za-z0-9_-]{1,64})(\/proof|\/token|\/verify)?
 
 export const createBridgeServer = (
   bridge: Bridge,
-  opts: { maxBodyBytes: number; log: Logger },
-): Server =>
-  createServer(async (req, res) => {
+  opts: { maxBodyBytes: number; log: Logger; trustProxy?: boolean },
+): Server => {
+  let warned = false;
+  const addressOf = (req: IncomingMessage): string => {
+    const hop = String(req.headers["x-forwarded-for"] ?? "")
+      .split(",")
+      .at(-1)
+      ?.trim();
+    if (hop && !opts.trustProxy && !warned) {
+      warned = true;
+      opts.log.warn("a request came through a proxy: without TRUST_PROXY=1 all share one limit");
+    }
+    return (opts.trustProxy && hop) || (req.socket.remoteAddress ?? "");
+  };
+  return createServer(async (req, res) => {
     const path = (req.url ?? "/").split("?")[0] as string;
     const method = req.method ?? "GET";
     try {
@@ -90,7 +102,7 @@ export const createBridgeServer = (
       const body = await readBody(req, opts.maxBodyBytes);
       const auth = req.headers.authorization;
       if (path === "/v1/handles" && method === "POST") {
-        send(res, await bridge.issueHandle(auth, json(body)));
+        send(res, await bridge.issueHandle(auth, json(body), addressOf(req)));
         return;
       }
       const h = HANDLE.exec(path);
@@ -101,7 +113,7 @@ export const createBridgeServer = (
           return;
         }
         if (h[2] === "/token" && method === "PUT") {
-          send(res, await bridge.updateToken(handle, auth, json(body)));
+          send(res, await bridge.updateToken(handle, auth, json(body), addressOf(req)));
           return;
         }
         if (h[2] === "/verify" && method === "POST") {
@@ -119,12 +131,18 @@ export const createBridgeServer = (
         send(res, { status: 413, body: { error: "too_large" } }, { connection: "close" });
         return;
       }
+      if (!req.complete) {
+        // The client went away in the middle of its body: nobody to answer, and no fault here.
+        res.destroy();
+        return;
+      }
       opts.log.error("request failed", { error: e instanceof Error ? e.name : "unknown" });
       if (!res.headersSent) {
         send(res, { status: 500, body: { error: "internal" } });
       }
     }
   });
+};
 
 export const listen = async (server: Server, port: number, host: string): Promise<number> => {
   await new Promise<void>((resolve) => server.listen(port, host, () => resolve()));

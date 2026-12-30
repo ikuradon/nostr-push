@@ -18,6 +18,7 @@ import {
 import { verifyVapidAuthorization } from "@nostr-push/protocol/webpush";
 import type { ApnsResponse, ApnsSender } from "./apns.ts";
 import type { BridgeConfig } from "./config.ts";
+import { Allowance, clientKey } from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { type ApnsEnvironment, type HandleRow, type HandleStore, hashSecret } from "./store.ts";
 
@@ -37,6 +38,16 @@ const error = (
   body: { error: code, ...(message ? { message } : {}) },
   ...(headers ? { headers } : {}),
 });
+
+/**
+ * The one answer to a delivery that is not signed with the key of a handle that works: whether
+ * the handle exists is nobody else's business.
+ */
+const NOT_THE_KEY: BridgeResult = {
+  status: 401,
+  headers: { "www-authenticate": "vapid" },
+  body: { error: "vapid", message: "not signed with the key of a handle this bridge knows" },
+};
 
 /** Possession check: lifetime of a challenge code and wrong answers before it is dropped. */
 export const CHALLENGE_TTL_SECONDS = 600;
@@ -89,6 +100,12 @@ export class Bridge {
   readonly pubkey: string;
   /** Per-handle backoff after APNs throttles one device token (unix seconds). */
   readonly #backoff = new Map<string, number>();
+  readonly #byAddress: Allowance;
+  readonly #byDevice: Allowance;
+  readonly #byAddressAndDevice: Allowance;
+  readonly #byMinute: Allowance;
+  /** How long Apple took for the last code. */
+  #codeMs = 0;
 
   constructor(d: BridgeDeps) {
     this.#c = d.config;
@@ -97,6 +114,11 @@ export class Bridge {
     this.#log = d.log;
     this.#now = d.now ?? unixNow;
     this.pubkey = getPublicKey(d.config.secretKey);
+    const l = d.config.limits;
+    this.#byAddress = new Allowance(l.handlesPerAddressHour, 3600);
+    this.#byDevice = new Allowance(l.codesPerDeviceHour, 3600);
+    this.#byAddressAndDevice = new Allowance(l.codesPerDeviceHour, 3600);
+    this.#byMinute = new Allowance(l.codesPerMinute, 60);
   }
 
   /** `/.well-known/nostr-push-bridge.json`: current and previous signing keys. */
@@ -124,9 +146,8 @@ export class Bridge {
   #appAuthorized(authorization: string | undefined): boolean {
     const expected = this.#c.appAuthToken;
     return (
-      expected !== "" &&
-      authorization?.startsWith("Bearer ") === true &&
-      safeEqual(authorization.slice(7), expected)
+      expected === "" ||
+      (authorization?.startsWith("Bearer ") === true && safeEqual(authorization.slice(7), expected))
     );
   }
 
@@ -144,6 +165,38 @@ export class Bridge {
   }
 
   /**
+   * Whether a code may go to `deviceToken` for a caller at `address`. Beyond the limits it is
+   * `429`, but one for the device token is told only for what this address asked for itself:
+   * otherwise a stranger who knows the token could see that its phone was here. When others used
+   * it up the answer is "quiet": everything goes on as usual, and no push is sent.
+   */
+  #admit(address: string, deviceToken: string): "send" | "quiet" | BridgeResult {
+    const now = this.#now();
+    const client = clientKey(address);
+    const both = `${client} ${deviceToken}`;
+    for (const [reason, allowance, key] of [
+      ["address", this.#byAddress, client],
+      ["device", this.#byAddressAndDevice, both],
+      ["bridge", this.#byMinute, ""],
+    ] as const) {
+      const wait = allowance.wait(key, now);
+      if (wait > 0) {
+        this.#log.info("registration refused", { status: 429, reason });
+        return error(429, "rate", { "retry-after": String(wait) });
+      }
+    }
+    this.#byAddress.take(client, now);
+    this.#byAddressAndDevice.take(both, now);
+    this.#byMinute.take("", now);
+    if (this.#byDevice.wait(deviceToken, now) > 0) {
+      this.#log.info("no code sent", { reason: "device" });
+      return "quiet";
+    }
+    this.#byDevice.take(deviceToken, now);
+    return "send";
+  }
+
+  /**
    * Device-possession check: a background (silent) push carrying a one-time code goes to
    * `deviceToken`; only an app instance that receives it can complete `verify`. A background
    * push shows nothing, so an unverified token never sees an alert from this bridge.
@@ -151,6 +204,7 @@ export class Bridge {
   async #challenge(
     row: Pick<HandleRow, "handle" | "environment">,
     deviceToken: string,
+    admitted: "send" | "quiet",
   ): Promise<BridgeResult | undefined> {
     const code = randomId(128);
     this.#store.setChallenge(
@@ -159,6 +213,12 @@ export class Bridge {
       hashSecret(code),
       this.#now() + CHALLENGE_TTL_SECONDS,
     );
+    if (admitted === "quiet") {
+      // An answer that comes sooner than the others would tell what it keeps back.
+      await new Promise((done) => setTimeout(done, this.#codeMs));
+      return undefined;
+    }
+    const started = performance.now();
     let res: ApnsResponse;
     try {
       res = await this.#apns.send({
@@ -173,11 +233,14 @@ export class Bridge {
         payload: JSON.stringify({ aps: { "content-available": 1 }, np_challenge: code }),
       });
     } catch {
+      this.#byDevice.giveBack(deviceToken);
       return error(503, "vendor_unavailable", { "retry-after": "30" });
     }
     if (res.status === 200) {
+      this.#codeMs = performance.now() - started;
       return undefined;
     }
+    this.#byDevice.giveBack(deviceToken);
     if (res.status === 410 || (res.status === 400 && res.reason === "BadDeviceToken")) {
       return error(400, "device_token");
     }
@@ -187,12 +250,16 @@ export class Bridge {
   }
 
   /**
-   * App → bridge: issue a handle bound to one gateway VAPID key. The app authenticates by the
-   * bridge's own means (here a shared token; production bridges use App Attest or accounts),
-   * then proves it receives pushes on the device token (`verify`) before the handle forwards
-   * anything or a `bridge_proof` is issued.
+   * App → bridge: issue a handle bound to one gateway VAPID key. Anybody may ask; the app then
+   * proves that it receives pushes on the device token (`verify`) before the handle forwards
+   * anything or a `bridge_proof` is issued. An attestation of the app (App Attest) would be
+   * checked here, in place of `#appAuthorized`.
    */
-  async issueHandle(authorization: string | undefined, body: unknown): Promise<BridgeResult> {
+  async issueHandle(
+    authorization: string | undefined,
+    body: unknown,
+    address: string,
+  ): Promise<BridgeResult> {
     if (!this.#appAuthorized(authorization)) {
       return error(401, "auth");
     }
@@ -211,6 +278,11 @@ export class Bridge {
       const message = `this bridge has no APNs key for the ${environment} environment`;
       return error(400, "environment_unavailable", undefined, message);
     }
+    const deviceToken = b.device_token.toLowerCase();
+    const admitted = this.#admit(address, deviceToken);
+    if (typeof admitted !== "string") {
+      return admitted;
+    }
     const secret = randomId(256);
     const row = {
       handle: randomId(128),
@@ -220,7 +292,7 @@ export class Bridge {
       now: this.#now(),
     };
     this.#store.insert(row);
-    const failed = await this.#challenge(row, b.device_token.toLowerCase());
+    const failed = await this.#challenge(row, deviceToken, admitted);
     if (failed) {
       this.#store.delete(row.handle);
       return failed;
@@ -263,6 +335,14 @@ export class Bridge {
     if (!safeEqual(hashSecret(b.code), row.challenge_hash)) {
       this.#store.failChallenge(handle, CHALLENGE_MAX_ATTEMPTS);
       return error(403, "challenge");
+    }
+    // Counted only now: before, the number would tell strangers that the device token is known.
+    // The code stays good for the app to revoke another handle and send it again.
+    const deviceToken = row.pending_token as string;
+    const max = this.#c.limits.handlesPerDevice;
+    if (this.#store.countOther(handle, row.environment, deviceToken) >= max) {
+      const message = `this phone has ${max} handles: revoke one it no longer needs`;
+      return error(429, "limit", { "retry-after": "3600" }, message);
     }
     this.#store.completeChallenge(handle, this.#now());
     this.#backoff.delete(handle);
@@ -311,6 +391,7 @@ export class Bridge {
     handle: string,
     authorization: string | undefined,
     body: unknown,
+    address: string,
   ): Promise<BridgeResult> {
     const row = this.#owned(handle, authorization);
     if (!("handle" in row)) {
@@ -325,7 +406,11 @@ export class Bridge {
       this.#store.confirmToken(handle, this.#now());
       return { status: 200, body: { verification: "verified" } };
     }
-    const failed = await this.#challenge(row, token);
+    const admitted = this.#admit(address, token);
+    if (typeof admitted !== "string") {
+      return admitted;
+    }
+    const failed = await this.#challenge(row, token, admitted);
     return failed ?? { status: 202, body: { verification: "pending" } };
   }
 
@@ -357,7 +442,7 @@ export class Bridge {
 
   /**
    * The authentication part of a delivery, run before the body is read: VAPID JWT, known
-   * and verified handle, bound key. Returns the handle row, or the answer to send.
+   * and verified handle, bound key. Returns the handle row, or the one answer to all others.
    */
   async authorizeDelivery(
     environment: string,
@@ -369,17 +454,14 @@ export class Bridge {
       now: this.#now(),
     });
     if (!auth.ok) {
-      return error(401, "vapid", { "www-authenticate": "vapid" });
+      return NOT_THE_KEY;
     }
     const row = this.#store.get(handle);
-    // An unverified handle was never given a proof, so no gateway can know it yet.
-    if (!row || row.environment !== environment || !row.verified) {
-      return error(404, "unknown_handle");
-    }
-    if (canonicalBase64url(auth.key) !== row.vapid_key) {
-      return error(403, "vapid_key");
-    }
-    return row;
+    return row?.verified &&
+      row.environment === environment &&
+      row.vapid_key === canonicalBase64url(auth.key)
+      ? row
+      : NOT_THE_KEY;
   }
 
   /**
@@ -394,11 +476,8 @@ export class Bridge {
   ): Promise<BridgeResult> {
     const handle = authorized.handle;
     const row = this.#store.get(handle);
-    if (!row || row.environment !== authorized.environment || !row.verified) {
-      return error(404, "unknown_handle");
-    }
-    if (row.vapid_key !== authorized.vapid_key) {
-      return error(403, "vapid_key");
+    if (!row) {
+      return NOT_THE_KEY;
     }
     const h = this.#log.handle(handle);
     if (row.over_at !== null) {

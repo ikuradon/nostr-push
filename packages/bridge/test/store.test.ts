@@ -10,7 +10,6 @@ import { encryptAes128gcm, vapidAuthorization } from "@nostr-push/protocol/webpu
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { hashSecret } from "../src/store.ts";
 import {
-  APP_TOKEN,
   type Ctx,
   call,
   DEVICE_TOKEN,
@@ -116,13 +115,10 @@ const start = (h: { handle: string; handle_secret: string }, token = DEVICE_TOKE
 
 describe("what is kept goes away", () => {
   it("drops an unconfirmed handle after an hour", async () => {
-    await call(
-      ctx,
-      "POST",
-      "/v1/handles",
-      { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey },
-      { authorization: `Bearer ${APP_TOKEN}` },
-    );
+    await call(ctx, "POST", "/v1/handles", {
+      device_token: DEVICE_TOKEN,
+      vapid_public_key: ctx.vapid.publicKey,
+    });
     ctx.now.t += HOUR - 1;
     ctx.bridge.sweep();
     // Its device token went with the code: nobody has shown that it is theirs.
@@ -164,7 +160,7 @@ describe("what is kept goes away", () => {
     ctx.now.t += 1;
     ctx.bridge.sweep();
     expect(rows()).toEqual([]);
-    expect((await push(ctx, h.endpoint)).status).toBe(404);
+    expect((await push(ctx, h.endpoint)).status).toBe(401);
   });
 
   it("keeps a quiet handle as long as the app is opened or a push comes", async () => {

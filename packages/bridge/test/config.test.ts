@@ -13,7 +13,6 @@ const pem = (curve = "prime256v1") =>
 const base = {
   BRIDGE_ORIGIN: "https://bridge.example.org",
   BRIDGE_SECRET_KEY: "11".repeat(32),
-  APP_AUTH_TOKEN: "app",
   APNS_TEAM_ID: "TEAMID0000",
   APNS_TOPIC: "com.example.app",
 };
@@ -37,6 +36,23 @@ const keyIds = (env: Record<string, string>) => {
   const keys = loadConfig({ ...base, ...env }).apns?.keys;
   return { production: keys?.production?.keyId, sandbox: keys?.sandbox?.keyId };
 };
+
+it("starts with the published limits, without a password, and refuses a limit of nothing", () => {
+  expect(loadConfig(base)).toMatchObject({
+    appAuthToken: "",
+    trustProxy: false,
+    limits: {
+      handlesPerAddressHour: 20,
+      handlesPerDevice: 10,
+      codesPerDeviceHour: 3,
+      codesPerMinute: 60,
+    },
+  });
+  expect(loadConfig({ ...base, LIMIT_HANDLES_PER_DEVICE: "4" }).limits.handlesPerDevice).toBe(4);
+  expect(() => loadConfig({ ...base, LIMIT_CODES_PER_MINUTE: "0" })).toThrow(
+    "LIMIT_CODES_PER_MINUTE must be at least 1",
+  );
+});
 
 describe("Apple's keys", () => {
   it("takes one for each environment, one for both, or one that fills in for the other", () => {

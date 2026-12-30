@@ -29,7 +29,8 @@ export const runBridge = async (
   const bridge = new Bridge({ config, store, apns, log });
   bridge.sweep();
   const sweeping = setInterval(() => bridge.sweep(), SWEEP_EVERY_MS);
-  const server = createBridgeServer(bridge, { maxBodyBytes: config.maxBodyBytes, log });
+  const { maxBodyBytes, trustProxy } = config;
+  const server = createBridgeServer(bridge, { maxBodyBytes, trustProxy, log });
   const port = await listen(server, config.port, config.listenHost);
   log.info("listening", { port });
   return {

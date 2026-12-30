@@ -205,6 +205,17 @@ export class HandleStore {
       .run(now, hashSecret(handle), now - DAY);
   }
 
+  /** Confirmed handles for `deviceToken` besides this one. */
+  countOther(handle: string, environment: ApnsEnvironment, deviceToken: string): number {
+    const { n } = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM handles
+         WHERE device_token = ? AND environment = ? AND handle_hash != ?`,
+      )
+      .get(deviceToken, environment, hashSecret(handle)) as { n: number };
+    return n;
+  }
+
   delete(handle: string): void {
     this.db.prepare("DELETE FROM handles WHERE handle_hash = ?").run(hashSecret(handle));
   }

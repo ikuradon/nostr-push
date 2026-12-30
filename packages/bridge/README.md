@@ -1,48 +1,82 @@
 # @nostr-push/bridge
 
-A blind Web Push → APNs bridge for native iOS apps, as described in
-[NIP-WP "Bridges"](../../spec/NIP-WP.md) and [GUIDE §3](../../spec/GUIDE.md). It forwards the
-still-encrypted RFC 8291 body to APNs; only the app's Notification Service Extension (NSE) can
-decrypt it. This is an example: the app authentication is a shared token, and there are no
-real Apple credentials in this repository.
+A phone cannot receive Web Push. This bridge takes the push of a [NIP-WP](../../spec/NIP-WP.md)
+gateway and hands it to Apple **unopened**: it holds no key to the encrypted body, only the app's
+Notification Service Extension (NSE) does. See [GUIDE §3](../../spec/GUIDE.md).
 
-> **Not for production as is.** `APP_AUTH_TOKEN` is one static secret shipped in every copy
-> of the app, so anyone who extracts it can ask for handles, and there is no rate limit on
-> issuance. The device-possession check below keeps such a caller from binding someone
-> else's device token (they never receive its challenge), but a production bridge should
-> authenticate app instances (App Attest / DeviceCheck, or accounts) and rate-limit
-> issuance per app instance and per device token.
+It belongs to **whoever publishes the app**, never to a gateway: only the publisher has Apple's keys.
+One instance serves one app, and every gateway its users choose.
 
 ```sh
 cp .env.example .env   # fill in keys; never commit them
-pnpm --filter @nostr-push/bridge build
+pnpm --filter @nostr-push/bridge... build
 node --env-file=.env packages/bridge/dist/main.js
 ```
+
+As an image, built from the repository root (it runs as the image's `node` user, uid 1000):
+
+```sh
+docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
+docker run -d --env-file bridge.env -v nostr-push-bridge:/data -v ./keys:/keys:ro \
+  -p 8081:8081 nostr-push-bridge
+```
+
+- **Apple's keys.** The newer ones work for the sandbox or for production, not for both: set
+  `APNS_SANDBOX_KEY_ID`/`_PATH` and `APNS_PRODUCTION_KEY_ID`/`_PATH`, or `APNS_KEY_ID` and
+  `APNS_PRIVATE_KEY_PATH` for an older one that does both. Without a key for an environment, a
+  registration there gets `400 environment_unavailable`. The files are read once at the start;
+  one that every user of the machine can read is refused.
+- **Behind a reverse proxy** set `TRUST_PROXY=1`, or all phones share one address and its limit (the
+  log says so once). The path of a request holds the handle, and the client address is the phone's:
+  turn the proxy's access log off for the bridge.
+
+## What protects it
+
+Anybody can ask for a handle. There is no password in the app, because every copy would carry it
+(`APP_AUTH_TOKEN` can still set one). What protects phones, and your standing with Apple:
+
+- **A handle counts only after the phone answered.** The bridge sends a background push with a
+  one-time code to the device token; the app sends the code back within ten minutes (five tries).
+  Until then nothing is forwarded and no proof is signed.
+- **Limits**, all of them settings (`LIMIT_…`); beyond them `429` with `Retry-After`:
+
+  | For | Limit |
+  | --- | --- |
+  | each client address (IPv6: a `/64`) | 20 handles or new device tokens an hour |
+  | each device token | 3 codes an hour, 10 confirmed handles |
+  | the whole bridge | 60 codes a minute |
+
+  They are kept in memory, but for the handles. Mobile networks put many phones behind one IPv4
+  address: raise the first one when the log often says `registration refused` with `address`.
+- **Strangers learn nothing.** A delivery without the right key gets the same `401` whether or not the
+  handle exists. Whoever asks for a code to a device token that others have used up is told the
+  usual, and no push goes out.
+
+App Attest would add that only the real app can ask; the place for it is `issueHandle` in
+`src/bridge.ts`.
 
 ## API
 
 | Who | Request | Auth | Result |
 | --- | --- | --- | --- |
 | anyone | `GET /.well-known/nostr-push-bridge.json` | none (CORS `*`) | `{"pubkeys": [...]}` |
-| app | `POST /v1/handles` `{environment?, device_token, vapid_public_key}` | `Bearer APP_AUTH_TOKEN` | `201 {handle, handle_secret, endpoint, vapid_public_key, verification: "pending"}`; a challenge push goes to `device_token` |
-| app | `POST /v1/handles/<handle>/verify` `{code, recipient?, p256dh?}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof?}`; `403 challenge` for a wrong, used or expired code |
-| app | `POST /v1/handles/<handle>/proof` `{recipient, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}`; `409 unverified` before `verify` |
+| app | `POST /v1/handles` `{environment?, device_token, vapid_public_key}` | none | `201 {handle, handle_secret, endpoint, vapid_public_key, verification: "pending"}`; a challenge push goes to `device_token` |
+| app | `POST /v1/handles/<handle>/verify` `{code, recipient?, p256dh?}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof?}`; `403 challenge` for a wrong, used or expired code; `429 limit` if the device token has its ten handles: revoke one and send the same code again |
+| app | `POST /v1/handles/<handle>/proof` `{recipient, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}`; `409 unverified` before `verify`, and when the phone was called gone |
 | app, at each start | `PUT /v1/handles/<handle>/token` `{device_token}` | `Bearer handle_secret` | `200 {verification: "verified"}` if it is the one the handle has; else `202 {verification: "pending"}`, and a challenge push goes to the new token. `401` or `410`: the handle is no more, ask for a new one |
 | app | `DELETE /v1/handles/<handle>` | `Bearer handle_secret` | `204` (handle revoked) |
 | gateway | `POST /v1/apns/<production\|sandbox>/<handle>` (RFC 8030) | VAPID | see below |
 
 - A handle is issued for **one gateway VAPID public key** (an RFC 8292 §4 restricted
   subscription). An app that uses several gateways gets one handle per gateway.
-- **Device possession.** Issuance and token changes send a background push
-  (`apns-push-type: background`, `{"aps":{"content-available":1},"np_challenge":"<code>"}`,
-  nothing shown) to the device token. The app reads `np_challenge` in
-  `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)` and posts it to
-  `verify` within 10 minutes (5 wrong codes drop the challenge). Until then a new handle
-  forwards nothing and gets no proof, and a changed token is held pending while deliveries
-  keep going to the verified token. If the challenge does not arrive (iOS may delay or drop
-  background pushes), the app repeats the issuance or the `PUT …/token`, which sends a new
-  code. An APNs `BadDeviceToken`/`410` on the challenge answers `400 device_token` (and an
-  issuance keeps no handle).
+- **The code** comes as a background push (`apns-push-type: background`,
+  `{"aps":{"content-available":1},"np_challenge":"<code>"}`, nothing shown). The app reads
+  `np_challenge` in `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)` and posts
+  it to `verify`. The push does not say which handle it is for, so register at one gateway after
+  the other. A changed device token is held pending, while deliveries keep going to the confirmed
+  one. **The code may not come**: iOS delays or drops background pushes. Then ask again at the
+  next start, with a new handle or the `PUT …/token`. A device token that Apple refuses gets
+  `400 device_token`, and no handle is kept.
 - `bridge_proof` signs `["nostr-push-bridge-proof",1,endpoint,vapid_public_key,recipient,p256dh,expires_at]`
   with BIP-340 (`PROOF_TTL_SECONDS`, default 10 minutes). The app passes `endpoint` and
   `bridge_proof` to the gateway's create or `PUT /endpoint`. Several accounts on one device
@@ -51,19 +85,18 @@ node --env-file=.env packages/bridge/dist/main.js
 ## Delivery
 
 In this order, so nothing about a handle is disclosed and nothing is forwarded to an
-unauthenticated sender. Steps 1–3 run on the headers before the body is read, so an
-unauthenticated oversized request also gets `401`/`403`, never `413`. Steps 4–7 use the
-handle as read again after the body arrived, so a revocation or a verified token change that
-completed meanwhile applies to the delivery:
+unauthenticated sender. Steps 1 and 2 run on the headers before the body is read, so an
+unauthenticated oversized request also gets `401`, never `413`. The others use the handle as read
+again after the body arrived, so a revocation or a verified token change that completed meanwhile
+applies to the delivery:
 
 1. VAPID `Authorization` missing, malformed, badly signed, wrong `aud` or expired → `401`.
-2. Unknown or not yet verified handle, or the path's environment differs from the handle's →
-   `404`.
-3. VAPID `k` is not the key the handle is bound to → `403`.
-4. Revoked handle, or a device token APNs already reported unregistered → `410`.
-5. `Content-Encoding` other than `aes128gcm` → `415`; missing `TTL` or bad `Urgency` → `400`.
-6. Envelope over the APNs limit (4096 bytes) → `413` without forwarding.
-7. Forward to APNs: `apns-push-type: alert`, `apns-topic`, `apns-expiration` = now + TTL (`0`
+2. No such handle, not confirmed, of the other environment, or bound to another key than the
+   VAPID `k` → the same `401`.
+3. A handle that is over (see below) → `410`.
+4. `Content-Encoding` other than `aes128gcm` → `415`; missing `TTL` or bad `Urgency` → `400`.
+5. Envelope over the APNs limit (4096 bytes) → `413` without forwarding.
+6. Forward to APNs: `apns-push-type: alert`, `apns-topic`, `apns-expiration` = now + TTL (`0`
    for TTL 0), `apns-priority` 10 for `Urgency: high` else 5, and the envelope
    `{"aps":{"alert":{"title":"Nostr","body":"New notification"},"mutable-content":1},"wp":"<base64 body>"}`.
 

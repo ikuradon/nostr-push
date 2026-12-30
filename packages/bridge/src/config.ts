@@ -18,6 +18,25 @@ export interface ApnsCredentials {
   keys: Partial<Record<ApnsEnvironment, ApnsKey>>;
 }
 
+/** Limits for registrations, which anybody can ask for. */
+export interface Limits {
+  /** Handles and new device tokens asked for from one client address (IPv6: a /64) in an hour. */
+  handlesPerAddressHour: number;
+  /** Confirmed handles for one device token. */
+  handlesPerDevice: number;
+  /** Codes to one device token in an hour. Apple advises at most two or three background pushes. */
+  codesPerDeviceHour: number;
+  /** Codes in a minute, all phones together. */
+  codesPerMinute: number;
+}
+
+export const DEFAULT_LIMITS: Limits = {
+  handlesPerAddressHour: 20,
+  handlesPerDevice: 10,
+  codesPerDeviceHour: 3,
+  codesPerMinute: 60,
+};
+
 export interface BridgeConfig {
   /** Public HTTPS origin of the bridge; endpoints and the VAPID `aud` use it. */
   origin: string;
@@ -27,8 +46,11 @@ export interface BridgeConfig {
   secretKey: Uint8Array;
   /** Extra pubkeys listed in the key document during rotation. */
   previousPubkeys: string[];
-  /** Shared secret apps present to obtain handles (stand-in for App Attest or accounts). */
+  /** If not empty, apps have to present it to obtain handles. It protects nothing by itself. */
   appAuthToken: string;
+  limits: Limits;
+  /** Take the client address from the last `X-Forwarded-For` hop (behind a proxy). */
+  trustProxy: boolean;
   apns: ApnsCredentials | undefined;
   apnsUrls: { production: string; sandbox: string };
   dbPath: string;
@@ -62,6 +84,8 @@ export const makeConfig = (
   port: 0,
   previousPubkeys: [],
   appAuthToken: "",
+  limits: DEFAULT_LIMITS,
+  trustProxy: false,
   apns: undefined,
   apnsUrls: DEFAULT_APNS_URLS,
   dbPath: ":memory:",
@@ -155,6 +179,13 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
   if (proofTtlSeconds < 60 || proofTtlSeconds > 86400) {
     throw new Error("PROOF_TTL_SECONDS must be between 60 and 86400");
   }
+  const limit = (setting: string, name: keyof Limits): number => {
+    const n = int(env[setting], DEFAULT_LIMITS[name]);
+    if (n < 1) {
+      throw new Error(`${setting} must be at least 1`);
+    }
+    return n;
+  };
   const level = env.LOG_LEVEL ?? "info";
   if (!["debug", "info", "warn", "error"].includes(level)) {
     throw new Error("LOG_LEVEL must be debug, info, warn or error");
@@ -165,7 +196,14 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
     port: int(env.PORT, 8081),
     secretKey,
     previousPubkeys,
-    appAuthToken: req("APP_AUTH_TOKEN"),
+    appAuthToken: env.APP_AUTH_TOKEN ?? "",
+    limits: {
+      handlesPerAddressHour: limit("LIMIT_HANDLES_PER_ADDRESS_HOUR", "handlesPerAddressHour"),
+      handlesPerDevice: limit("LIMIT_HANDLES_PER_DEVICE", "handlesPerDevice"),
+      codesPerDeviceHour: limit("LIMIT_CODES_PER_DEVICE_HOUR", "codesPerDeviceHour"),
+      codesPerMinute: limit("LIMIT_CODES_PER_MINUTE", "codesPerMinute"),
+    },
+    trustProxy: env.TRUST_PROXY === "1",
     apns: loadApns(env, req),
     apnsUrls: {
       production: env.APNS_PRODUCTION_URL || DEFAULT_APNS_URLS.production,

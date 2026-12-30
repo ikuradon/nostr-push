@@ -4,7 +4,6 @@ import { decryptAes128gcm, generateVapidKeys } from "@nostr-push/protocol/webpus
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FALLBACK_ALERT } from "../src/bridge.ts";
 import {
-  APP_TOKEN,
   APPLE,
   type Ctx,
   call,
@@ -38,16 +37,19 @@ describe("key document and issuance", () => {
     });
   });
 
-  it("requires app authentication to issue a handle", async () => {
+  it("needs no password, but asks for one that is set", async () => {
     const body = { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey };
+    expect((await call(ctx, "POST", "/v1/handles", body)).status).toBe(201);
+    await ctx.close();
+    ctx = await setup({ appAuthToken: "in every copy of the app" });
+    const as = (token: string) =>
+      call(ctx, "POST", "/v1/handles", body, { authorization: `Bearer ${token}` });
     expect((await call(ctx, "POST", "/v1/handles", body)).status).toBe(401);
-    expect(
-      (await call(ctx, "POST", "/v1/handles", body, { authorization: "Bearer wrong" })).status,
-    ).toBe(401);
+    expect((await as("wrong")).status).toBe(401);
+    expect((await as("in every copy of the app")).status).toBe(201);
   });
 
   it("validates issuance input", async () => {
-    const auth = { authorization: `Bearer ${APP_TOKEN}` };
     const base = { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey };
     const cases: [Record<string, unknown>, string][] = [
       [{ ...base, device_token: "xyz" }, "device_token"],
@@ -55,7 +57,7 @@ describe("key document and issuance", () => {
       [{ ...base, environment: "staging" }, "environment"],
     ];
     for (const [b, code] of cases) {
-      const r = await call(ctx, "POST", "/v1/handles", b, auth);
+      const r = await call(ctx, "POST", "/v1/handles", b);
       expect(r).toMatchObject({ status: 400, body: { error: code } });
     }
   });
@@ -63,9 +65,8 @@ describe("key document and issuance", () => {
   it("refuses a handle for an environment it has no key for, and says so", async () => {
     await ctx.close();
     ctx = await setup({ apns: { ...APPLE, keys: { sandbox: KEY } } });
-    const auth = { authorization: `Bearer ${APP_TOKEN}` };
     const body = { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey };
-    expect(await call(ctx, "POST", "/v1/handles", body, auth)).toMatchObject({
+    expect(await call(ctx, "POST", "/v1/handles", body)).toMatchObject({
       status: 400,
       body: {
         error: "environment_unavailable",
@@ -167,14 +168,27 @@ describe("delivery", () => {
     });
   });
 
-  it("rejects deliveries without valid VAPID before forwarding (401/403)", async () => {
+  it("answers 401 to whoever does not hold the gateway's key, whether or not the handle exists", async () => {
     const h = await issue(ctx);
-    expect((await push(ctx, h.endpoint, { vapid: null })).status).toBe(401);
-    expect((await push(ctx, h.endpoint, { authorization: "vapid t=x.y.z, k=AAAA" })).status).toBe(
-      401,
-    );
-    const other = await generateVapidKeys();
-    expect((await push(ctx, h.endpoint, { vapid: other })).status).toBe(403);
+    const unconfirmed = await call(ctx, "POST", "/v1/handles", {
+      device_token: DEVICE_TOKEN,
+      vapid_public_key: ctx.vapid.publicKey,
+    });
+    ctx.apns.sent.length = 0;
+    const stranger = await generateVapidKeys();
+    const refused = [
+      await push(ctx, h.endpoint, { vapid: null }),
+      await push(ctx, h.endpoint, { authorization: "vapid t=x.y.z, k=AAAA" }),
+      await push(ctx, h.endpoint, { vapid: stranger }),
+      await push(ctx, `${ctx.config.origin}/v1/apns/production/nope`, { vapid: stranger }),
+      await push(ctx, `${ctx.config.origin}/v1/apns/production/nope`),
+      await push(ctx, h.endpoint.replace("/production/", "/sandbox/")),
+      await push(ctx, (unconfirmed.body as { endpoint: string }).endpoint),
+    ];
+    for (const r of refused) {
+      expect(r.status).toBe(401);
+      expect(r.body).toEqual(refused[0]?.body);
+    }
     expect(ctx.apns.sent).toHaveLength(0);
   });
 
@@ -202,19 +216,9 @@ describe("delivery", () => {
       204,
     );
     expect((await push(ctx, h.endpoint, { vapid: null })).status).toBe(401);
-    expect((await push(ctx, h.endpoint, { vapid: await generateVapidKeys() })).status).toBe(403);
+    expect((await push(ctx, h.endpoint, { vapid: await generateVapidKeys() })).status).toBe(401);
     expect((await push(ctx, h.endpoint)).status).toBe(410);
     expect(ctx.apns.sent).toHaveLength(0);
-  });
-
-  it("answers 404 for an unknown handle or environment after authentication", async () => {
-    const h = await issue(ctx);
-    const sandbox = h.endpoint.replace("/production/", "/sandbox/");
-    expect((await push(ctx, sandbox)).status).toBe(404);
-    expect((await push(ctx, `${ctx.config.origin}/v1/apns/production/nope`)).status).toBe(404);
-    expect(
-      (await push(ctx, `${ctx.config.origin}/v1/apns/production/nope`, { vapid: null })).status,
-    ).toBe(401);
   });
 
   it("requires aes128gcm, TTL and a body", async () => {
@@ -357,16 +361,12 @@ describe("logging", () => {
   });
 });
 
-describe("device possession (review round 1)", () => {
-  const auth = { authorization: `Bearer ${APP_TOKEN}` };
+describe("device possession", () => {
   const issueOnly = async () => {
-    const r = await call(
-      ctx,
-      "POST",
-      "/v1/handles",
-      { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey },
-      auth,
-    );
+    const r = await call(ctx, "POST", "/v1/handles", {
+      device_token: DEVICE_TOKEN,
+      vapid_public_key: ctx.vapid.publicKey,
+    });
     expect(r.status).toBe(201);
     return r.body as { handle: string; handle_secret: string; endpoint: string };
   };
@@ -378,14 +378,14 @@ describe("device possession (review round 1)", () => {
     expect(challenge?.deviceToken).toBe(DEVICE_TOKEN);
     expect(challenge?.headers["apns-push-type"]).toBe("background");
     expect(JSON.parse(challenge?.payload ?? "{}").aps).toEqual({ "content-available": 1 });
-    // Unverified: no proof, no forwarding (the handle is unknown to gateways).
+    // Unverified: no proof, no forwarding.
     const device = await newDevice();
     const proofReq = { recipient: TEST_PUBKEYS.bob, p256dh: device.p256dh };
     const bearer = { authorization: `Bearer ${h.handle_secret}` };
     expect(
       (await call(ctx, "POST", `/v1/handles/${h.handle}/proof`, proofReq, bearer)).status,
     ).toBe(409);
-    expect((await push(ctx, h.endpoint)).status).toBe(404);
+    expect((await push(ctx, h.endpoint)).status).toBe(401);
     expect(ctx.apns.sent).toHaveLength(1);
     // The answer needs the handle secret and the code.
     expect((await verify(ctx, { ...h, handle_secret: "wrong" })).status).toBe(401);
@@ -415,13 +415,10 @@ describe("device possession (review round 1)", () => {
 
   it("refuses a device token APNs rejects and keeps no handle", async () => {
     ctx.apns.answers.push({ status: 400, reason: "BadDeviceToken" });
-    const r = await call(
-      ctx,
-      "POST",
-      "/v1/handles",
-      { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey },
-      auth,
-    );
+    const r = await call(ctx, "POST", "/v1/handles", {
+      device_token: DEVICE_TOKEN,
+      vapid_public_key: ctx.vapid.publicKey,
+    });
     expect(r).toMatchObject({ status: 400, body: { error: "device_token" } });
     expect(ctx.store.db.prepare("SELECT COUNT(*) AS n FROM handles").get()).toEqual({ n: 0 });
   });
@@ -454,14 +451,14 @@ describe("device possession (review round 1)", () => {
   });
 });
 
-describe("authentication before body size (review round 1)", () => {
-  it("answers 401/403, not 413, to an unauthenticated oversized delivery", async () => {
+describe("authentication before body size", () => {
+  it("answers 401, not 413, to an unauthenticated oversized delivery", async () => {
     const h = await issue(ctx);
     const big = new Uint8Array(ctx.config.maxBodyBytes + 1024);
     expect((await push(ctx, h.endpoint, { body: big, vapid: null })).status).toBe(401);
     expect(
       (await push(ctx, h.endpoint, { body: big, vapid: await generateVapidKeys() })).status,
-    ).toBe(403);
+    ).toBe(401);
     expect((await push(ctx, h.endpoint, { body: big })).status).toBe(413);
     expect(ctx.apns.sent).toHaveLength(0);
   });

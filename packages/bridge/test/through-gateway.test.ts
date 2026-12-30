@@ -43,13 +43,10 @@ describe("bridge behind the reference gateway", () => {
     const device = await newDevice();
     const keys = { p256dh: device.p256dh, auth: base64urlEncode(device.auth) };
     const recipient = getPublicKey(alice);
-    const issued = await call(
-      ctx,
-      "POST",
-      "/v1/handles",
-      { device_token: DEVICE_TOKEN, vapid_public_key: h.vapid.publicKey },
-      { authorization: "Bearer app-token-for-tests-only" },
-    );
+    const issued = await call(ctx, "POST", "/v1/handles", {
+      device_token: DEVICE_TOKEN,
+      vapid_public_key: h.vapid.publicKey,
+    });
     const handle = issued.body as { handle: string; handle_secret: string; endpoint: string };
     const v = await verify(ctx, handle, { recipient, p256dh: device.p256dh });
     const created = await h.nip98(alice, "POST", "/subscriptions", {

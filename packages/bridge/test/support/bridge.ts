@@ -17,7 +17,6 @@ import { createBridgeServer, listen } from "../../src/server.ts";
 import { HandleStore } from "../../src/store.ts";
 import { appleKey } from "./apple.ts";
 
-export const APP_TOKEN = "app-token-for-tests-only";
 export const NOW = 1764720000;
 export const DEVICE_TOKEN = "ab".repeat(32);
 export const APPLE = { teamId: "TEAMID0000", topic: "com.example.app" };
@@ -68,7 +67,6 @@ export const setup = async (over: Partial<BridgeConfig> = {}, port = 0): Promise
   const now = { t: NOW };
   const config = makeConfig({
     secretKey: TEST_SECRET_KEYS.bridge,
-    appAuthToken: APP_TOKEN,
     apns: { ...APPLE, keys: { production: KEY, sandbox: KEY } },
     previousPubkeys: [getPublicKey(TEST_SECRET_KEYS.carol)],
     ...over,
@@ -78,7 +76,8 @@ export const setup = async (over: Partial<BridgeConfig> = {}, port = 0): Promise
   const logs: string[] = [];
   const log = createLogger("debug", "salt", (l) => logs.push(l));
   const bridge = new Bridge({ config, store, apns, log, now: () => now.t });
-  const server = createBridgeServer(bridge, { maxBodyBytes: config.maxBodyBytes, log });
+  const { maxBodyBytes, trustProxy } = config;
+  const server = createBridgeServer(bridge, { maxBodyBytes, trustProxy, log });
   const bound = await listen(server, port, "127.0.0.1");
   return {
     bridge,
@@ -122,18 +121,12 @@ export interface Issued {
 }
 
 export const issue = async (ctx: Ctx, extra: Record<string, unknown> = {}): Promise<Issued> => {
-  const r = await call(
-    ctx,
-    "POST",
-    "/v1/handles",
-    {
-      environment: "production",
-      device_token: DEVICE_TOKEN,
-      vapid_public_key: ctx.vapid.publicKey,
-      ...extra,
-    },
-    { authorization: `Bearer ${APP_TOKEN}` },
-  );
+  const r = await call(ctx, "POST", "/v1/handles", {
+    environment: "production",
+    device_token: DEVICE_TOKEN,
+    vapid_public_key: ctx.vapid.publicKey,
+    ...extra,
+  });
   if (r.status !== 201) {
     throw new Error(`issue failed: ${r.status} ${JSON.stringify(r.body)}`);
   }

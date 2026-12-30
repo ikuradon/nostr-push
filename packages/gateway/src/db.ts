@@ -918,6 +918,30 @@ export class Store {
       .all() as { sub_id: string; relay: string; count: number; bytes: number }[];
   }
 
+  /** Every subscription that relays call missed what came between `from` and `until`. */
+  setCallbackGaps(from: number, until: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO gaps (sub_id, from_ts, until_ts)
+         SELECT DISTINCT sub_id, ?, ? FROM callbacks WHERE true
+         ON CONFLICT(sub_id) DO UPDATE SET from_ts = excluded.from_ts, until_ts = excluded.until_ts`,
+      )
+      .run(from, until);
+  }
+
+  /**
+   * A relay called at `now`, and nobody is told if the subscription is `gone`. The window it has
+   * missed began with the first such call since the last push that arrived.
+   */
+  missedWhileGone(subId: string, now: number): void {
+    const sub = this.getSubscription(subId);
+    if (sub?.status === "gone") {
+      const gap = this.getGap(subId);
+      const told = sub.last_delivery_at ?? sub.created_at;
+      this.setGap(subId, gap && gap.until > told ? gap.from : now, now);
+    }
+  }
+
   /**
    * Drops the bodies received before `before`, and says so: they were accepted and never told,
    * which is a `gap`. Returns how many.

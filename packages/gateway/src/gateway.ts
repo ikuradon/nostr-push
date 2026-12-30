@@ -1,4 +1,7 @@
-/** Composition of the reference gateway (relay-attached mode, `watches_external: false`). */
+/**
+ * Composition of the reference gateway (`watches_external: false`): attached relays that it
+ * reads, relays that call it (NIP-9A), or both.
+ */
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -263,14 +266,29 @@ export class Gateway {
     this.asker.stop();
     await Promise.all(this.watchers.map((w) => w.stop()));
     await this.sender.stop();
-    this.store.setMeta("last_alive", String(this.now()));
+    this.#stillAlive();
     this.policy.close();
     this.store.close();
   }
 
-  /** Records the last time the gateway was alive (for NIP-9A outage gaps in stage 2). */
+  /**
+   * After more than an hour without taking calls, relays' retries come too late to be told: each
+   * subscription they call for gets a `gap` (GUIDE §1.4 rule 7). The time the operator had
+   * callbacks turned off counts too.
+   */
   #checkOutage(): void {
-    this.store.setMeta("last_alive", String(this.now()));
+    const now = this.now();
+    const last = Number(this.store.getMeta("last_alive") ?? now);
+    if (this.config.acceptNip9a && now - last > this.config.timing.marginSeconds) {
+      this.store.setCallbackGaps(last, now);
+    }
+    this.#stillAlive();
+  }
+
+  #stillAlive(): void {
+    if (this.config.acceptNip9a) {
+      this.store.setMeta("last_alive", String(this.now()));
+    }
   }
 
   metadata(): GatewayMetadata {
@@ -363,7 +381,7 @@ export class Gateway {
     this.store.pruneSeen(now - timing.seenRetentionSeconds);
     this.store.pruneNip98(now);
     this.inbox.sweep();
-    this.store.setMeta("last_alive", String(now));
+    this.#stillAlive();
   }
 
   diagnostics(sub: SubscriptionRow): Diagnostics {
@@ -373,8 +391,6 @@ export class Gateway {
       dm: cats.includes("dm"),
     };
     const relays: DiagnosticsRelay[] = [];
-    const covered: Record<FilterGroup, number> = { public: 0, dm: 0 };
-    const total = sub.relays.attached && sub.status === "active" ? this.watchers.length : 0;
     if (sub.relays.attached) {
       for (const w of this.watchers) {
         const states = sub.status === "active" ? w.groupStates(sub) : {};
@@ -394,9 +410,6 @@ export class Gateway {
           const s = states[g] ?? { state: "disconnected", message: null };
           state[g] = s.state;
           message ??= s.message;
-          if (s.state === "caught-up" || (g === "dm" && s.state === "quiet")) {
-            covered[g]++;
-          }
         }
         relays.push({ url: w.url, sources: ["attached"], state, message });
       }
@@ -414,16 +427,22 @@ export class Gateway {
         relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message });
       }
     }
+    // Which groups a relay's registration names only the client knows (NIP-WP "Acceptance").
+    const covers = ({ state }: DiagnosticsRelay, g: FilterGroup): boolean =>
+      state[g] === "caught-up" ||
+      (g === "dm" && state.dm === "quiet") ||
+      (state.callback === "callback-verified" && (g !== "dm" || this.config.dm));
     const gap = this.store.getGap(sub.id);
     const readiness = (g: FilterGroup): Readiness => {
       if (!enabled[g]) {
         return "off";
       }
-      if (covered[g] === 0) {
+      const covered = sub.status === "active" ? relays.filter((r) => covers(r, g)).length : 0;
+      if (covered === 0) {
         return "none";
       }
-      // Attached-only subscriptions need no lists for readiness.
-      return covered[g] === total && gap === null ? "ok" : "degraded";
+      // These sources need no lists for readiness.
+      return covered === relays.length && gap === null ? "ok" : "degraded";
     };
     const held = this.store.listRefs(sub.id).map((l) => l.kind);
     return {
@@ -437,7 +456,8 @@ export class Gateway {
   /**
    * Healthy when every attached relay is subscribed and caught up: its connections (the
    * privileged one only where it is used, see `RelayWatcher.privileged`) ready and
-   * answering liveness probes, every needed REQ open, at EOSE and fully committed.
+   * answering liveness probes, every needed REQ open, at EOSE and fully committed. A gateway
+   * that is only called by relays is healthy while it can store what they bring.
    */
   health(): { ok: boolean; detail: Record<string, unknown> } {
     const relays = this.watchers.map((w) => ({
@@ -445,6 +465,15 @@ export class Gateway {
       privileged: w.privileged,
       ...w.health(),
     }));
+    if (relays.length === 0) {
+      let ok = true;
+      try {
+        this.#stillAlive();
+      } catch {
+        ok = false;
+      }
+      return { ok, detail: { relays, stores: ok } };
+    }
     const ok = relays.every((r) => r.subscribed && r.caughtUp);
     return {
       ok,
@@ -561,6 +590,14 @@ export class Gateway {
       help: "Age of the oldest checkpoint of an active subscription",
     });
     gauges.push({ name: "nostr_push_queue_depth", value: this.store.queueDepth() });
+    const waiting = this.store.waitingCallbackBodies();
+    if (this.config.acceptNip9a || waiting.length > 0) {
+      gauges.push({
+        name: "nostr_push_callback_bodies_waiting",
+        value: waiting.reduce((n, w) => n + w.count, 0),
+        help: "Stored bodies of NIP-9A callbacks that are not worked off yet",
+      });
+    }
     for (const [status, n] of Object.entries(this.store.countByStatus())) {
       gauges.push({ name: "nostr_push_subscriptions", labels: { status }, value: n });
     }

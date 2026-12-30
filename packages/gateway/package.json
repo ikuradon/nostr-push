@@ -1,7 +1,7 @@
 {
   "name": "@nostr-push/gateway",
   "version": "0.1.0",
-  "description": "Reference NIP-WP push gateway (relay-attached mode)",
+  "description": "Reference NIP-WP push gateway (relay-attached, NIP-9A callbacks)",
   "license": "MIT",
   "type": "module",
   "private": true,

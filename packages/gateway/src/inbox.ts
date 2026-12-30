@@ -72,6 +72,10 @@ export class Inbox {
   constructor(deps: InboxDeps) {
     this.#d = deps;
     deps.metrics.describe(
+      "nostr_push_callback_bodies_received_total",
+      "Bodies that relays posted to NIP-9A callbacks, stored or not",
+    );
+    deps.metrics.describe(
       "nostr_push_callback_bodies_stored_total",
       "Bodies that relays posted to NIP-9A callbacks and the gateway stored",
     );
@@ -84,12 +88,14 @@ export class Inbox {
   /** Takes in a body for `callback`. When it returns, the relay need not send it again. */
   take(callback: CallbackRow, text: string | undefined): void {
     const { store, metrics, logger, now } = this.#d;
+    metrics.inc("nostr_push_callback_bodies_received_total");
     const { relay } = parseDelivery(text);
     if (tryNormalizeRelayUrl(relay) !== callback.relay) {
       this.#faulty(callback, "other_relay");
       return;
     }
     if (callback.status !== "active") {
+      store.missedWhileGone(callback.sub_id, now());
       this.#drop("inactive");
       return;
     }
@@ -213,6 +219,7 @@ export class Inbox {
       sub = this.#active(row);
     }
     if (!sub) {
+      store.missedWhileGone(row.sub_id, row.received_at);
       this.#drop("inactive");
       return true;
     }

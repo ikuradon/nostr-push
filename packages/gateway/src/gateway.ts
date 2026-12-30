@@ -37,6 +37,7 @@ import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { Asker } from "./relay/asker.ts";
 import { neededLists } from "./relay/lists.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
+import { Verifier } from "./verified.ts";
 
 /** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
 export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
@@ -69,6 +70,7 @@ export class Gateway {
   readonly policy: ReadPolicy;
   readonly sender: Sender;
   readonly intake: Intake;
+  readonly verifier = new Verifier();
   /** Decrypted private mutes, in memory only (never logged). */
   readonly privateMutes: PrivateMuteCache;
   /** The addresses relays call (NIP-9A). */
@@ -136,6 +138,7 @@ export class Gateway {
       intake: this.intake,
       isAttached: (relay) => attached(relay) !== undefined,
       ask: (relay, id) => attached(relay)?.anonymousLookup(id) ?? this.asker.event(relay, id),
+      verifier: this.verifier,
       metrics: this.metrics,
       logger: this.logger,
       now: this.now,
@@ -148,6 +151,7 @@ export class Gateway {
           intake: this.intake,
           logger: this.logger,
           metrics: this.metrics,
+          verifier: this.verifier,
           now: this.now,
         }),
     );

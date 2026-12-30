@@ -51,6 +51,7 @@ import type { ConnRole, Store, SubscriptionRow } from "../db.ts";
 import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
+import type { Verifier } from "../verified.ts";
 import { RelayConnection } from "./connection.ts";
 import { ListReader, neededLists } from "./lists.ts";
 import { type Answer, Lookups } from "./lookups.ts";
@@ -249,6 +250,7 @@ export interface WatcherDeps {
   intake: Intake;
   logger: Logger;
   metrics: Metrics;
+  verifier: Verifier;
   now: () => number;
 }
 
@@ -1491,11 +1493,11 @@ export class RelayWatcher {
     if (live.length === 0 && w.eose) {
       return;
     }
-    if (!verifyEvent(raw)) {
+    if (!this.#d.verifier.holds(raw)) {
       this.#d.metrics.inc("nostr_push_invalid_events_total", { relay: this.url });
       return;
     }
-    const event = raw as NostrEvent;
+    const event = raw;
     const tagged = new Set(event.tags.filter((t) => t[0] === "p").map((t) => t[1]));
     const replay = page !== undefined || !w.eose;
     if (replay) {

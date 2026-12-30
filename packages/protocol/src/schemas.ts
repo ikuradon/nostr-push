@@ -105,6 +105,7 @@ export const defs: Record<string, JsonSchema> = {
       pubkey: { type: "string" },
       expires_at: { $ref: "#/$defs/unixTime" },
       sig: { type: "string" },
+      blind: { type: "string" },
     },
   },
   label: { type: ["string", "null"], maxLength: 256 },

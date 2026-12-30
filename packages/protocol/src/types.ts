@@ -113,6 +113,8 @@ export interface BridgeProof {
   pubkey: string;
   expires_at: number;
   sig: string;
+  /** Version 2 only: what the app hid the recipient's pubkey from the bridge with. */
+  blind?: string;
 }
 
 /** `POST /subscriptions` body. */

@@ -9,8 +9,10 @@ import { Gateway, makeConfig as makeGatewayConfig } from "@nostr-push/gateway";
 import {
   activationPayload,
   BRIDGE_WELL_KNOWN_PATH,
+  type BridgeProof,
   type BridgeProofInput,
   base64urlEncode,
+  blindedRecipient,
   type Diagnostics,
   type Entry,
   type ErrorBody,
@@ -31,9 +33,11 @@ import {
   wakePayload,
 } from "@nostr-push/protocol";
 import {
+  BLINDED_PROOF_VECTOR,
   BRIDGE_PROOF_NEGATIVES,
   BRIDGE_PROOF_VALID_AT,
   BRIDGE_PROOF_VECTOR,
+  blindedProofVectorProof,
   bridgeProofVectorProof,
   sampleEntry,
   sampleSettings,
@@ -421,15 +425,29 @@ const vectorInput: BridgeProofInput = {
   p256dh: V.p256dh,
   expiresAt: V.expiresAt,
 };
-/** Without randomness, as the vector in GUIDE §3. */
+/** Without randomness, as the vectors in GUIDE §3. */
 const sign = (over: Partial<BridgeProofInput>, key: Uint8Array = TEST_SECRET_KEYS.bridge) =>
   signBridgeProof({ ...vectorInput, ...over }, key, new Uint8Array(32));
+
+/** Version 2: signed over a hash of the person, with the `blind` the app adds for the gateway. */
+const blinded = (over: Partial<BridgeProofInput>): BridgeProof => {
+  const { blind } = BLINDED_PROOF_VECTOR;
+  const recipient = blindedRecipient(blind, over.recipient ?? V.recipient);
+  return { ...sign({ ...over, version: 2, recipient }), blind };
+};
 
 const proofs = () => {
   const { expiresAt: _, ...request } = vectorInput;
   const now = BRIDGE_PROOF_VALID_AT;
   const cases = [
     { name: "as published in GUIDE §3", proof: bridgeProofVectorProof, request, now, valid: true },
+    {
+      name: "version 2, as published in GUIDE §3",
+      proof: blindedProofVectorProof,
+      request,
+      now,
+      valid: true,
+    },
     ...BRIDGE_PROOF_NEGATIVES,
     {
       name: "made for another person",
@@ -446,6 +464,20 @@ const proofs = () => {
       valid: false,
     },
     {
+      name: "version 2 made for another person",
+      proof: blinded({ recipient: TEST_PUBKEYS.alice }),
+      request,
+      now,
+      valid: false,
+    },
+    {
+      name: "version 2 made for another gateway",
+      proof: blinded({ vapidPublicKey: SECOND.vapidPublicKey }),
+      request,
+      now,
+      valid: false,
+    },
+    {
       name: "signed with a key the bridge does not list",
       proof: sign({}, TEST_SECRET_KEYS.carol),
       request,
@@ -455,6 +487,12 @@ const proofs = () => {
   ];
   return {
     pubkeys: [V.bridgePubkey],
+    /** What the app makes of its own `blind` and pubkey, and gives the bridge. */
+    blinded: {
+      blind: BLINDED_PROOF_VECTOR.blind,
+      recipient: V.recipient,
+      recipient_hash: BLINDED_PROOF_VECTOR.recipientHash,
+    },
     cases: cases.map(({ name, valid, now, proof, request: r }) => ({
       name,
       valid,

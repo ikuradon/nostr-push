@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  BLINDED_PROOF_VECTOR,
   BRIDGE_PROOF_NEGATIVES,
   BRIDGE_PROOF_VALID_AT,
   BRIDGE_PROOF_VECTOR,
+  blindedProofVectorInput,
+  blindedProofVectorProof,
   bridgeProofVectorInput,
   bridgeProofVectorProof,
 } from "../src/fixtures/index.ts";
 import {
+  blindedRecipient,
   bridgeProofHash,
   bytesToHex,
   hexToBytes,
@@ -59,6 +63,22 @@ describe("bridge_proof GUIDE §3 vector", () => {
       { now: BRIDGE_PROOF_VALID_AT },
     );
     expect(r.ok).toBe(false);
+  });
+
+  it("version 2: the hash, the array and the signature are the published ones", () => {
+    const { blind, recipientHash, serialized, sha256, sig } = BLINDED_PROOF_VECTOR;
+    const { recipient, bridgeSecretKey, bridgePubkey } = BRIDGE_PROOF_VECTOR;
+    expect(blindedRecipient(blind, recipient)).toBe(recipientHash);
+    expect(serializeBridgeProof(blindedProofVectorInput)).toBe(serialized);
+    expect(bytesToHex(bridgeProofHash(blindedProofVectorInput))).toBe(sha256);
+    const key = hexToBytes(bridgeSecretKey);
+    expect(signBridgeProof(blindedProofVectorInput, key, new Uint8Array(32)).sig).toBe(sig);
+    const opts = { listedPubkeys: [bridgePubkey], now: BRIDGE_PROOF_VALID_AT };
+    expect(verifyBridgeProof(blindedProofVectorProof, bridgeProofVectorInput, opts)).toEqual({
+      ok: true,
+    });
+    const somebodyElse = { ...bridgeProofVectorInput, recipient: bridgePubkey };
+    expect(verifyBridgeProof(blindedProofVectorProof, somebodyElse, opts).ok).toBe(false);
   });
 
   for (const n of BRIDGE_PROOF_NEGATIVES) {

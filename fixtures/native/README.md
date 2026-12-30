@@ -11,7 +11,7 @@ anything else.
 | `documents.json` | The three an app reads to find a gateway: the relay's NIP-11, the gateway's, the bridge's |
 | `answers.json` | What a gateway and a bridge answer when all goes well |
 | `errors.json` | Every error of the NIP's table and two a gateway adds, and every error of the bridge the app can run into. Go by the status and `error`; `message` is for people |
-| `proofs.json` | `bridge_proof` values with the request they came with, the time, and whether a gateway takes them. The first is the vector of GUIDE §3 |
+| `proofs.json` | `bridge_proof` values with the request they came with, the time, and whether a gateway takes them; those with `blind` are a version 2. The first two are the vectors of GUIDE §3. `blinded` is the hash an app gives the bridge, and what it is made of |
 
 Everything is about one phone, person, gateway and bridge, those of the vector in GUIDE §3. What a
 server draws at random (handles, secrets, tokens, codes) has a fixed value here.

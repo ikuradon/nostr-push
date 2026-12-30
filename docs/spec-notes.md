@@ -494,3 +494,8 @@ The draft was read once more before this was written: PR #2194 still stands at `
     the gateway's network, and which ports are open.
 70. **What waits for an activation** is counted as pushes of the last hour that no activation
     followed, not as rows: a subscription that was created and deleted again has sent its push.
+71. **A bridge stays one.** The NIP forbids `gone` on `401`/`403` from a bridge. What a bridge is
+    could be read from the configuration, but that changes: the operator turns `ACCEPT_BRIDGES`
+    off, or takes an entry away. So the subscription keeps that a proof held for its endpoint.
+    The other way round, a browser's push service that is taken out of `PUSH_ORIGINS` does not
+    become a bridge.

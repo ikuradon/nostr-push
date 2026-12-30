@@ -221,7 +221,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     vapidKey: string,
     p256dh: string,
     proof: BridgeProof | undefined,
-  ): Promise<{ activation: boolean }> => {
+  ): Promise<{ activation: boolean; proven: boolean }> => {
     try {
       checkUrl(endpoint, { allowInsecure: config.allowInsecureEndpoints });
     } catch (e) {
@@ -237,7 +237,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (!entry && (atHost(endpoint, config.refusedHosts) || (config.pushOrigins && !bridge))) {
       throw new ApiError(422, "endpoint", "endpoint origin refused");
     }
-    if (bridge || entry?.proof) {
+    const proven = bridge || entry?.proof === true;
+    if (proven) {
       const res = await ctx.bridge.check(
         proof,
         { endpoint, vapidPublicKey: vapidKey, recipient, p256dh },
@@ -255,7 +256,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
           : new ApiError(422, "bridge_proof", "bridge proof missing or invalid");
       }
     }
-    return { activation: !entry };
+    return { activation: !entry, proven };
   };
 
   const isUnlistedBridge = (endpoint: string): boolean =>
@@ -417,7 +418,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     offerPrivateMutes(body.private_mutes);
     checkPrefs(body);
     const nip9a = nip9aOf(body.relays?.nip9a);
-    const { activation } = await checkEndpoint(
+    const { activation, proven } = await checkEndpoint(
       clientKey(req.ip),
       body.endpoint,
       pubkey,
@@ -446,6 +447,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         auth_failures: 0,
         status,
         ...(revived ? { activation_code: null } : {}),
+        ...(proven ? { proven: 1 } : {}),
       });
       const sub = store.getSubscription(existing.id) as SubscriptionRow;
       if (revived) {
@@ -507,6 +509,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       activation_code: activation ? randomId(96) : null,
       auth_failures: 0,
       last_test_at: null,
+      proven: proven ? 1 : 0,
     };
     store.tx(() => {
       store.insertSubscription(sub);
@@ -647,7 +650,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
     const vapidKey = checkVapid(body.vapid_public_key);
     const keys = checkKeys(body.keys);
     // May wait on a bridge key document fetch.
-    const { activation } = await checkEndpoint(
+    const { activation, proven } = await checkEndpoint(
       clientKey(req.ip),
       body.endpoint,
       snapshot.pubkey,
@@ -685,6 +688,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
         status: activation ? "pending_activation" : "active",
         auth_failures: 0,
         activation_code: activation ? randomId(96) : null,
+        proven: proven ? 1 : 0,
       });
       return { updated: store.getSubscription(cur.id) as SubscriptionRow, was: cur };
     });

@@ -61,6 +61,7 @@ const subRow = (over: Partial<SubscriptionRow> = {}): SubscriptionRow => ({
   activation_code: null,
   auth_failures: 0,
   last_test_at: null,
+  proven: 0,
   ...over,
 });
 

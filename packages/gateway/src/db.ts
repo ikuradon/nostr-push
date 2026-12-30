@@ -35,6 +35,8 @@ export interface SubscriptionRow {
   activation_code: string | null;
   auth_failures: number;
   last_test_at: number | null;
+  /** 1 if a `bridge_proof` held for the endpoint: whoever answers there is a bridge. */
+  proven: number;
 }
 
 /**
@@ -119,7 +121,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -146,7 +148,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   activation_code TEXT,
   auth_failures INTEGER NOT NULL DEFAULT 0,
   last_test_at INTEGER,
-  push_host TEXT NOT NULL DEFAULT ''
+  push_host TEXT NOT NULL DEFAULT '',
+  proven INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS subscriptions_pubkey_endpoint ON subscriptions(pubkey, endpoint);
 CREATE TABLE IF NOT EXISTS lists (
@@ -263,6 +266,8 @@ export class Store {
    * older counter mixed both classes; it becomes the `tapped` one, so that it is still told
    * with its count but holds back no reply.
    * 5 → 6: the tables for NIP-9A callbacks, which `SCHEMA` has made by then.
+   * 6 → 7: subscriptions gain `proven`. Which of the older ones came with a proof nobody noted;
+   * their bridges stand in `PUSH_ORIGINS`, and the sender asks there as well.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -291,6 +296,9 @@ export class Store {
       }[];
       if (!subCols.some((c) => c.name === "push_host")) {
         this.db.exec("ALTER TABLE subscriptions ADD COLUMN push_host TEXT NOT NULL DEFAULT ''");
+      }
+      if (!subCols.some((c) => c.name === "proven")) {
+        this.db.exec("ALTER TABLE subscriptions ADD COLUMN proven INTEGER NOT NULL DEFAULT 0");
       }
       const set = this.db.prepare("UPDATE subscriptions SET push_host = ? WHERE id = ?");
       for (const r of this.db.prepare("SELECT id, endpoint FROM subscriptions").all() as {
@@ -371,8 +379,8 @@ export class Store {
         `INSERT INTO subscriptions (id, pubkey, endpoint, endpoint_rev, p256dh, auth, vapid_key, label,
          status, generation, create_id, created_at, expires_at, preferences, relays, private_mutes,
          token_hash, last_delivery_at, expiring_sent, activation_code, auth_failures, last_test_at,
-         push_host)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         proven, push_host)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         s.id,
@@ -397,6 +405,7 @@ export class Store {
         s.activation_code,
         s.auth_failures,
         s.last_test_at,
+        s.proven,
         pushHostOf(s.endpoint),
       );
   }

@@ -92,6 +92,15 @@ const create = async (body: unknown, sk = alice) => {
   return [r.status, r.body?.error ?? r.body?.status, ...(wait ? [Number(wait)] : [])];
 };
 
+/** Registers a phone and sends its activation code back. */
+const active = async (origin: string) => {
+  const r = await h.nip98(alice, "POST", "/subscriptions", await registration(origin));
+  const { id, token } = r.body as { id: string; token: string };
+  const code = h.gateway.store.getSubscription(id)?.activation_code;
+  await h.bearer(token, "POST", `/subscriptions/${id}/activate`, { code });
+  return id;
+};
+
 const features = async () => {
   const res = await fetch(`http://127.0.0.1:${h.gateway.port}/.well-known/nostr-push.json`);
   const meta = (await res.json()) as { features: string[] };
@@ -307,27 +316,24 @@ describe("a bridge nobody listed", () => {
     expect(open.open(at("one"), 4600)).toBe(0);
   });
 
-  it("keeps its subscriptions when it refuses a key, and slows down no other phone", async () => {
+  it.each([
+    ["on", true],
+    ["off again", false],
+  ])("keeps its subscriptions when it refuses a key, with the switch %s", async (_, still) => {
     const bridge = await bridgeHost([201, 201, 403, 403, 403, 429]);
     await start();
-    const active = async () => {
-      const body = await registration(bridge.origin);
-      const r = await h.nip98(alice, "POST", "/subscriptions", body);
-      const { id, token } = r.body as { id: string; token: string };
-      const code = h.gateway.store.getSubscription(id)?.activation_code;
-      await h.bearer(token, "POST", `/subscriptions/${id}/activate`, { code });
-      return id;
-    };
-    const [one, two] = [await active(), await active()];
+    const [one, two] = [await active(bridge.origin), await active(bridge.origin)];
     const pushTo = async (id: string, count: number) => {
       const sub = h.gateway.store.getSubscription(id);
       h.gateway.enqueueControl(sub as NonNullable<typeof sub>, { v: 1, type: "test" });
       await waitFor(() => bridge.asked.length === count, 8000, `request ${count}`);
     };
     await waitFor(() => bridge.asked.length === 3, 8000, "activation pushes");
+    await h.restart({ acceptBridges: still });
     for (const count of [4, 5, 6]) {
       await pushTo(one, count);
     }
+    // One phone that is throttled does not slow down the other.
     await pushTo(one, 7);
     await pushTo(two, 8);
     expect(h.gateway.store.getSubscription(one)?.status).toBe("active");

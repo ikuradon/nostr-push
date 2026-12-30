@@ -259,12 +259,17 @@ describe("schema migrations", () => {
         created_at, expires_at, preferences, relays, token_hash)
         VALUES ('s1', 'pk', 'https://push.example.net/x', 'p', 'a', 'v', 'active', 4, 1, 2, '{}',
           '{"attached":true,"nip9a":[]}', 'h');
+      ALTER TABLE subscriptions DROP COLUMN proven;
       DROP TABLE callbacks;
       PRAGMA user_version = 5`);
     v5.close();
 
     const store = new Store(path);
-    expect(store.getSubscription("s1")).toMatchObject({ generation: 4, relays: { nip9a: [] } });
+    expect(store.getSubscription("s1")).toMatchObject({
+      generation: 4,
+      relays: { nip9a: [] },
+      proven: 0,
+    });
     store.insertCallback("s1", "wss://relay.example.com/", "nonce", "hash");
     expect(store.findCallback("hash")).toMatchObject({ sub_id: "s1", verified_at: null });
     expect(

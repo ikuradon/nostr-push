@@ -251,9 +251,9 @@ export class Sender {
   ): void {
     const { store, config, metrics, logger } = this.#d;
     const s = res.status;
-    const entry = matchPushOrigin(sub.endpoint, config.pushOrigins ?? []);
-    // What no entry names came with a proof (`ACCEPT_BRIDGES`).
-    const proofOrigin = entry ? entry.proof === true : config.acceptBridges;
+    // It stays a bridge when the operator turns `ACCEPT_BRIDGES` off or takes its entry away.
+    const isBridge =
+      sub.proven === 1 || matchPushOrigin(sub.endpoint, config.pushOrigins ?? [])?.proof === true;
     if (s >= 200 && s < 300) {
       metrics.inc("nostr_push_pushes_total", { result: "accepted" });
       store.tx(() => {
@@ -283,7 +283,7 @@ export class Sender {
     }
     if (s === 429) {
       const wait = res.retryAfter ?? Math.min(3600, 5 * 2 ** q.attempts);
-      if (!proofOrigin) {
+      if (!isBridge) {
         this.#hostBackoff.set(host, now + wait);
       }
       logger.warn("push rate limited", { host, ms: wait * 1000 });
@@ -293,7 +293,7 @@ export class Sender {
     if (s === 400 || s === 401 || s === 403) {
       metrics.inc("nostr_push_pushes_total", { result: "rejected" });
       store.deleteQueue(q.id);
-      if (proofOrigin && s !== 400) {
+      if (isBridge && s !== 400) {
         // A bridge's 401/403 means a VAPID problem, never `gone`.
         logger.warn("bridge refused delivery", { host, status: s });
         return;

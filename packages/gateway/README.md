@@ -225,7 +225,8 @@ without that every origin is accepted already. Turned on:
   `nostr-push-admin list`. To keep one out put its host into `REFUSED_HOSTS`; everything below that name
   is refused as well, and at the next start the subscriptions there become `gone`. The list holds
   for every endpoint that `PUSH_ORIGINS` does not name, also with the switch off.
-- **Turned off again**, new registrations are refused and those that exist go on. `REFUSED_HOSTS` ends them.
+- **Turned off again**, new registrations are refused and those that exist go on as before, also when
+  their bridge refuses the gateway's key for a while. `REFUSED_HOSTS` ends them.
 
 **If you run a bridge as well.** The gateway knows person and handle (it stands in the endpoint), the
 bridge handle and phone. Whoever has both tables can join them by the handle; a blinded proof only

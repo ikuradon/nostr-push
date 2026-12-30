@@ -235,6 +235,52 @@ How it goes:
 - **A relay that is full** keeps whom it has. Others wait as `not-covered` and get in when somebody
   leaves.
 
+Manners towards the operators of these relays:
+
+- **They can see who asks.** Every request carries
+  `User-Agent: nostr-push-gateway/<version> (+<GATEWAY_ORIGIN>; <OPERATOR_CONTACT>)`, and the page at
+  `GATEWAY_ORIGIN` says what this is, for whom, and how to be left out. Without a contact the gateway does
+  not start in this mode. An attached relay then sees the same user agent.
+- **A no is heeded.** After HTTP `403` or `429`, an answer with `Retry-After`, the close codes `1008` and
+  `1013`, or `blocked`, `rate-limited` or `restricted` in a `CLOSED` or `NOTICE`, the gateway waits 30
+  seconds, then twice as long each time up to an hour, and as long as `Retry-After` says, up to a day.
+  After ten refusals in a row it asks once a day. The users of the relay see `rejected` with its words.
+  These waits are kept in memory: a restart begins anew.
+- **`auth_required` or `payment_required`** in a relay's description: it is not connected to, and its
+  users see `auth-required` at once.
+- **`BLOCKED_RELAYS`** are never asked, whoever names them ("this relay does not want to be watched").
+- **A relay that is away** is tried less and less often, at the latest every hour, and after three days
+  once a day; then its users see `not-covered`.
+- **At most five connections** go to one host or network address, whatever names lead there. Relays that
+  share the address of a large proxy share this bound too: the sixth waits as `not-covered`.
+
+What strangers can do is bounded, since a key costs them nothing:
+
+- **Registrations**: 10 new ones an hour for each client address (`MAX_CREATES_PER_CLIENT`) and 300 for
+  each push origin (`MAX_CREATES_PER_PUSH_ORIGIN`), then `429 rate` with `Retry-After`; 2,000 in all
+  unless `MAX_SUBSCRIPTIONS_TOTAL` says otherwise, then `503 capacity`. Whoever is registered comes back
+  freely. Many phones of one mobile network can share an address: raise the first bound if people
+  meet it. `PUSH_ORIGINS` has to be set.
+- **Relays that are none**: only `wss:` on public addresses, checked at each connection. Twenty addresses
+  an hour that never answered before are tried for all users together (`MAX_NEW_RELAYS_PER_HOUR`), and one
+  that does not answer like a relay three times is left alone for a day.
+- **Floods**: a relay may bring 50 events and 1 MB a second, and 256 KiB in one event. What nobody asked for
+  is dropped before its signature is checked. A relay that brings too much is read more slowly, and one
+  that keeps it up for a minute is left alone as after a refusal. What answers a question counts by its
+  size only. So a real rush of more than 50 posts a second from one relay comes late, but it comes.
+
+One relay that floods, measured next to a relay that brings a post every 50 ms (ten seconds each, from
+the relay's sending to the push at the push service, on a laptop that had other work as well):
+
+| The other relay sends | Median | Worst |
+| --- | --- | --- |
+| nothing (five runs) | 5 to 11 ms | 25 to 111 ms |
+| events nobody asked for, as fast as it can | 6 ms | 47 ms |
+| events with forged signatures | 5 ms | 8 ms |
+| events of 300 KB | 6 ms | 46 ms |
+| messages of 4 MB | 10 ms | 90 ms |
+| 4,000 real posts in answer to a question | 11 ms | 109 ms |
+
 What fits one relay, measured with a fake one on a laptop. Five of its subscriptions stay free for
 the probe, for lists, and for asking on after an outage:
 
@@ -261,12 +307,18 @@ relay that stays silent never counts as covered. Without the switch, an attached
 
 **Health and metrics.** An outside relay never makes `/healthz` red, because restarting the gateway
 does not bring it back. `nostr_push_outside_relays{state}` counts them (`caught_up`, `catching_up`,
-`disconnected`, `waiting` for a place or a turn), and `nostr_push_outside_unplaced_reqs` the
-registrations that wait at full relays. The other relay metrics have one label, `external`, for all relays
-that users name, and the log names none of them; fallback relays appear by name.
+`disconnected`, `left_alone` after a refusal, a flood or long silence, `waiting` for a place or a turn),
+and `/healthz` has the same numbers under `outside`, beside an answer they do not change.
+`nostr_push_outside_unplaced_reqs` counts the registrations that wait at full relays,
+`nostr_push_outside_events_received_total` and `nostr_push_outside_events_dropped_total{reason}` what
+came and what was thrown away at once (`too_long`, `unasked`, `invalid`). The other relay metrics have
+one label, `external`, for all relays that users name, and the log names none of them; fallback relays
+appear by name.
 
 **Turned off again**, the gateway closes these connections and keeps the settings; clients see the
 sources in `unsupported`.
+
+How to run one: **Running a general gateway**.
 
 ## Bridges of phone apps
 
@@ -422,7 +474,8 @@ available in CI.
   every client shares the proxy's address.
 - **Health, metrics, and what a monitor outside asks.** Three addresses answer without a
   signature, each for somebody else. Behind a reverse proxy pass on only the first and the API
-  (`/v1/`, or `GATEWAY_API_PATH`); a proxy that refuses the other two from outside is set up as meant.
+  (`/v1/`, or `GATEWAY_API_PATH`), with `WATCH_EXTERNAL=1` also the page at `/`; a proxy that refuses
+  the other two from outside is set up as meant.
 
   | Address | For whom | What it says |
   | --- | --- | --- |
@@ -491,6 +544,103 @@ available in CI.
   older copy"); restore with the gateway stopped, remove the old `-wal` and `-shm` files next
   to the restored database, and in the image make the restored file writable by its `node`
   user (uid 1000).
+
+## Running a general gateway
+
+An instance of its own that belongs to no relay and watches well-known public ones, for the users of an
+app or for anybody ("Outside relays" says how it behaves there). In
+[`examples/general`](examples/general) are a compose file for one container with one volume, a
+`Caddyfile` for TLS in front of it, and the settings that matter:
+
+```sh
+cd packages/gateway/examples/general
+cp gateway.env.example gateway.env   # fill it in; never commit it
+docker compose up -d --build
+docker compose exec gateway node dist/admin-main.js stats
+```
+
+The proxy passes on `/`, `/v1/` and `/.well-known/nostr-push.json`, hands the client's address on
+(`TRUST_PROXY=1`), and keeps no access log. "Running a public gateway" holds here too: metrics, backups,
+the admin tool. If your firewall asks: the gateway needs outbound `wss:` to any public address, and `https:`
+to relays and push services.
+
+**Which relays to watch.** `FALLBACK_RELAYS` are read for everybody who turned them on, all the time. So
+take few, three to eight, that many of your users write to: an event has to reach one of them, not all.
+Good ones let anybody read without a sign-in, keep posts for a few days, and allow 20 subscriptions
+and messages of 128 KB (their NIP-11 says so; the table under "Outside relays" what fits). **Ask each
+operator first**: thousands of keys in one question every day are more than most clients ask. A letter
+one can send:
+
+> Subject: May our push gateway read from [relay]?
+>
+> Hello,
+>
+> we run a push gateway for Nostr at https://push.example.com. It rings people's phones and browsers when
+> somebody replies to them, mentions, reposts or reacts to them, for those who ask for it in their app.
+> We would like to add [relay] to the relays it watches for all of them. Is that all right with you?
+>
+> What you would see: one connection from [address], open all the time, with the user agent
+> `nostr-push-gateway/[version] (+https://push.example.com; [contact])`. It has a few subscriptions with up
+> to 1,000 public keys each (`#p`, kinds 1, 6, 7, 16, 1111 and 30023), one empty question a minute to see
+> that the connection lives, and once a day a question for these people's public lists. For [number] people
+> that is about [number × 20] events a day. It never signs in and never writes. It keeps to the limits in
+> your NIP-11 document and backs off when you answer `rate-limited:`, `429` or `Retry-After`.
+>
+> The gateway is open source: [address of the source]. If you would rather not, or change your mind
+> one day, write to this address, and it stops asking your relay the same day, for everybody. If our
+> requests are ever a burden, block them first and write later: the gateway takes a block for an answer.
+>
+> Thank you for running a relay.
+
+No answer is no yes: leave the relay out of the list. Whoever has it in a list of their own can still turn
+that on for themselves.
+
+**When an operator says no**, or complains: take the relay out of `FALLBACK_RELAYS`, put its host into
+`BLOCKED_RELAYS`, restart, and tell them that it is done. From then on nobody can have it asked, and its
+users see "this relay does not want to be watched". The gateway does not start with a relay in both
+lists. Read what comes to `OPERATOR_CONTACT`: it is the only way to reach you.
+
+**Updating.** Get the new source, then `docker compose up -d --build`: it stops the old one and starts the
+new one on the same volume. Nothing is lost meanwhile: what relays got in between is read after the
+start, and what was already told is not told again. That holds for an outage of up to four days, as
+far as a relay still has the posts. Clients that register or change something in these seconds try
+again later.
+
+**What it costs**, measured with 100 fake relays on the same machine (a laptop with an Apple chip;
+each relay answers after 100 ms, without TLS). Each person is watched on two fallback relays and four
+of their own, gets 20 events a day, and three of the relays bring each event:
+
+| | 1,000 registrations | 10,000 registrations |
+| --- | --- | --- |
+| Memory, right after a start | 190 MB | 640 MB |
+| Memory, later | 150 to 215 MB | 280 to 540 MB |
+| Processor, waiting | 2 % of a core | 2 to 5 % of a core |
+| Processor for one event, with its push | 2.4 ms | 2.7 ms |
+| Events received in a day | 60,000 | 600,000 |
+| That is, at 650 bytes for one (with 1 KB: 60 and 600 MB) | 39 MB | 390 MB |
+| Processor for a day's events | 50 seconds | 9 minutes |
+| From the start until everybody is watched again | 1.6 s | 5 s |
+| Database, with the ids of four days' events | 20 MB | 200 MB |
+
+Real relays are further away: twenty catch up at a time, and one that does not answer holds its turn
+for up to a minute. The compose file gives it 512 MB, enough for the 2,000 registrations it takes unless
+told otherwise. For 10,000 give it 1 GB. The disk matters more than the processor: every push is safely
+written before it is sent.
+
+**What the operator can see**, and should say in the terms: the public keys of those who registered,
+the relays they are watched on, whom they follow and mute as far as their settings need it, the address of
+their browser or phone at its push service, and when something came for them, with the ids of these
+events for four days. Not what somebody reads or writes elsewhere, and nobody's closed messages. Names and
+texts of public posts pass through and are not kept, but for those waiting to be pushed. The log has
+no key, no address of a client and no event, and names no relay that a user brought; it has numbers and a
+salted hash for each person. `nostr-push-admin list --pubkey <hex>` shows one person's registrations when
+they ask for it.
+
+**What the relays can see**: that this gateway watches these keys. A relay does not learn which
+app somebody uses, what they turned on beyond "with or without reactions", or what they read.
+
+**Gateway and bridge in one hand.** Whoever publishes a phone app may run its bridge as well. Then keep the
+two apart, as "Bridges of phone apps" says: whoever holds both databases can join a person to a phone.
 
 ## Not yet
 

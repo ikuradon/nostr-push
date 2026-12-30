@@ -559,3 +559,10 @@ The draft was read once more before this was written: PR #2194 still stands at `
     own: a relay with 3,000 users brings thousands of events when it is asked what was missed.
     They were asked for, so they cost their size only. Everything else counts: events that are new,
     unasked, forged or too long.
+86. **Checkpoints move every ten minutes** on a quiet outside relay, although GUIDE §1.4 says with each
+    probe. Ten thousand people at six relays are 60,000 rows a minute otherwise. After a crash a
+    catch-up reads ten minutes more, and the seen ids sort out what was told.
+87. **The SDK asks nobody to sign for a source alone.** `relaySources` goes along with the next create or
+    change. A site that turns it on would otherwise make each of its users sign on their next visit.
+88. **A click does not open the operator's relays.** An event that only a fallback relay has is not found by
+    the SDK, which reads relays the user or the app approved. The app can name them in `relays`.

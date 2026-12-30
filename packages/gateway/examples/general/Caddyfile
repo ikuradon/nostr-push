@@ -1,0 +1,12 @@
+# TLS in front of the gateway. There is no `log` line on purpose: an access log would hold the
+# address of everybody who registers.
+push.example.com {
+	# `/` tells the operators of relays who asks them. `/healthz` and `/metrics` stay inside.
+	@public path / /v1/* /.well-known/nostr-push.json
+	handle @public {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		respond 404
+	}
+}

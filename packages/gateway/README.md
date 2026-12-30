@@ -166,7 +166,8 @@ as it is. Turned on:
 - The bodies are events, private ones among them, and stand in the database until they are worked
   off: normally for less than a second. One that lies there for 50 minutes is dropped, at the next
   start if the gateway was stopped meanwhile, and the user's diagnostics show a `gap`. A backup
-  holds those that wait at that moment.
+  holds those that wait at that moment. They leave `gateway.sqlite-wal` beside the database with the
+  clean-up each minute.
 - After more than an hour in which the gateway took no calls, stopped or with the switch off, each
   registration with such relays shows that time as a `gap`: what relays send again by then is too
   late to be told.
@@ -368,7 +369,8 @@ available in CI.
   `list [--pubkey <hex>]` (one JSON line each, endpoint origin only), `delete <id>...` or
   `delete --pubkey <hex>`, and `clear-private-mutes`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
   WAL, busy timeout): a deleted subscription answers `404` at once and is taken off the relays
-  at the next maintenance run (60 s). Deleting does not keep anyone out: a client re-creates a
+  at the next maintenance run (60 s). It is gone from the database and from the `-wal` file beside
+  it, from the latter a minute later if a backup was just being made. Deleting does not keep anyone out: a client re-creates a
   missing subscription in the foreground (the SDK's `repair()`, or `upkeep.autoRepair`); use
   `ACCESS=closed` for that.
 - **Private mutes** (`PRIVATE_MUTES=1`, default off; `src/private-mutes.ts`). The gateway then

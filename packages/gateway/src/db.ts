@@ -126,6 +126,9 @@ export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 /** Bumped with every schema change; `#migrate` upgrades older files. */
 export const SCHEMA_VERSION = 7;
 
+/** How long a statement waits for a lock that another connection holds. */
+const BUSY_MS = 5000;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -241,9 +244,10 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     // busy_timeout first: another connection (the admin CLI, a backup) may hold a lock briefly.
-    // secure_delete: the private events that relays post are gone once they are worked off.
+    // secure_delete: the private events that relays post are gone once they are worked off, from
+    // the file itself; `emptyLog` is for the log beside it.
     this.db.exec(
-      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
+      `PRAGMA busy_timeout = ${BUSY_MS}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;`,
     );
     this.db.exec(SCHEMA);
     this.#migrate();
@@ -507,6 +511,21 @@ export class Store {
     return out;
   }
 
+  /**
+   * Empties the log beside the database. It keeps every page as it was written, private events
+   * and deleted registrations included, until it begins anew by itself: with one user after weeks.
+   */
+  emptyLog(): void {
+    // Without waiting: whoever makes a backup may read for minutes, and nobody is held up for it.
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // The change itself is stored. The next clean-up empties the log.
+    }
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
+  }
+
   /** Removes everything held for a subscription. */
   deleteSubscription(id: string): void {
     this.tx(() => {
@@ -525,6 +544,7 @@ export class Store {
       }
       this.db.prepare("DELETE FROM subscriptions WHERE id = ?").run(id);
     });
+    this.emptyLog();
   }
 
   // --- private mutes ---------------------------------------------------------------------

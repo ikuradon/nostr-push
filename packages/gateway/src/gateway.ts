@@ -418,6 +418,7 @@ export class Gateway {
     this.store.pruneNip98(now);
     this.inbox.sweep();
     this.#stillAlive();
+    this.store.emptyLog();
   }
 
   diagnostics(sub: SubscriptionRow): Diagnostics {

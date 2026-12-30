@@ -227,6 +227,14 @@ without that every origin is accepted already. Turned on:
   for every endpoint that `PUSH_ORIGINS` does not name, also with the switch off.
 - **Turned off again**, new registrations are refused and those that exist go on. `REFUSED_HOSTS` ends them.
 
+**If you run a bridge as well.** The gateway knows person and handle (it stands in the endpoint), the
+bridge handle and phone. Whoever has both tables can join them by the handle; a blinded proof only
+helps against a bridge that somebody else runs. So keep them apart, and say it to your users: a
+process, database, secret key, `LOG_SALT`, `METRICS_TOKEN` and backup of its own for each, and **no access
+log in front of either**, because a phone that registers talks to both within seconds, from one
+address. The [bridge's README](../bridge/README.md#what-it-learns-and-running-a-gateway-as-well) has the
+list, and words for the users.
+
 ## REQ batching
 
 Relays cap subscriptions per connection (strfry's default is 20; some operators set more), so

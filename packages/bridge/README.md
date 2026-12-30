@@ -46,8 +46,9 @@ node --env-file=.env packages/bridge/dist/main.js
 A simulator will not do: it starts no extension.
 
 1. Start the bridge with the sandbox key. `/healthz` says `"sandbox":true`.
-2. The gateway has to take the bridge: its operator adds
-   `{"origin":"https://bridge.example.org","proof":true}` to its `PUSH_ORIGINS`.
+2. The gateway has to take the bridge. One whose `features` name `bridges` does so by itself, if the
+   bridge is on the default port (443). At any other its operator adds
+   `{"origin":"https://bridge.example.org","proof":true}` to `PUSH_ORIGINS`.
 3. Run the app from Xcode on the phone, allow notifications, and register. The bridge logs
    `handle issued`, and `handle verified` once the code came back.
    - `code` with `status` 502 instead: Apple refuses the bridge, and `reason` says why.
@@ -57,6 +58,8 @@ A simulator will not do: it starts no extension.
    - `code` with `BadDeviceToken`: the device token is of the other environment.
    - Nothing after `handle issued`: iOS holds the background push back. Low Power Mode and
      background refresh turned off do that. Leave the app open and ask again; three an hour go out.
+   A gateway where nobody listed the bridge answers `pending_activation`, and the first push is its
+   activation: the app sends the code in it to `/activate` before anything else comes.
 4. Ask the gateway for a test push (`POST /subscriptions/<id>/test`). The bridge logs `delivery` with
    `status` 201: Apple has it.
 5. The phone shows what the extension wrote. "New notification" means that the push arrived and the
@@ -296,6 +299,31 @@ gets the file and a key of yours can send to these phones, so protect both.
 A file of the example (`examples/apns-bridge`) is upgraded when it is opened. Handles the app had
 confirmed go on working; an older bridge does not open the file any more.
 
+## What it learns, and running a gateway as well
+
+The bridge knows the phone, the gateway's key, when pushes come and how long they are, and from the
+number of proofs about how many accounts are on the phone. It never sees what is in a push. Whose
+phone it is it learns only from an app that asks for version 1 of the proof.
+
+**The gateway knows person and handle, the bridge handle and phone. Whoever has both tables can join
+them by the handle, and nothing in the protocol prevents that.** As long as somebody else runs the
+gateway, nobody has both. If you run one yourself:
+
+- **Keep the two apart**: a process, database, secret key, `LOG_SALT`, `METRICS_TOKEN` and backup for
+  each, the backups in different places. Best on two machines, or with two users that cannot
+  read each other's files.
+- **No access log at either.** When somebody registers, their phone talks to both within seconds. A
+  proxy in front of both that logs addresses writes the join down by itself, and so do two proxies.
+- **The times alone are enough on a quiet pair**: `handle verified` here and `subscription created` there,
+  a second apart. Set `LOG_LEVEL=warn` at one of them, keep logs for days and not for months, and do
+  not collect the logs or metrics of both in one place.
+- **Say it to your users**, for example: "The gateway knows which account gets notifications, the
+  bridge knows which phone. We run both and could put the two together. We keep them apart and do not."
+
+By themselves the two give nothing away about each other: a test runs both and looks through every
+answer, log line and metric of one for what only the other knows. The bridge's log names a handle
+only as a salted hash.
+
 ## Recovery after `410`
 
 When APNs reports the old token unregistered, the bridge answers `410` and the gateway marks
@@ -308,7 +336,8 @@ used the handle:
    or `POST /v1/handles/<handle>/proof`.
 2. `PUT /subscriptions/<id>/endpoint` at the gateway with the same `endpoint`, the account's
    `keys`, `vapid_public_key` and the fresh `bridge_proof` (bearer token; same origin). The
-   gateway answers `200` and the subscription is `active` again. A re-create (NIP-98 `POST
+   gateway answers `200` and the subscription is `active` again; `pending_activation` where nobody
+   listed the bridge, and the activation push follows. A re-create (NIP-98 `POST
    /subscriptions` with the same endpoint and the fresh proof) revives it as well.
 
 The app can tell that this is needed from `GET /subscriptions/<id>` (`status: "gone"`). The

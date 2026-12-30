@@ -1,4 +1,9 @@
-import { samplePayloads, TEST_PUBKEYS } from "@nostr-push/protocol/fixtures";
+import {
+  PREVIEW_CASES,
+  samplePayloads,
+  TEST_PUBKEYS,
+  TEST_REFERENCES,
+} from "@nostr-push/protocol/fixtures";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   activationKey,
@@ -65,6 +70,22 @@ describe("push", () => {
     });
     expect(JSON.stringify(scope.shown[0]?.options.data)).not.toContain("Thanks");
     expect(scope.calls).toHaveLength(0);
+  });
+
+  it("shows a raw preview, as another gateway may send it, as one readable line", async () => {
+    await store.putRecord(record());
+    const shown = async (preview: string) => {
+      await scope.dispatch("push", pushData({ ...samplePayloads.event, preview }));
+      return scope.shown.at(-1)?.options.body;
+    };
+    expect(await shown(`${TEST_REFERENCES.npub}\n\nthank \u202eyou`)).toBe("@npub1lyc… thank you");
+    expect(await shown("\u202e\n")).toBe("Open the app to see it.");
+    // What this gateway sends is shown as it is.
+    for (const c of PREVIEW_CASES) {
+      if (c.preview !== undefined) {
+        expect(await shown(c.preview)).toBe(c.preview);
+      }
+    }
   });
 
   it("shows generic text and uses no token without a matching record", async () => {

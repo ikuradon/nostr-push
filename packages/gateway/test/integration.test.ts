@@ -9,7 +9,7 @@ import {
   unixNow,
   validate,
 } from "@nostr-push/protocol";
-import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { TEST_PUBKEYS, TEST_REFERENCES, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHarness, type Harness, note, sleep, waitFor } from "./support/harness.ts";
 
@@ -298,6 +298,22 @@ describe("integration", () => {
     clock += 61;
     await sleep(100);
     expect(got("wake")).toHaveLength(2);
+  });
+
+  it("the preview of a post is one readable line", async () => {
+    await h.start();
+    await h.subscribe(alice, await h.push.device("alice"));
+    await h.ready();
+    h.relay.publish(
+      note(
+        bob,
+        [["p", A]],
+        `${TEST_REFERENCES.nprofile}\n\nlook at \u202egnp.exe ${TEST_REFERENCES.nevent}`,
+      ),
+    );
+    const p = await waitFor(() => h.push.for("alice")[0]);
+    expect(p.preview).toBe("@npub1lyc… look at gnp.exe nevent1qqs…");
+    expect(validate(payloadSchema, p).ok).toBe(true);
   });
 
   it("an expired post does not ring, nor one that expires on its way (NIP-40)", async () => {

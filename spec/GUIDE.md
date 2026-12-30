@@ -101,7 +101,11 @@ A crash after a push service accepted a push but before the gateway recorded it 
 ### 1.6 Payload construction
 
 - Readability is decided **per event**. A NIP-70 `-` event never gets `from`, `preview` or `amount`. On an attached relay a kind-wide setting is not enough; ask the relay's policy for this event and `anonymous`. Events from NIP-9A or the privileged connection are not anonymously readable unless an anonymous read or the policy confirms it. Unknown means omit.
-- Preview: plain text of `kind:1`, `kind:1111`, `kind:30023` without `content-warning`, cut at 280 code points. Omit `created_at` for `dm`.
+- Preview: plain text of `kind:1`, `kind:1111`, `kind:30023` without `content-warning`, at most 280 code points. Omit `created_at` for `dm`. Make it one readable line, because deployed clients show it as they get it:
+  - take out control characters and those that turn the direction of writing (Unicode `Bidi_Control`), keep the joiners emoji and some scripts need;
+  - line breaks and runs of space become one space;
+  - a `nostr:` reference (NIP-21) becomes a short name: `@npub1abc…` for a person (for an `nprofile`, the letters of the npub inside it), `note1abc…`, `nevent1abc…` or `naddr1abc…` for a post. Look no name up;
+  - shorten before cutting, and cut neither inside a character as it is read (a grapheme cluster) nor inside a short name. When nothing is left, send no `preview`.
 - Padding: RFC 8188 record padding (zero octets after the delimiter) to a multiple of 256 bytes within the budget (2304 at 2400).
 - Size budget. `aes128gcm` adds 103 bytes to one record. Web Push guarantees 4096 bytes of body; a bridge base64-encodes it into a vendor envelope (APNs 4096 bytes of JSON, FCM 4000 bytes of data).
 

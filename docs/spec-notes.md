@@ -280,3 +280,11 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     NIP-25 says is a dislike (GUIDE §1.3): nobody asked to be woken for it, and the payload could
     not say that it is one. Other gateways may still push it, so `kindMatchesCategory` keeps
     accepting any `kind:7`. An emoji such as a thumb down is a reaction like any other.
+41. **What a `preview` holds.** The NIP says "plain text, at most 280 code points". The gateway
+    reads that as text for one line of an OS notification, not as the post's own bytes (GUIDE
+    §1.6): a client must not compare it with the event, which it fetches by `id` anyway. All
+    twelve `Bidi_Control` characters go, the harmless marks too, so a mixed line can set a
+    punctuation mark on the other side; the text itself keeps its direction. References are
+    recognised by form, without their checksum, and only with the `nostr:` prefix; a post that
+    names a bare `npub` keeps it. Nothing shows that a preview was cut, as before. The worker
+    makes the same line of what it gets, for gateways that send the raw text.

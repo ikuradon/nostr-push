@@ -17,6 +17,7 @@ import {
   notificationKey,
   type PayloadType,
   payloadType,
+  previewLine,
   utf8Encode,
 } from "@nostr-push/protocol/light";
 import { type BearerApi, bearerApi } from "./api.ts";
@@ -427,10 +428,10 @@ export const createNostrPushWorker = (
             };
             const known = texts.categoryTitles[String(ev.category)];
             title = known ?? texts.genericTitle;
+            // Other gateways, and older ones, may send the post's text as it was written.
             body =
-              known && typeof ev.preview === "string" && ev.preview.length > 0
-                ? ev.preview
-                : texts.genericBody;
+              (known && typeof ev.preview === "string" && previewLine(ev.preview)) ||
+              texts.genericBody;
             break;
           }
           case "wake":

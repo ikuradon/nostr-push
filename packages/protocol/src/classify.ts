@@ -3,7 +3,7 @@
  * rule of GUIDE §1.3. The NIP leaves reply/mention to each gateway; clients check only the
  * kind class (`reply` and `mention` count as one class).
  */
-import { CATEGORY_KINDS, type Category, KIND, PREVIEW_MAX_CODE_POINTS } from "./constants.ts";
+import { CATEGORY_KINDS, type Category, KIND } from "./constants.ts";
 import type { NostrEvent } from "./event.ts";
 
 type TaggedEvent = Pick<NostrEvent, "pubkey" | "kind" | "tags">;
@@ -104,23 +104,4 @@ export const kindMatchesCategory = (kind: number, category: string): boolean => 
   }
   const kinds = (CATEGORY_KINDS as Record<string, readonly number[] | undefined>)[category];
   return kinds?.includes(kind) ?? false;
-};
-
-const PREVIEW_KINDS: readonly number[] = [KIND.note, KIND.comment, KIND.longForm];
-
-/**
- * Plain-text preview (at most 280 code points) for notes without `content-warning`, else
- * `undefined`. Callers must also check anonymous readability and NIP-70.
- */
-export const previewText = (
-  e: Pick<NostrEvent, "kind" | "tags" | "content">,
-): string | undefined => {
-  if (!PREVIEW_KINDS.includes(e.kind) || e.tags.some((t) => t[0] === "content-warning")) {
-    return undefined;
-  }
-  const cps = [...e.content.trim()];
-  if (cps.length === 0) {
-    return undefined;
-  }
-  return cps.slice(0, PREVIEW_MAX_CODE_POINTS).join("");
 };

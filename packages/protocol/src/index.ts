@@ -9,6 +9,7 @@ export * from "./nip98.ts";
 export * from "./origins.ts";
 export * from "./payload.ts";
 export * from "./preferences.ts";
+export * from "./preview.ts";
 export * from "./relay-url.ts";
 export * from "./schemas.ts";
 export * from "./signer.ts";

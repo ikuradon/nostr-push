@@ -121,7 +121,7 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     were never evaluated.
 18. **`missing_lists` in relay-attached mode.** Reported only for lists the stored
     preferences need (`kind:3` for `follows`, `kind:10000` for `public_mute_list`), whatever
-    the relay set; the gateway does not fetch lists itself in stage 1. Per the NIP's
+    the relay set, until a client sends them or the attached relay has them (43). Per the NIP's
     parenthetical ("a subscription with no external sources needs no lists") these do not
     affect `readiness`, although `follows` filtering without `kind:3` drops every sender.
 19. **`PUT /endpoint` after asynchronous checks.** The bridge-key fetch for a `bridge_proof`
@@ -302,3 +302,15 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     by the post a reaction or repost names, not by an `e` tag marked `mention`. People of a public
     list count whole, as before; of the rest the first `max_mute_entries`. None of the three
     applies to `dm`, whose text is closed, nor to private mutes.
+43. **Lists read on attached relays.** The NIP lets a gateway read any enabled source and only says
+    that the newest list per kind counts; GUIDE §1.2 allowed the question. The gateway asks every
+    attached relay, unauthenticated, for the lists the stored settings need: today `kind:3` while a
+    category uses `follows` and `kind:10000` with `public_mute_list`; `kind:10002` and `kind:10050`
+    only with the sources that use them, which it does not offer. It does not take a follow list
+    that nothing filters by, because the SDK's text promises that. Settings (`lists`) and
+    `missing_lists` do not say who brought a list. A list whose JSON is larger than
+    `max_body_bytes` is passed over, as a client could not send it either. Where up to which moment
+    the relay was asked is kept in memory: a restart reads the lists once more, a reconnect only
+    changes since an hour before the break. A list signed long ago and published to the relay
+    during such a break is therefore found at the next restart. More than one question's worth of
+    users (about 970 with a `max_message_length` of 65536) take turns of one probe interval.

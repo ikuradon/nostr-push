@@ -19,6 +19,9 @@
  * member keeps its state if its wire had not reached EOSE, and is re-sent from its own
  * checkpoint otherwise.
  *
+ * Beside the posts it reads the users' own lists (`lists.ts`), with one subscription of the
+ * anonymous connection that the posts can do without.
+ *
  * NIP-42 follows rx-nostr (penpenpng/rx-nostr, MIT; see `connection.ts`): privileged REQs
  * go out at once, a challenge may come at any time, and every privileged REQ is sent again
  * after the AUTH's `OK`. What a privileged REQ proves depends on the socket when it was
@@ -39,6 +42,7 @@ import {
   type FilterGroup,
   finalizeEvent,
   KIND,
+  LIST_KINDS,
   type NostrEvent,
   verifyEvent,
 } from "@nostr-push/protocol";
@@ -48,6 +52,7 @@ import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
 import { RelayConnection } from "./connection.ts";
+import { ListReader, neededLists } from "./lists.ts";
 import { fetchRelayLimits } from "./nip11.ts";
 import {
   budget,
@@ -69,6 +74,8 @@ const TWO_DAYS = 2 * 86400;
 const RELAY_INFO_MAX_AGE = 3600;
 /** Merged wires kept for a late truncation cap while NIP-11 is outstanding (a bound). */
 const MAX_CAP_EVIDENCE = 4096;
+/** No question for lists for this long after the relay found our questions too many (seconds). */
+const NO_ROOM_FOR_LISTS = 86400;
 
 type Role = "anon" | "priv";
 const ROLES: readonly Role[] = ["anon", "priv"];
@@ -317,6 +324,11 @@ export class RelayWatcher {
    * against them (`#lateCap`).
    */
   #capEvidence: Wire[] = [];
+  readonly #lists: ListReader;
+  /** The lists each subscription needed when the reader was last told. */
+  #listsOf = new Map<string, number[]>();
+  #listsTimer: NodeJS.Timeout | undefined;
+  #noListsUntil = 0;
   #probeTimer: NodeJS.Timeout | undefined;
   #probes: Probe[] = [];
   #seq = 0;
@@ -343,6 +355,19 @@ export class RelayWatcher {
       this.#handlers("priv"),
     );
     this.privileged = deps.config.dm || deps.config.privilegedPublicKinds.length > 0;
+    const { timing, reqPlanning } = deps.config;
+    this.#lists = new ListReader({
+      room: () => this.#roomForLists(),
+      limits: () => this.#limits("anon"),
+      maxPubkeysPerFilter: reqPlanning.maxPubkeysPerFilter,
+      marginSeconds: timing.marginSeconds,
+      timeoutSeconds: timing.reqTimeoutSeconds,
+      turnSeconds: timing.probeIntervalSeconds,
+      now: deps.now,
+      req: (id, filters) => this.anon.req(id, filters),
+      close: (id) => this.anon.close(id),
+      onList: (e) => this.#onList(e),
+    });
   }
 
   start(): void {
@@ -361,6 +386,8 @@ export class RelayWatcher {
   async stop(): Promise<void> {
     this.#stopped = true;
     clearInterval(this.#probeTimer);
+    clearTimeout(this.#listsTimer);
+    this.#lists.pause();
     for (const c of ROLES) {
       clearTimeout(this.#flushTimers[c]);
       this.#flushTimers[c] = undefined;
@@ -457,6 +484,9 @@ export class RelayWatcher {
           this.#enqueueSub(sub, c);
         }
         this.#flushNow(c);
+        if (c === "anon") {
+          this.#lists.ask();
+        }
       },
       onChallenge: () => {
         // Whatever the privileged REQs returned so far is not known to be authenticated
@@ -487,8 +517,14 @@ export class RelayWatcher {
       },
       onEvent: (subId: string, event: unknown) => this.#onEvent(c, subId, event),
       onEose: (subId: string) => this.#onEose(c, subId),
-      onClosed: (subId: string, message: string) => this.#onClosed(c, subId, message),
-      onNotice: (message: string) => this.#onNotice(c, message),
+      onClosed: (subId: string, message: string) => {
+        this.#onClosed(c, subId, message);
+        this.#checkRoomForLists(c, message);
+      },
+      onNotice: (message: string) => {
+        this.#onNotice(c, message);
+        this.#checkRoomForLists(c, message);
+      },
       onDisconnect: () => {
         this.#d.logger.warn("relay disconnected", { relay: this.url, conn: c });
         for (const [key, r] of this.#reqs) {
@@ -527,6 +563,7 @@ export class RelayWatcher {
         this.#probes = this.#probes.filter((p) => p.conn !== c);
         if (c === "anon") {
           this.#resolveLookups();
+          this.#lists.disconnected();
         }
       },
     };
@@ -539,6 +576,7 @@ export class RelayWatcher {
       return;
     }
     this.#subs.set(sub.id, sub);
+    this.#updateLists();
     for (const c of ROLES) {
       if (this.#conn(c).ready) {
         this.#enqueueSub(sub, c);
@@ -556,6 +594,7 @@ export class RelayWatcher {
 
   removeSubscription(subId: string): void {
     this.#subs.delete(subId);
+    this.#updateLists();
     const touched = new Set<Wire>();
     for (const c of ROLES) {
       for (const group of ["public", "dm"] as const) {
@@ -656,7 +695,7 @@ export class RelayWatcher {
       : { ...base, maxSubscriptions: Math.min(base.maxSubscriptions, learned) };
   }
 
-  #budget(conn: Role): { wires: number; lookups: number } {
+  #budget(conn: Role): { wires: number; lookups: number; lists: number } {
     return budget(
       this.#limits(conn).maxSubscriptions,
       conn,
@@ -712,6 +751,9 @@ export class RelayWatcher {
       }
     }
     this.#pumpLookups();
+    if (this.#lists.open !== this.#roomForLists()) {
+      this.#lists.ask();
+    }
   }
 
   /** Whether an open wire breaks the connection's current `max_filters` or message size. */
@@ -755,6 +797,81 @@ export class RelayWatcher {
         }
       }
     }
+  }
+
+  // ---------------------------------------------------------------- lists
+
+  #roomForLists(): boolean {
+    return (
+      !this.#stopped &&
+      this.anon.ready &&
+      this.#budget("anon").lists > 0 &&
+      this.#d.now() >= this.#noListsUntil
+    );
+  }
+
+  /** Tells the reader who is here now, once for all changes of one window. */
+  #updateLists(): void {
+    if (this.#stopped || this.#listsTimer !== undefined) {
+      return;
+    }
+    this.#listsTimer = setTimeout(() => {
+      this.#listsTimer = undefined;
+      const before = this.#listsOf;
+      this.#listsOf = new Map();
+      const needs = new Map<string, { kinds: number[]; again: boolean }>();
+      for (const sub of this.#subs.values()) {
+        const kinds = neededLists(sub);
+        this.#listsOf.set(sub.id, kinds);
+        if (kinds.length > 0) {
+          const n = needs.get(sub.pubkey) ?? { kinds: [], again: false };
+          n.kinds = LIST_KINDS.filter((k) => n.kinds.includes(k) || kinds.includes(k));
+          // Lists are kept for each subscription: a second device has none of the first's.
+          n.again ||= kinds.some((k) => !before.get(sub.id)?.includes(k));
+          needs.set(sub.pubkey, n);
+        }
+      }
+      this.#lists.update(needs);
+    }, this.#d.config.reqPlanning.batchWindowMs);
+    this.#listsTimer.unref();
+  }
+
+  /** Keeps a list a registered user published, if it is newer than what a client brought. */
+  #onList(raw: NostrEvent): void {
+    const { store, config, metrics } = this.#d;
+    if (!verifyEvent(raw)) {
+      metrics.inc("nostr_push_invalid_events_total", { relay: this.url });
+      return;
+    }
+    // As much as a client may send.
+    if (Buffer.byteLength(JSON.stringify(raw)) > config.limits.max_body_bytes) {
+      return;
+    }
+    for (const sub of this.#subs.values()) {
+      if (sub.pubkey === raw.pubkey && neededLists(sub).includes(raw.kind)) {
+        void this.#chain(sub.id, () => {
+          // The admin CLI may have deleted it meanwhile.
+          if (store.tx(() => store.getSubscription(sub.id) && store.putList(sub.id, raw))) {
+            metrics.inc("nostr_push_lists_read_total", { relay: this.url });
+          }
+        });
+      }
+    }
+  }
+
+  /**
+   * Where the relay refuses any question because there are too many, the one for lists gives its
+   * place back: posts come first. For a day, or every new socket would begin with a refusal.
+   */
+  #checkRoomForLists(conn: Role, message: string): void {
+    if (conn !== "anon" || !isSubscriptionLimitMessage(message)) {
+      return;
+    }
+    this.#lists.pause();
+    if (this.#noListsUntil <= this.#d.now()) {
+      this.#d.logger.warn("relay has no room for the question for lists", { relay: this.url });
+    }
+    this.#noListsUntil = this.#d.now() + NO_ROOM_FOR_LISTS;
   }
 
   // ---------------------------------------------------------------- planning
@@ -1339,6 +1456,12 @@ export class RelayWatcher {
   // ---------------------------------------------------------------- relay messages
 
   #onEvent(conn: Role, reqId: string, raw: unknown): void {
+    if (reqId.startsWith("ls:")) {
+      if (conn === "anon") {
+        this.#lists.onEvent(reqId, raw);
+      }
+      return;
+    }
     if (reqId.startsWith("lk:")) {
       // Anonymous-read lookups count only on the anonymous socket they were sent on.
       const lookup = this.#lookups.get(reqId);
@@ -1463,6 +1586,12 @@ export class RelayWatcher {
   }
 
   #onEose(conn: Role, reqId: string): void {
+    if (reqId.startsWith("ls:")) {
+      if (conn === "anon") {
+        this.#lists.onEose(reqId);
+      }
+      return;
+    }
     if (reqId.startsWith("lk:")) {
       const lookup = this.#lookups.get(reqId);
       if (conn === "anon" && lookup && lookup.gen === this.anon.generation) {
@@ -1608,6 +1737,12 @@ export class RelayWatcher {
   }
 
   #onClosed(conn: Role, reqId: string, message: string): void {
+    if (reqId.startsWith("ls:")) {
+      if (conn === "anon") {
+        this.#lists.onClosed(reqId);
+      }
+      return;
+    }
     if (reqId.startsWith("lk:")) {
       const lookup = this.#lookups.get(reqId);
       if (conn === "anon" && lookup) {
@@ -1681,9 +1816,9 @@ export class RelayWatcher {
 
   /**
    * Lowers the connection's subscription limit to what the relay accepted (open wires,
-   * probe and lookups, less the refused one), for the socket's lifetime: only a strict
-   * decrease, only with another wire open, and once per burst (until the wires sent after the
-   * last lowering have settled).
+   * probe, lookups and the question for lists, less the refused one), for the socket's
+   * lifetime: only a strict decrease, only with another wire open, and once per burst (until
+   * the wires sent after the last lowering have settled).
    */
   #learnLimit(conn: Role, refused: Wire | undefined): boolean {
     const hold = this.#learnHold[conn];
@@ -1697,7 +1832,7 @@ export class RelayWatcher {
       return false;
     }
     const probes = this.#probes.filter((p) => p.conn === conn && p.gen === c.generation).length;
-    const lookups = conn === "anon" ? this.#lookups.size : 0;
+    const lookups = conn === "anon" ? this.#lookups.size + (this.#lists.open ? 1 : 0) : 0;
     const accepted = others + probes + lookups;
     if (accepted >= this.#limits(conn).maxSubscriptions) {
       return false;

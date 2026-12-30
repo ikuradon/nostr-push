@@ -32,7 +32,9 @@ node --env-file=.env packages/gateway/dist/main.js
   (subscription, filter group, connection), carried in merged wire REQs (see **REQ batching**
   below). An event is anonymously readable only if it came on
   the anonymous connection or an anonymous read by id on the anonymous socket finds it;
-  otherwise previews are omitted. Relays must be `wss:` on public addresses (checked on the
+  otherwise previews are omitted. The anonymous connection also reads the registered users' own
+  follow and mute lists (`src/relay/lists.ts`, GUIDE §1.2), as far as their settings need them, so
+  that a change made on another device counts at once; the newest list wins, whoever brought it. Relays must be `wss:` on public addresses (checked on the
   resolved address, no redirects) unless the operator sets `ALLOW_PRIVATE_RELAYS=1`. Liveness
   probes have a deadline; a missed one reconnects the socket (half-open detection), while a
   `CLOSED` answer counts as alive. Each wire REQ gets a fresh wire id; failed REQs retry
@@ -68,7 +70,7 @@ node --env-file=.env packages/gateway/dist/main.js
   up and recently probed (stale or refused connections fail it; a privileged connection that
   is not opened is not part of it, and its `privileged` field says which); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
   REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
-  cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
+  newer lists read (`nostr_push_lists_read_total`), cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
   requests by route, method and status, and counters. Rate limits
   (`RATE_LIMIT_PER_MINUTE`, default 600 per client) key IPv6 clients by /64; `TRUST_PROXY=1`
   takes the last `X-Forwarded-For` hop. See **Running a public gateway** below.
@@ -127,7 +129,8 @@ rx-nostr (GUIDE §1.13):
   `max_subscriptions` 20, `max_filters` 10, a result cap of 100 and `max_message_length`
   65536. Subscribing never waits for NIP-11. The privileged connection keeps one subscription
   for the liveness probe, the anonymous one also `ANON_LOOKUP_CONCURRENCY` (default 4, fewer
-  under a low limit) for anonymous reads by id, which queue beyond that. A relay that refuses
+  under a low limit) for anonymous reads by id, which queue beyond that, and one for the users'
+  lists (from `max_subscriptions` 4). A relay that refuses
   REQs past an undeclared limit with text naming it (`CLOSED`, or strfry's `NOTICE "too many
   concurrent REQs"`) has its limit learned for the connection's lifetime. A dialed relay's
   text is withheld, so set `RELAY_LIMITS` for it. An effective `max_subscriptions` of 2 or
@@ -147,6 +150,12 @@ rx-nostr (GUIDE §1.13):
 - Subscriptions that do not fit wait (`nostr_push_relay_unplaced_reqs`) and are placed when
   room frees up. While AUTH is failed or unanswered, privileged wires whose `EOSE` did not
   count are not rebuilt, so a new subscription may wait until the AUTH `OK` or a reconnect.
+- The question for lists names all registered users who need one (`authors`), one question at a time:
+  after a start the lists as they are, for a quarter of the result cap of users at once, then one
+  that stays open for changes; it is sent again when a user comes or goes and after a reconnect. A
+  refusal waits 15 s, doubling to an hour, and touches neither health nor diagnostics. A relay that
+  refuses any question for their number gets no question for lists for a day: set `RELAY_LIMITS`
+  where a relay does not declare its limit.
 - Logs about planning carry the relay URL and counts only.
 
 ## Attached relay (read grant)

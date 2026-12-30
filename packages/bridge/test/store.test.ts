@@ -1,6 +1,6 @@
 /** What the table holds, for how long, and that a delivery uses it as it is at that moment. */
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -200,6 +200,10 @@ describe("the file", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  /** Whether any file of the database has it, as whoever copies the folder would find it. */
+  const onDisk = (needle: string | Buffer): boolean =>
+    readdirSync(dir).some((name) => readFileSync(join(dir, name)).includes(needle));
+
   it("holds neither handles, secrets, codes nor pushes", async () => {
     const path = join(dir, "bridge.sqlite");
     await ctx.close();
@@ -209,20 +213,55 @@ describe("the file", () => {
     expect((await push(ctx, h.endpoint, { body: pushed })).status).toBe(201);
     await start(h, "cd".repeat(32));
     const code = lastChallenge(ctx);
-    ctx.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    const file = readFileSync(path);
-    expect(file.includes(DEVICE_TOKEN)).toBe(true);
+    expect(onDisk(DEVICE_TOKEN)).toBe(true);
     for (const needle of [h.handle, h.handle_secret, code, pushed, pushed.toString("base64")]) {
-      expect(file.includes(needle)).toBe(false);
+      expect(onDisk(needle)).toBe(false);
     }
     // A revoked handle leaves nothing that leads to a phone.
     await call(ctx, "DELETE", `/v1/handles/${h.handle}`, undefined, {
       authorization: `Bearer ${h.handle_secret}`,
     });
-    ctx.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    const after = readFileSync(path);
-    expect(after.includes(DEVICE_TOKEN)).toBe(false);
-    expect(after.includes("cd".repeat(32))).toBe(false);
+    expect(onDisk(DEVICE_TOKEN)).toBe(false);
+    expect(onDisk("cd".repeat(32))).toBe(false);
+  });
+
+  it("holds no device token of a phone that is gone, or that was replaced or never confirmed", async () => {
+    await ctx.close();
+    ctx = await setup({ dbPath: join(dir, "bridge.sqlite") });
+    const h = await issue(ctx);
+    const next = "cd".repeat(32);
+    await start(h, next);
+    expect((await verify(ctx, h)).status).toBe(200);
+    ctx.bridge.sweep();
+    expect(onDisk(DEVICE_TOKEN)).toBe(false);
+    ctx.apns.answers.push({ status: 410, reason: "Unregistered" });
+    expect((await push(ctx, h.endpoint)).status).toBe(410);
+    expect(onDisk(next)).toBe(false);
+    ctx.apns.answers.push({ status: 400, reason: "BadDeviceToken" });
+    expect((await start(h, "ef".repeat(32))).status).toBe(400);
+    ctx.now.t += 600;
+    ctx.bridge.sweep();
+    expect(onDisk("ef".repeat(32))).toBe(false);
+  });
+
+  it("is cleaned later when a backup is reading it, and holds up nobody meanwhile", async () => {
+    const path = join(dir, "bridge.sqlite");
+    await ctx.close();
+    ctx = await setup({ dbPath: path });
+    const h = await issue(ctx);
+    const backup = new DatabaseSync(path);
+    backup.exec("BEGIN");
+    backup.prepare("SELECT * FROM handles").all();
+    const began = performance.now();
+    await call(ctx, "DELETE", `/v1/handles/${h.handle}`, undefined, {
+      authorization: `Bearer ${h.handle_secret}`,
+    });
+    expect(performance.now() - began).toBeLessThan(1000);
+    expect((await push(ctx, h.endpoint)).status).toBe(410);
+    backup.exec("COMMIT");
+    backup.close();
+    ctx.bridge.sweep();
+    expect(onDisk(DEVICE_TOKEN)).toBe(false);
   });
 
   it("of the example goes on: confirmed handles work, revoked ones answer 410", async () => {

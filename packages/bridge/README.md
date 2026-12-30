@@ -298,6 +298,9 @@ gets the file and a key of yours can send to these phones, so protect both.
   used for 90 days. Used means that Apple took a push for it, or that the app came: it gives its
   device token at each start. The device token of a handle that is over is removed at once; its
   gateway gets `410` for 30 days, the usual length of a lease, and then the row goes.
+- Removed means from `bridge.sqlite` and from `bridge.sqlite-wal` beside it. One that was replaced or
+  never confirmed leaves the second file with the clean-up every ten minutes; so does any other
+  that was removed while a backup was being made.
 
 A file of the example (`examples/apns-bridge`) is upgraded when it is opened. Handles the app had
 confirmed go on working; an older bridge does not open the file any more.

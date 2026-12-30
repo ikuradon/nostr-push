@@ -73,6 +73,8 @@ const TABLE = `
   CREATE INDEX IF NOT EXISTS handles_by_token ON handles (device_token);
 `;
 
+const BUSY_MS = 5000;
+
 /** What a handle that is over still needs is its gateway key: nothing that leads to a phone. */
 const OVER = `device_token = '', pending_token = NULL, challenge_hash = NULL,
   challenge_expires = 0, challenge_attempts = 0`;
@@ -82,9 +84,10 @@ export class HandleStore {
 
   constructor(path: string, now: number = unixNow()) {
     this.db = new DatabaseSync(path);
-    // secure_delete: a device token that was removed is not left in the file.
+    // secure_delete: a device token that was removed is not left in the file; for the write-ahead
+    // log beside it see `#emptyLog`.
     this.db.exec(
-      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;",
+      `PRAGMA busy_timeout = ${BUSY_MS}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;`,
     );
     this.#tx(() => this.#open(now));
   }
@@ -98,6 +101,21 @@ export class HandleStore {
       this.db.exec("ROLLBACK");
       throw e;
     }
+  }
+
+  /**
+   * The log keeps what was written, also what is gone from the table, until enough came after it for
+   * it to begin anew: hours or weeks, where little happens. While somebody else reads the database,
+   * a backup for one, it cannot be emptied. Nobody waits for that; the next clean-up tries again.
+   */
+  #emptyLog(): void {
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // The change itself is stored. A disk that cannot be written shows in `writable`.
+    }
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
   }
 
   /**
@@ -228,7 +246,11 @@ export class HandleStore {
          WHERE handle_hash = ? AND token_rev = ?`,
       )
       .run(now, hashSecret(handle), rev);
-    return Number(r.changes) > 0;
+    if (Number(r.changes) === 0) {
+      return false;
+    }
+    this.#emptyLog();
+    return true;
   }
 
   revoke(handle: string, now: number): void {
@@ -238,6 +260,7 @@ export class HandleStore {
          WHERE handle_hash = ?`,
       )
       .run(now, hashSecret(handle));
+    this.#emptyLog();
   }
 
   /** Takes away what has had its time; returns how many handles went for each reason. */
@@ -265,6 +288,7 @@ export class HandleStore {
         now,
       );
     });
+    this.#emptyLog();
     return went;
   }
 

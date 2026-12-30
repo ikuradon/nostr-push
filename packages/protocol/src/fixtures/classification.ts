@@ -16,6 +16,8 @@ export interface ClassificationCase {
   name: string;
   kind: number;
   tags: string[][];
+  /** The event's content where it decides (absent: any). */
+  content?: string;
   expected: { A?: Category; B?: Category };
 }
 
@@ -106,6 +108,36 @@ export const CLASSIFICATION_CASES: ClassificationCase[] = [
       ["p", B],
     ],
     expected: { B: "reaction" },
+  },
+  {
+    name: "a dislike is no category",
+    kind: 7,
+    tags: [
+      ["e", q],
+      ["p", A],
+    ],
+    content: "-",
+    expected: {},
+  },
+  {
+    name: "an empty reaction is a like",
+    kind: 7,
+    tags: [
+      ["e", q],
+      ["p", A],
+    ],
+    content: "",
+    expected: { A: "reaction" },
+  },
+  {
+    name: "a reply that says only - is a reply",
+    kind: 1,
+    tags: [
+      ["e", r, "", "root", A],
+      ["p", A],
+    ],
+    content: "-",
+    expected: { A: "reply" },
   },
   {
     name: "gift wrap",

@@ -5,7 +5,7 @@ import { classifyEvent, kindMatchesCategory, previewText } from "../src/index.ts
 describe("classification fixture (GUIDE §1.3)", () => {
   for (const c of CLASSIFICATION_CASES) {
     it(c.name, () => {
-      const e = { pubkey: CLASSIFY_KEYS.X, kind: c.kind, tags: c.tags };
+      const e = { pubkey: CLASSIFY_KEYS.X, kind: c.kind, tags: c.tags, content: c.content ?? "" };
       expect(classifyEvent(e, CLASSIFY_KEYS.A)).toBe(c.expected.A);
       expect(classifyEvent(e, CLASSIFY_KEYS.B)).toBe(c.expected.B);
     });

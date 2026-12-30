@@ -275,3 +275,8 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     phone that was off. A value that is not a decimal number is ignored. For a gift wrap the tag
     is the wrap's own. A shorter `TTL` tells the push service that the event expires, not what it
     is. A summary's `count` still includes an event that expired while it was held back.
+40. **Dislikes.** The NIP's table calls every `kind:7` whose last `p` tag is the user a
+    `reaction`. The shared classifier leaves out the one whose content is exactly `-`, which
+    NIP-25 says is a dislike (GUIDE §1.3): nobody asked to be woken for it, and the payload could
+    not say that it is one. Other gateways may still push it, so `kindMatchesCategory` keeps
+    accepting any `kind:7`. An emoji such as a thumb down is a reaction like any other.

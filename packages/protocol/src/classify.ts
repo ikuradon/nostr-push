@@ -8,6 +8,9 @@ import type { NostrEvent } from "./event.ts";
 
 type TaggedEvent = Pick<NostrEvent, "pubkey" | "kind" | "tags">;
 
+/** The content with which a reaction is a dislike (NIP-25). */
+const DISLIKE = "-";
+
 const pTags = (e: TaggedEvent, name = "p"): string[] =>
   e.tags.filter((t) => t[0] === name && typeof t[1] === "string").map((t) => t[1] as string);
 
@@ -58,9 +61,13 @@ const replyOrMention = (
 /**
  * The category an event has for `recipient`, or `undefined` if it is no candidate.
  * Events authored by the recipient never notify. Zap receipts are returned as `zap`
- * candidates; full NIP-57 validation is the caller's job.
+ * candidates; full NIP-57 validation is the caller's job. Give the `content` too: without it a
+ * dislike cannot be told from a reaction.
  */
-export const classifyEvent = (e: TaggedEvent, recipient: string): Category | undefined => {
+export const classifyEvent = (
+  e: TaggedEvent & Partial<Pick<NostrEvent, "content">>,
+  recipient: string,
+): Category | undefined => {
   if (e.pubkey === recipient) {
     return undefined;
   }
@@ -76,7 +83,7 @@ export const classifyEvent = (e: TaggedEvent, recipient: string): Category | und
     case KIND.genericRepost:
       return "repost";
     case KIND.reaction:
-      return ps[ps.length - 1] === recipient ? "reaction" : undefined;
+      return ps[ps.length - 1] === recipient && e.content !== DISLIKE ? "reaction" : undefined;
     case KIND.zapReceipt:
       return "zap";
     case KIND.longForm:

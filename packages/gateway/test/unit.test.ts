@@ -159,6 +159,14 @@ describe("intake", () => {
     expect(await intake.process(ctx(), followed)).toBe("queued");
   });
 
+  it("a dislike does not ring, a like does (NIP-25)", async () => {
+    const { store, intake, ctx } = setup();
+    const reaction = (content: string) => ev(TEST_SECRET_KEYS.bob, 7, [["p", A]], NOW, content);
+    expect(await intake.process(ctx(), reaction("-"))).toBe("not-candidate");
+    expect(await intake.process(ctx(), reaction("+"))).toBe("queued");
+    expect(store.queueDepth()).toBe(1);
+  });
+
   it("a legacy from none still in a row (before the upgrade) lets nothing through", async () => {
     const { intake, ctx } = setup(
       subRow({

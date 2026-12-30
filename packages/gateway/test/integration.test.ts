@@ -300,6 +300,55 @@ describe("integration", () => {
     expect(got("wake")).toHaveLength(2);
   });
 
+  it("an expired post does not ring, nor one that expires on its way (NIP-40)", async () => {
+    let clock = unixNow();
+    await h.start({}, { now: () => clock });
+    const dev = await h.push.device("alice");
+    await h.subscribe(alice, dev);
+    await h.ready();
+    const until = (at: number | string, content: string) =>
+      note(
+        bob,
+        [
+          ["p", A],
+          ["expiration", String(at)],
+        ],
+        content,
+        clock,
+      );
+
+    const odd = until("soon", "no time at all: never expires");
+    const short = until(clock + 300, "good for five minutes");
+    for (const e of [until(clock - 1, "over"), until(clock, "over now"), odd, short]) {
+      h.relay.publish(e);
+    }
+    await waitFor(() => h.push.for("alice").length >= 2);
+    // The push service drops it at the same moment for a phone that is off.
+    expect(new Map(h.push.deliveries.map((d) => [d.payload.id, d.headers.ttl]))).toEqual(
+      new Map([
+        [odd.id, "86400"],
+        [short.id, "300"],
+      ]),
+    );
+
+    // The push service is down until the first of these two is over.
+    h.push.status.set("alice", 500);
+    const lasting = note(bob, [["p", A]], "lasting", clock);
+    h.relay.publish(until(clock + 60, "over before the retry"));
+    h.relay.publish(lasting);
+    await waitFor(() => h.push.attempts.filter((a) => a.status === 500).length === 2);
+    h.push.status.delete("alice");
+    clock += 61;
+    await waitFor(() => h.push.for("alice").length >= 3);
+    await sleep(100);
+    expect(
+      h.push
+        .for("alice")
+        .slice(2)
+        .map((p) => p.id),
+    ).toEqual([lasting.id]);
+  });
+
   it("leases: one expiring push before expiry, deletion at expiry", async () => {
     let clock = unixNow();
     await h.start({}, { now: () => clock });

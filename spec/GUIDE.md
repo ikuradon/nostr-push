@@ -77,7 +77,7 @@ Report missing lists in `missing_lists`. Without a verified `kind:3`, `follows` 
    - Live events advance the checkpoint only after their own commit.
    - Quiet but healthy connections: send a periodic liveness probe (a REQ with `limit: 0` answered by `EOSE`) and advance the checkpoint to the probe's send time. Without it a quiet user's checkpoint ages for days and every restart reports a false `gap`.
 4. **Catch-up.** After reconnect or restart, `since` = checkpoint − *M* (wraps: checkpoint − 2 days − *M*), clamped to no earlier than now − *R* + *M*. If clamping cuts the window or the relay's retention is shorter, report a `gap` and do not try to fill it.
-5. **Stale and future events.** Let *T* be the relay checkpoint for events received during catch-up and first-seen time otherwise. Do not notify a wrap older than *T* − 2 days − *M*; any other event older than *T* − *M* or older than the subscription; any event more than *M* after first-seen. Drops after a disconnection are reported as `gap`.
+5. **Stale and future events.** Let *T* be the relay checkpoint for events received during catch-up and first-seen time otherwise. Do not notify a wrap older than *T* − 2 days − *M*; any other event older than *T* − *M* or older than the subscription; any event more than *M* after first-seen. Drops after a disconnection are reported as `gap`. Do not notify an event past its `expiration` (NIP-40) either; that is no `gap`.
 6. **Atomic commit.** Seen id, checkpoint (per rule 3) and enqueue are one durable transaction per event and subscription. After a restart, resume committed pushes; never re-derive them.
 7. **NIP-9A callbacks** have no checkpoint, so freshness is first-seen: a non-wrap event delivered more than *M* late is dropped (count it). After any gateway outage longer than *M*, report a `gap` covering the downtime for every NIP-9A relay, because relays' retries will arrive stale.
 8. **Persist** subscriptions, token hashes, endpoint revisions, checkpoints, seen ids (for at least *R*) and the push queue.
@@ -115,7 +115,7 @@ If the payload is still too large after the preview cap, send wake-only. Measure
 
 - RFC 8030 + RFC 8291 `aes128gcm` + RFC 8292 VAPID with a `mailto:` or `https:` `sub` claim, signed with the key bound to the subscription.
 - Headers: `TTL` 86400 for `dm`, `reply`, `mention`, `zap`; 3600 for `repost`, `reaction`. `Urgency` `high` for `dm`, `reply`, `mention`; `normal` for `zap`; `low` otherwise. `Topic` deferred. These headers and the size reveal the category class to the push service.
-- Each queued push carries its endpoint revision and a deadline = min(enqueue + TTL, subscription expiry). On retry, send `TTL` = remaining time; stop at the deadline.
+- Each queued push carries its endpoint revision and a deadline = min(enqueue + TTL, subscription expiry, the event's `expiration`). On retry, send `TTL` = remaining time; stop at the deadline.
 - `201`/`202`: accepted.
 - `404`/`410`: only if the push's endpoint revision is still current (ignore a late `410` for a replaced endpoint), set `gone`: stop sending and watching, refuse renew, keep id, token, settings and callbacks (callbacks answer `200` and drop) until `expires_at`. `gone` does not count toward `max_subscriptions_per_pubkey` (repeated iOS reinstalls would otherwise hit `429`).
 - Reviving `gone` (by `PUT /endpoint` or by a create for the same endpoint): resume with **catch-up** from the kept checkpoints (1.4 rule 4), not a silent baseline; report callbacks dropped meanwhile as a `gap`.

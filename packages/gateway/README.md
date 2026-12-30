@@ -45,7 +45,7 @@ node --env-file=.env packages/gateway/dist/main.js
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
   timeouts deny without marking the event seen (a later copy is evaluated again).
 - **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, pubkey
-  mutes (explicit, public `kind:10000` and private mutes, see below), suppress ids, freshness by gateway clock, and one
+  mutes (explicit, public `kind:10000` and private mutes, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
   privileged ones are verified (authenticated), unverified (a relay that never challenged)

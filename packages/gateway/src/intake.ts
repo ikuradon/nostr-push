@@ -7,6 +7,7 @@ import {
   type Category,
   classifyEvent,
   type EventPayload,
+  expirationOf,
   type FilterGroup,
   fromFor,
   groupOfCategory,
@@ -65,6 +66,9 @@ export type Outcome =
   | "muted"
   | "suppressed"
   | "stale"
+  /** Past its NIP-40 expiration. */
+  | "event-expired"
+  /** The subscription is no longer active. */
   | "expired"
   /** The read policy could not answer: not seen, the REQ's checkpoint must stay frozen. */
   | "deferred"
@@ -187,6 +191,13 @@ export class Intake {
       return filtered;
     }
 
+    // Before freshness: an expired event that comes late leaves no `gap`, nothing was missed.
+    const expiration = expirationOf(event) ?? Number.POSITIVE_INFINITY;
+    if (expiration <= ctx.receivedAt) {
+      this.#commitSeen(ctx, event.id);
+      return "event-expired";
+    }
+
     // Freshness (GUIDE §1.4 rule 5).
     const M = config.timing.marginSeconds;
     const T =
@@ -229,7 +240,7 @@ export class Intake {
         }
       }
     }
-    const outcome = this.#commitPush(ctx, event.id, category, payload);
+    const outcome = this.#commitPush(ctx, event.id, category, payload, expiration);
     if (outcome === "queued") {
       this.#d.onQueued();
     }
@@ -297,6 +308,7 @@ export class Intake {
     eventId: string,
     category: Category,
     payload: EventPayload,
+    expiration: number,
   ): "queued" | "coalesced" | "expired" {
     const { store, config } = this.#d;
     const now = ctx.receivedAt;
@@ -354,7 +366,8 @@ export class Intake {
         category,
         ttl: delivery.ttl,
         urgency: delivery.urgency,
-        deadline: Math.min(now + delivery.ttl, sub.expires_at),
+        // Also the `TTL` header: the push service drops it at the expiration too.
+        deadline: Math.min(now + delivery.ttl, sub.expires_at, expiration),
         next_at: now,
         created_at: now,
       });

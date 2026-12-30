@@ -269,3 +269,9 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     place of the earlier, as it did for two bursts in a row. Schema 5 keeps the counters by
     class; a counter written before is kept as one of taps, so its summary still comes with its
     count.
+39. **Expired events (NIP-40).** The NIP does not mention `expiration`. The gateway sends no push
+    for an event from the second its first `expiration` tag names, whether it comes late or waits
+    in the queue, and the push's `TTL` ends there too, so a push service does not deliver it to a
+    phone that was off. A value that is not a decimal number is ignored. For a gift wrap the tag
+    is the wrap's own. A shorter `TTL` tells the push service that the event expires, not what it
+    is. A summary's `count` still includes an event that expired while it was held back.

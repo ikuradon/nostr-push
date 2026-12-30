@@ -73,7 +73,7 @@ export const setup = async (over: Partial<BridgeConfig> = {}, port = 0): Promise
     previousPubkeys: [getPublicKey(TEST_SECRET_KEYS.carol)],
     ...over,
   });
-  const store = new HandleStore(":memory:");
+  const store = new HandleStore(config.dbPath, now.t);
   const apns = new FakeApns();
   const logs: string[] = [];
   const log = createLogger("debug", "salt", (l) => logs.push(l));

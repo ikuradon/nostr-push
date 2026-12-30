@@ -263,13 +263,28 @@ describe("APNs response mapping (GUIDE §3)", () => {
   it("answers 503 instead of 410 when the token changed while the request was in flight", async () => {
     const h = await issue(ctx);
     ctx.apns.answers.push(() => {
-      ctx.store.updateToken(h.handle, "ef".repeat(32));
+      ctx.store.setChallenge(h.handle, "ef".repeat(32), "hash", NOW + 600);
+      ctx.store.completeChallenge(h.handle, NOW);
       return { status: 400, reason: "BadDeviceToken" };
     });
     const r = await push(ctx, h.endpoint);
     expect(r.status).toBe(503);
     expect(r.headers.get("retry-after")).toBe("1");
     expect((await push(ctx, h.endpoint)).status).toBe(201);
+  });
+
+  it("keeps a device token the app gave after the time of Apple's 410", async () => {
+    const h = await issue(ctx);
+    ctx.apns.answers.push(
+      { status: 410, reason: "Unregistered", goneAt: NOW - 1 },
+      { status: 200 },
+      { status: 410, reason: "Unregistered", goneAt: NOW },
+    );
+    const r = await push(ctx, h.endpoint);
+    expect(r.status).toBe(503);
+    expect(r.headers.get("retry-after")).toBe("300");
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    expect((await push(ctx, h.endpoint)).status).toBe(410);
   });
 
   it("maps BadDeviceToken to 410", async () => {

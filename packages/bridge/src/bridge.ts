@@ -136,7 +136,11 @@ export class Bridge {
     if (!row || secret === undefined || !safeEqual(hashSecret(secret), row.secret_hash)) {
       return error(401, "auth");
     }
-    return row.revoked ? error(410, "revoked") : row;
+    if (row.revoked) {
+      return error(410, "revoked");
+    }
+    this.#store.used(handle, this.#now());
+    return row;
   }
 
   /**
@@ -144,11 +148,14 @@ export class Bridge {
    * `deviceToken`; only an app instance that receives it can complete `verify`. A background
    * push shows nothing, so an unverified token never sees an alert from this bridge.
    */
-  async #challenge(row: HandleRow, deviceToken: string): Promise<BridgeResult | undefined> {
+  async #challenge(
+    row: Pick<HandleRow, "handle" | "environment">,
+    deviceToken: string,
+  ): Promise<BridgeResult | undefined> {
     const code = randomId(128);
     this.#store.setChallenge(
       row.handle,
-      deviceToken === row.device_token && !row.verified ? null : deviceToken,
+      deviceToken,
       hashSecret(code),
       this.#now() + CHALLENGE_TTL_SECONDS,
     );
@@ -205,24 +212,15 @@ export class Bridge {
       return error(400, "environment_unavailable", undefined, message);
     }
     const secret = randomId(256);
-    const row: HandleRow = {
+    const row = {
       handle: randomId(128),
       environment: environment as ApnsEnvironment,
-      device_token: b.device_token.toLowerCase(),
-      token_rev: 0,
-      token_invalid: 0,
-      vapid_key: canonicalBase64url(b.vapid_public_key),
-      secret_hash: hashSecret(secret),
-      revoked: 0,
-      created_at: this.#now(),
-      verified: 0,
-      pending_token: null,
-      challenge_hash: null,
-      challenge_expires: 0,
-      challenge_attempts: 0,
+      vapidKey: canonicalBase64url(b.vapid_public_key),
+      secretHash: hashSecret(secret),
+      now: this.#now(),
     };
     this.#store.insert(row);
-    const failed = await this.#challenge(row, row.device_token);
+    const failed = await this.#challenge(row, b.device_token.toLowerCase());
     if (failed) {
       this.#store.delete(row.handle);
       return failed;
@@ -234,7 +232,7 @@ export class Bridge {
         handle: row.handle,
         handle_secret: secret,
         endpoint: this.endpointOf(row),
-        vapid_public_key: row.vapid_key,
+        vapid_public_key: row.vapidKey,
         verification: "pending",
       },
     };
@@ -266,7 +264,7 @@ export class Bridge {
       this.#store.failChallenge(handle, CHALLENGE_MAX_ATTEMPTS);
       return error(403, "challenge");
     }
-    this.#store.completeChallenge(handle);
+    this.#store.completeChallenge(handle, this.#now());
     this.#backoff.delete(handle);
     const fresh = this.#store.get(handle) as HandleRow;
     this.#log.info("handle verified", { handle: this.#log.handle(handle) });
@@ -287,7 +285,7 @@ export class Bridge {
     if (!("handle" in row)) {
       return row;
     }
-    if (!row.verified) {
+    if (!row.verified || row.over_at !== null) {
       return error(409, "unverified");
     }
     const b = (body ?? {}) as Record<string, unknown>;
@@ -304,9 +302,10 @@ export class Bridge {
   }
 
   /**
-   * App → bridge: the vendor token changed; the handle (and so the endpoint) stays. The new
-   * token is held pending and a challenge push goes to it; the mapping changes only when
-   * `verify` gets the code, so a handle secret alone cannot point the handle at another device.
+   * App → bridge, at each start: the device token it has now. If it is the one the handle has,
+   * that is all. Otherwise the handle (and so the endpoint) stays, the new token is held pending
+   * and a challenge push goes to it; the mapping changes only when `verify` gets the code, so a
+   * handle secret alone cannot point the handle at another device.
    */
   async updateToken(
     handle: string,
@@ -317,18 +316,17 @@ export class Bridge {
     if (!("handle" in row)) {
       return row;
     }
-    const token = (body as { device_token?: unknown } | null)?.device_token;
-    if (typeof token !== "string" || !DEVICE_TOKEN.test(token)) {
+    const given = (body as { device_token?: unknown } | null)?.device_token;
+    if (typeof given !== "string" || !DEVICE_TOKEN.test(given)) {
       return error(400, "device_token");
     }
-    const failed = await this.#challenge(
-      row.verified ? row : { ...row, device_token: "" },
-      token.toLowerCase(),
-    );
-    if (failed) {
-      return failed;
+    const token = given.toLowerCase();
+    if (token === row.device_token) {
+      this.#store.confirmToken(handle, this.#now());
+      return { status: 200, body: { verification: "verified" } };
     }
-    return { status: 202, body: { verification: "pending" } };
+    const failed = await this.#challenge(row, token);
+    return failed ?? { status: 202, body: { verification: "pending" } };
   }
 
   /** App → bridge: revoke the handle; authenticated deliveries then get `410`. */
@@ -337,7 +335,7 @@ export class Bridge {
     if (!("handle" in row)) {
       return row.status === 410 ? { status: 204 } : row;
     }
-    this.#store.revoke(handle);
+    this.#store.revoke(handle, this.#now());
     this.#log.info("handle revoked", { handle: this.#log.handle(handle) });
     return { status: 204 };
   }
@@ -403,7 +401,7 @@ export class Bridge {
       return error(403, "vapid_key");
     }
     const h = this.#log.handle(handle);
-    if (row.revoked || row.token_invalid) {
+    if (row.over_at !== null) {
       return error(410, "gone");
     }
     if (header(headers, "content-encoding")?.toLowerCase() !== "aes128gcm") {
@@ -469,6 +467,7 @@ export class Bridge {
   /** GUIDE §3 response mapping. */
   #map(row: HandleRow, res: ApnsResponse, now: number): BridgeResult {
     if (res.status === 200) {
+      this.#store.used(row.handle, now);
       const id = res.apnsId ?? randomId(96);
       return {
         status: 201,
@@ -476,8 +475,12 @@ export class Bridge {
       };
     }
     if (res.status === 410 || (res.status === 400 && res.reason === "BadDeviceToken")) {
+      if (res.goneAt !== undefined && res.goneAt < row.token_at) {
+        // The app got this device token again after APNs last knew it as invalid.
+        return error(503, "token_changed", { "retry-after": "300" });
+      }
       // Only gone if the token APNs rejected is still the handle's mapping.
-      return this.#store.invalidateToken(row.handle, row.token_rev)
+      return this.#store.phoneGone(row.handle, row.token_rev, now)
         ? error(410, "gone")
         : error(503, "token_changed", { "retry-after": "1" });
     }
@@ -498,5 +501,24 @@ export class Bridge {
     // Other 400s (DeviceTokenNotForTopic, …) and configuration failures (403, 404) are the
     // bridge's problem, not a VAPID key mismatch: 502 so the gateway does not read them as one.
     return error(502, "vendor_rejected");
+  }
+
+  /** Takes away handles that have had their time (`HandleStore.sweep`); run every few minutes. */
+  sweep(): void {
+    const now = this.#now();
+    try {
+      for (const [reason, count] of Object.entries(this.#store.sweep(now))) {
+        if (count > 0) {
+          this.#log.info("handles over", { reason, count });
+        }
+      }
+    } catch (e) {
+      this.#log.error("sweep failed", { error: e instanceof Error ? e.name : "unknown" });
+    }
+    for (const [handle, until] of this.#backoff) {
+      if (until <= now) {
+        this.#backoff.delete(handle);
+      }
+    }
   }
 }

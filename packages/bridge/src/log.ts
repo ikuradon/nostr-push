@@ -6,7 +6,17 @@ import { createHash } from "node:crypto";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 const ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-const ALLOWED = new Set(["handle", "env", "status", "reason", "code", "ms", "port", "error"]);
+const ALLOWED = new Set([
+  "handle",
+  "env",
+  "status",
+  "reason",
+  "code",
+  "count",
+  "ms",
+  "port",
+  "error",
+]);
 
 export interface Logger {
   debug(msg: string, fields?: Record<string, unknown>): void;

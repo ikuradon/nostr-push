@@ -27,7 +27,7 @@ node --env-file=.env packages/bridge/dist/main.js
 | app | `POST /v1/handles` `{environment?, device_token, vapid_public_key}` | `Bearer APP_AUTH_TOKEN` | `201 {handle, handle_secret, endpoint, vapid_public_key, verification: "pending"}`; a challenge push goes to `device_token` |
 | app | `POST /v1/handles/<handle>/verify` `{code, recipient?, p256dh?}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof?}`; `403 challenge` for a wrong, used or expired code |
 | app | `POST /v1/handles/<handle>/proof` `{recipient, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}`; `409 unverified` before `verify` |
-| app | `PUT /v1/handles/<handle>/token` `{device_token}` | `Bearer handle_secret` | `202 {verification: "pending"}`; a challenge push goes to the new token |
+| app, at each start | `PUT /v1/handles/<handle>/token` `{device_token}` | `Bearer handle_secret` | `200 {verification: "verified"}` if it is the one the handle has; else `202 {verification: "pending"}`, and a challenge push goes to the new token. `401` or `410`: the handle is no more, ask for a new one |
 | app | `DELETE /v1/handles/<handle>` | `Bearer handle_secret` | `204` (handle revoked) |
 | gateway | `POST /v1/apns/<production\|sandbox>/<handle>` (RFC 8030) | VAPID | see below |
 
@@ -105,19 +105,25 @@ times out (about 30 seconds).
   the alert.
 - **Routing.** APNs assigns the notification identifier, so store `sub` and `to` (and the event
   `id`) in `userInfo` for tap routing and dedupe; the same event can arrive twice.
-- **Token changes.** When `didRegisterForRemoteNotificationsWithDeviceToken` reports a new
-  token, call `PUT /v1/handles/<handle>/token` and answer the challenge with `verify`; the
-  endpoint stays the same, so gateway subscriptions that are still `active` need no change.
+- **At each start**, `didRegisterForRemoteNotificationsWithDeviceToken` reports the device token:
+  give it to the bridge (`PUT /v1/handles/<handle>/token`). `200` says that nothing changed. With
+  `202` it is a new one: answer the challenge with `verify`; the endpoint stays the same, so
+  gateway subscriptions that are still `active` need no change.
 
-## Upgrading
+## What is kept, and for how long
 
-The handle store records its schema version (`PRAGMA user_version`) and upgrades older files
-on open. Handles issued before the device-possession check are kept verified, so their
-gateways keep delivering (an unverified handle answers `404`, which a gateway reads as
-`gone`); their next token change is challenged like any other. A production bridge should make
-grandfathering an explicit operator choice rather than this silent default, and offer a way
-to force re-verification of legacy handles (for example a challenge on the app's next
-contact before further proofs are issued).
+One table: the handle and its secret (both hashed), the device token, the gateway's key, and
+times. Never a push. **The device token is readable**, because Apple has to be given it: whoever
+gets the file and a key of yours can send to these phones, so protect both.
+
+- An unconfirmed handle goes after an hour, its device token after ten minutes.
+- A handle is over when the app revokes it, when Apple calls the phone gone, and when it was not
+  used for 90 days. Used means that Apple took a push for it, or that the app came: it gives its
+  device token at each start. The device token of a handle that is over is removed at once; its
+  gateway gets `410` for 30 days, the usual length of a lease, and then the row goes.
+
+A file of the example (`examples/apns-bridge`) is upgraded when it is opened. Handles the app had
+confirmed go on working; an older bridge does not open the file any more.
 
 ## Recovery after `410`
 

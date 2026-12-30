@@ -1,6 +1,6 @@
-/** Review round 2: handle re-read after the body, and schema upgrades. */
+/** What the table holds, for how long, and that a delivery uses it as it is at that moment. */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,8 +8,20 @@ import { DatabaseSync } from "node:sqlite";
 import { utf8Encode } from "@nostr-push/protocol";
 import { encryptAes128gcm, vapidAuthorization } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { HandleStore, SCHEMA_VERSION } from "../src/store.ts";
-import { type Ctx, call, issue, newDevice, setup, verify } from "./support/bridge.ts";
+import { hashSecret } from "../src/store.ts";
+import {
+  APP_TOKEN,
+  type Ctx,
+  call,
+  DEVICE_TOKEN,
+  type Issued,
+  issue,
+  lastChallenge,
+  newDevice,
+  push,
+  setup,
+  verify,
+} from "./support/bridge.ts";
 
 let ctx: Ctx;
 beforeEach(async () => {
@@ -88,69 +100,172 @@ describe("delivery re-reads the handle after the body", () => {
   });
 });
 
-describe("schema migrations", () => {
-  const PREVIOUS = `
-    CREATE TABLE IF NOT EXISTS handles (
-      handle TEXT PRIMARY KEY,
-      environment TEXT NOT NULL,
-      device_token TEXT NOT NULL,
-      token_rev INTEGER NOT NULL DEFAULT 0,
-      token_invalid INTEGER NOT NULL DEFAULT 0,
-      vapid_key TEXT NOT NULL,
-      secret_hash TEXT NOT NULL,
-      revoked INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL
-    );`;
+const HOUR = 3600;
+const DAY = 24 * HOUR;
+const rows = () => ctx.store.db.prepare("SELECT * FROM handles").all();
+
+/** What the app does at each start: it gives its device token. */
+const start = (h: { handle: string; handle_secret: string }, token = DEVICE_TOKEN) =>
+  call(
+    ctx,
+    "PUT",
+    `/v1/handles/${h.handle}/token`,
+    { device_token: token },
+    { authorization: `Bearer ${h.handle_secret}` },
+  );
+
+describe("what is kept goes away", () => {
+  it("drops an unconfirmed handle after an hour", async () => {
+    await call(
+      ctx,
+      "POST",
+      "/v1/handles",
+      { device_token: DEVICE_TOKEN, vapid_public_key: ctx.vapid.publicKey },
+      { authorization: `Bearer ${APP_TOKEN}` },
+    );
+    ctx.now.t += HOUR - 1;
+    ctx.bridge.sweep();
+    // Its device token went with the code: nobody has shown that it is theirs.
+    expect(rows()).toMatchObject([{ device_token: "", pending_token: null }]);
+    ctx.now.t += 1;
+    ctx.bridge.sweep();
+    expect(rows()).toEqual([]);
+  });
+
+  it.each([
+    [
+      "revoked",
+      (h: Issued) =>
+        call(ctx, "DELETE", `/v1/handles/${h.handle}`, undefined, {
+          authorization: `Bearer ${h.handle_secret}`,
+        }),
+    ],
+    [
+      "gone at Apple",
+      (h: Issued) => {
+        ctx.apns.answers.push({ status: 410, reason: "Unregistered" });
+        return push(ctx, h.endpoint);
+      },
+    ],
+    [
+      "not used for 90 days",
+      async () => {
+        ctx.now.t += 90 * DAY;
+        ctx.bridge.sweep();
+      },
+    ],
+  ])("answers 410 for 30 days once a handle is %s, without its device token", async (_, end) => {
+    const h = await issue(ctx);
+    await end(h);
+    ctx.now.t += 30 * DAY - 1;
+    ctx.bridge.sweep();
+    expect((await push(ctx, h.endpoint)).status).toBe(410);
+    expect(rows()).toMatchObject([{ device_token: "", pending_token: null }]);
+    ctx.now.t += 1;
+    ctx.bridge.sweep();
+    expect(rows()).toEqual([]);
+    expect((await push(ctx, h.endpoint)).status).toBe(404);
+  });
+
+  it("keeps a quiet handle as long as the app is opened or a push comes", async () => {
+    const h = await issue(ctx);
+    ctx.now.t += 80 * DAY;
+    // The same device token: no push to the phone.
+    expect(await start(h)).toMatchObject({ status: 200, body: { verification: "verified" } });
+    expect(ctx.apns.sent).toHaveLength(0);
+    ctx.now.t += 80 * DAY;
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    ctx.now.t += 80 * DAY;
+    ctx.bridge.sweep();
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+  });
+
+  it("brings a handle back that was over, but not a revoked one", async () => {
+    const h = await issue(ctx);
+    ctx.now.t += 90 * DAY;
+    ctx.bridge.sweep();
+    expect((await start(h)).status).toBe(202);
+    expect((await push(ctx, h.endpoint)).status).toBe(410);
+    expect((await verify(ctx, h)).status).toBe(200);
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    await call(ctx, "DELETE", `/v1/handles/${h.handle}`, undefined, {
+      authorization: `Bearer ${h.handle_secret}`,
+    });
+    expect((await start(h)).status).toBe(410);
+  });
+});
+
+describe("the file", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "apns-bridge-migrate-"));
+    dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "bridge-store-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("adds the possession columns and keeps earlier handles delivering", () => {
+  it("holds neither handles, secrets, codes nor pushes", async () => {
     const path = join(dir, "bridge.sqlite");
-    const old = new DatabaseSync(path);
-    old.exec(PREVIOUS);
-    old
-      .prepare(
-        `INSERT INTO handles (handle, environment, device_token, vapid_key, secret_hash, created_at)
-         VALUES ('h1', 'production', 'ab', 'key', 'hash', 1)`,
-      )
-      .run();
-    old.close();
-
-    const store = new HandleStore(path);
-    expect(store.get("h1")).toMatchObject({
-      verified: 1,
-      pending_token: null,
-      challenge_hash: null,
-      challenge_attempts: 0,
+    await ctx.close();
+    ctx = await setup({ dbPath: path });
+    const h = await issue(ctx);
+    const pushed = Buffer.from("a body that is not opened here");
+    expect((await push(ctx, h.endpoint, { body: pushed })).status).toBe(201);
+    await start(h, "cd".repeat(32));
+    const code = lastChallenge(ctx);
+    ctx.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const file = readFileSync(path);
+    expect(file.includes(DEVICE_TOKEN)).toBe(true);
+    for (const needle of [h.handle, h.handle_secret, code, pushed, pushed.toString("base64")]) {
+      expect(file.includes(needle)).toBe(false);
+    }
+    // A revoked handle leaves nothing that leads to a phone.
+    await call(ctx, "DELETE", `/v1/handles/${h.handle}`, undefined, {
+      authorization: `Bearer ${h.handle_secret}`,
     });
-    // New handles still start unverified, and the challenge columns work.
-    store.setChallenge("h1", "cd", "hash2", 100);
-    store.completeChallenge("h1");
-    expect(store.get("h1")).toMatchObject({ device_token: "cd", verified: 1, token_rev: 1 });
-    expect(
-      (store.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-    ).toBe(SCHEMA_VERSION);
-    store.close();
-    // Idempotent.
-    const again = new HandleStore(path);
-    expect(again.get("h1")?.device_token).toBe("cd");
-    again.close();
+    ctx.store.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const after = readFileSync(path);
+    expect(after.includes(DEVICE_TOKEN)).toBe(false);
+    expect(after.includes("cd".repeat(32))).toBe(false);
   });
 
-  it("a new file starts at the current version with unverified handles by default", () => {
-    const store = new HandleStore(join(dir, "new.sqlite"));
-    store.db
-      .prepare(
-        `INSERT INTO handles (handle, environment, device_token, vapid_key, secret_hash, created_at)
-         VALUES ('h2', 'production', 'ab', 'key', 'hash', 1)`,
-      )
-      .run();
-    expect(store.get("h2")?.verified).toBe(0);
-    store.close();
+  it("of the example goes on: confirmed handles work, revoked ones answer 410", async () => {
+    const path = join(dir, "example.sqlite");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE handles (
+        handle TEXT PRIMARY KEY, environment TEXT NOT NULL, device_token TEXT NOT NULL,
+        token_rev INTEGER NOT NULL DEFAULT 0, token_invalid INTEGER NOT NULL DEFAULT 0,
+        vapid_key TEXT NOT NULL, secret_hash TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, pending_token TEXT,
+        challenge_hash TEXT, challenge_expires INTEGER NOT NULL DEFAULT 0,
+        challenge_attempts INTEGER NOT NULL DEFAULT 0
+      );
+      PRAGMA user_version = 1;
+    `);
+    const insert = old.prepare(
+      `INSERT INTO handles (handle, environment, device_token, vapid_key, secret_hash, revoked,
+         created_at, verified) VALUES (?, 'production', ?, ?, ?, ?, 1, ?)`,
+    );
+    const key = ctx.vapid.publicKey;
+    const secret = "a secret of the example";
+    insert.run("works", DEVICE_TOKEN, key, hashSecret(secret), 0, 1);
+    insert.run("revoked", DEVICE_TOKEN, key, hashSecret(secret), 1, 1);
+    insert.run("unconfirmed", DEVICE_TOKEN, key, hashSecret(secret), 0, 0);
+    old.close();
+
+    const vapid = ctx.vapid;
+    await ctx.close();
+    ctx = await setup({ dbPath: path });
+    ctx.vapid = vapid;
+    const at = (handle: string) => `${ctx.config.origin}/v1/apns/production/${handle}`;
+    expect((await push(ctx, at("works"))).status).toBe(201);
+    expect((await start({ handle: "works", handle_secret: secret })).status).toBe(200);
+    expect((await push(ctx, at("revoked"))).status).toBe(410);
+    expect(rows()).toHaveLength(2);
+    await ctx.close();
+    // Opened again, the file stays as it is.
+    ctx = await setup({ dbPath: path });
+    expect(rows()).toHaveLength(2);
   });
 });

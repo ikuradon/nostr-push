@@ -136,6 +136,8 @@ export class TestRelay {
   maxLimit: number | undefined;
   /** Results per REQ in all (some relays cap a REQ, not each filter); undefined: none. */
   reqLimit: number | undefined;
+  /** Answer a filter with `until` as if it had none. */
+  ignoreUntil = false;
   /** Most subscriptions open at once on any one socket, and of those anonymous lookups. */
   peakSubs = 0;
   peakLookups = 0;
@@ -352,13 +354,15 @@ export class TestRelay {
         // Per filter, newest first, up to its limit (NIP-01), capped by the relay.
         const seen = new Set<string>();
         const out: NostrEvent[] = [];
+        const asked = (f: Filter): Filter =>
+          this.ignoreUntil ? { ...f, until: Number.MAX_SAFE_INTEGER } : f;
         for (const f of filters) {
           const cap = Math.min(
             f.limit ?? this.defaultLimit ?? Number.POSITIVE_INFINITY,
             this.maxLimit ?? Number.POSITIVE_INFINITY,
           );
           const hits = this.events
-            .filter((e) => matches(f, e) && this.#mayRead(c, e))
+            .filter((e) => matches(asked(f), e) && this.#mayRead(c, e))
             .sort((a, b) => b.created_at - a.created_at)
             .slice(0, cap);
           for (const e of hits) {

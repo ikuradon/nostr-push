@@ -22,6 +22,8 @@ export interface LookupsOptions {
   /** Questions that may be open at once. */
   room: () => number;
   timeoutMs: number;
+  /** A question was settled: its place is free, before the next one takes it. */
+  freed?: () => void;
   /** The time limit covers the wait for the socket and for a place too, not only the answer. */
   wholeWait?: boolean;
 }
@@ -133,6 +135,7 @@ export class Lookups {
       this.#o.conn.close(reqId);
     }
     q.resolve(answer);
+    this.#o.freed?.();
     this.pump();
   }
 }

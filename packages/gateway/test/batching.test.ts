@@ -711,6 +711,7 @@ describe("C2 per-subscription correctness", () => {
     });
 
     it("a truncation split of DM members before their EOSE writes no gap and no new boundary", async () => {
+      h.relay.ignoreUntil = true;
       h.relay.defaultLimit = 3;
       await h.start({
         timing: { marginSeconds: 1, probeIntervalSeconds: 3600 },
@@ -789,6 +790,7 @@ describe("C2 per-subscription correctness", () => {
 
   describe("truncation", () => {
     const setup = async (limit: "default" | "max", events: Record<number, number>) => {
+      h.relay.ignoreUntil = true;
       if (limit === "default") {
         h.relay.defaultLimit = 3;
       } else {
@@ -909,6 +911,7 @@ describe("C2 per-subscription correctness", () => {
     });
 
     it("with no room to split, the merged wire covers with its catch-up windows as gaps", async () => {
+      h.relay.ignoreUntil = true;
       h.relay.maxLimit = 3;
       // Anonymous budget: one wire.
       const over = {
@@ -1237,6 +1240,7 @@ describe("code review round 1", () => {
       }
     }
     slow = true;
+    h.relay.ignoreUntil = true;
     h.relay.defaultLimit = 4;
     h.relay.nip11 = { limitation: { default_limit: 4 } };
     h.relay.nip11DelayMs = 400;
@@ -1342,6 +1346,7 @@ describe("code review round 1", () => {
 
   it("S3: two subscriptions of one pubkey with different kinds are split apart when their REQ truncates", async () => {
     // A relay that caps each REQ (not each filter) at 3 results.
+    h.relay.ignoreUntil = true;
     h.relay.reqLimit = 3;
     const over = {
       timing: { probeIntervalSeconds: 3600 },
@@ -1487,6 +1492,7 @@ describe("gate round", () => {
     }
     await sleep(1100);
     // The relay serves 3 of the 4 results and declares that cap only later.
+    h.relay.ignoreUntil = true;
     h.relay.maxLimit = 3;
     h.relay.nip11 = { limitation: { max_limit: 3 } };
     h.relay.nip11DelayMs = 3000;
@@ -1526,6 +1532,7 @@ describe("gate round", () => {
       }
     }
     await sleep(1100);
+    h.relay.ignoreUntil = true;
     h.relay.maxLimit = 3;
     h.relay.nip11 = { limitation: { max_limit: 3 } };
     h.relay.nip11DelayMs = 3000;
@@ -1592,6 +1599,7 @@ describe("gate round", () => {
       for (const s of subs) {
         setCheckpoint(s.id, "priv", unixNow());
       }
+      h.relay.ignoreUntil = true;
       h.relay.maxLimit = 3;
       return subs;
     };

@@ -272,16 +272,21 @@ rx-nostr (GUIDE §1.13):
   less leaves no room for a wire REQ besides the probe and lookups and is not supported.
 - New subscriptions go into new wire REQs; open ones are rebuilt only when the budget is
   short (the wires with the fewest live subscriptions first, and only if that places a waiting
-  subscription), when removed entries dominate, when the relay truncated a merged answer
-  (results before `EOSE` reached the cap: it is split, in halves if the cap learned so far
-  needs more room than there is, or, if not even two wires fit, the catch-up windows are
-  reported as `gap`; a cap NIP-11 declares only after the replay reports the windows of the
-  merged replays it would have cut, even ones retired meanwhile), or when NIP-11 lowered a
-  limit. A REQ the subscription's coverage does not need (the anonymous public one when the
+  subscription), when removed entries dominate, when a merged answer was truncated beyond what
+  asking on brings (below), or when NIP-11 lowered a limit. A REQ the subscription's coverage does not need (the anonymous public one when the
   privileged one covers every public kind) reports no truncation `gap`. A wire of one user with several kinds
   sets counts as merged. Retired wires are `CLOSE`d before their replacements are sent. A moved
   subscription keeps its state if its wire had not reached `EOSE`, and is re-sent from its own
   checkpoint otherwise (its diagnostics show `subscribed` until the new `EOSE`).
+- **Coming back.** A relay returns the newest events up to its cap, often 500 or fewer, and does
+  not say what it left out. An answer that reached the cap is asked on for
+  (`src/relay/pages.ts`): the same question with `until` at the oldest event received, up to five
+  times (`nostr_push_req_pages_total`), one or more of the places kept for anonymous reads being
+  used for it. New events ring meanwhile, and the checkpoint waits. Under a cap of 500 this brings close to
+  3,000 events for each question. If there are more, or the relay ignores `until`, the question is
+  split, in halves if the cap learned so far needs more room than there is; if not even two fit,
+  what was not reached is reported as `gap`. A cap NIP-11 declares only after the replay reports the
+  windows of the merged replays it would have cut, even ones retired meanwhile.
 - Subscriptions that do not fit wait (`nostr_push_relay_unplaced_reqs`) and are placed when
   room frees up. While AUTH is failed or unanswered, privileged wires whose `EOSE` did not
   count are not rebuilt, so a new subscription may wait until the AUTH `OK` or a reconnect.

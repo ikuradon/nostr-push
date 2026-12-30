@@ -55,6 +55,7 @@ import { RelayConnection } from "./connection.ts";
 import { ListReader, neededLists } from "./lists.ts";
 import { type Answer, Lookups } from "./lookups.ts";
 import { fetchRelayLimits } from "./nip11.ts";
+import { count, further, isCut, MAX_PAGES, newTally, PAGE_BYTES, type Tally } from "./pages.ts";
 import {
   budget,
   type EffectiveLimits,
@@ -77,6 +78,8 @@ const RELAY_INFO_MAX_AGE = 3600;
 const MAX_CAP_EVIDENCE = 4096;
 /** No question for lists for this long after the relay found our questions too many (seconds). */
 const NO_ROOM_FOR_LISTS = 86400;
+/** So long the rest of a cut answer waits for a place among the relay's subscriptions (seconds). */
+const NO_ROOM_FOR_PAGES = 120;
 
 type Role = "anon" | "priv";
 const ROLES: readonly Role[] = ["anon", "priv"];
@@ -166,14 +169,31 @@ interface Wire {
   filters: WireFilter[];
   /** Every attempt sent in this wire (current or not). */
   members: ReqState[];
-  /** Verified events before EOSE matching each filter, and any filter. */
-  counts: number[];
-  total: number;
+  /** Verified events of the last answer: before EOSE, or of the last page asked on for. */
+  tally: Tally;
   eose: boolean;
+  /**
+   * The answer was cut, and the older events are asked for or could not be had: the wire brings
+   * what comes now, but covers nobody yet.
+   */
+  paging: Paging | undefined;
   /** Sent by us, not closed by us, not `CLOSED` by the relay. */
   open: boolean;
   /** Answered (EOSE, CLOSED), timed out, or closed by us. */
   settled: boolean;
+  timer: NodeJS.Timeout | undefined;
+}
+
+/** Asking on for the older events of a wire's cut answer (`pages.ts`). */
+interface Paging {
+  wire: Wire;
+  /** The open question; `undefined` while it waits for a place among the relay's subscriptions. */
+  id: string | undefined;
+  /** When the first page was wanted. */
+  since: number;
+  asked: number;
+  until: (number | undefined)[];
+  tally: Tally;
   timer: NodeJS.Timeout | undefined;
 }
 
@@ -318,6 +338,8 @@ export class RelayWatcher {
   #noListsUntil = 0;
   #probeTimer: NodeJS.Timeout | undefined;
   #probes: Probe[] = [];
+  #pages: Paging[] = [];
+  #pageSeq = 0;
   #seq = 0;
   #wireSeq = 0;
   #lineage = 0;
@@ -345,7 +367,8 @@ export class RelayWatcher {
     const { timing, reqPlanning } = deps.config;
     this.#lookups = new Lookups({
       conn: this.anon,
-      room: () => this.#budget("anon").lookups,
+      room: () => this.#budget("anon").lookups - this.#openPages("anon"),
+      freed: () => this.#askOn(),
       timeoutMs: timing.anonymousFetchTimeoutMs,
     });
     this.#lists = new ListReader({
@@ -386,6 +409,7 @@ export class RelayWatcher {
     }
     for (const w of this.#wires.values()) {
       clearTimeout(w.timer);
+      clearTimeout(w.paging?.timer);
     }
     for (const t of this.#retryTimers.values()) {
       clearTimeout(t);
@@ -418,6 +442,7 @@ export class RelayWatcher {
       !c.ready ||
       r.closed !== null ||
       r.failed ||
+      r.wire.paging !== undefined ||
       !this.#subs.has(r.subId)
     ) {
       return false;
@@ -514,6 +539,7 @@ export class RelayWatcher {
         for (const [id, w] of this.#wires) {
           if (w.conn === c) {
             clearTimeout(w.timer);
+            clearTimeout(w.paging?.timer);
             w.open = false;
             w.settled = true;
             this.#wires.delete(id);
@@ -540,6 +566,7 @@ export class RelayWatcher {
         this.#learnHold[c] = undefined;
         this.#softCaps[c].clear();
         this.#probes = this.#probes.filter((p) => p.conn !== c);
+        this.#pages = this.#pages.filter((p) => p.wire.conn !== c);
         if (c === "anon") {
           this.#lookups.drop();
           this.#lists.disconnected();
@@ -764,7 +791,7 @@ export class RelayWatcher {
       if (!w.eose || wireUnits(this.#unitFilters(w)) < 2) {
         continue;
       }
-      if (w.total < cap && !w.counts.some((n) => n >= cap)) {
+      if (!isCut(w.tally, cap)) {
         continue;
       }
       for (const m of w.members) {
@@ -875,12 +902,14 @@ export class RelayWatcher {
   }
 
   /**
-   * Whether a wire may be retired by a compaction, rebuild or limit change: not while a
-   * member's EOSE commit is queued or a member's EOSE did not cover it (those wait for the
+   * Whether a wire may be retired by a compaction, rebuild or limit change: not while the rest of
+   * a cut answer is asked for, a member's EOSE commit is queued or a member's EOSE did not cover it (those wait for the
    * AUTH's OK or their retry, which re-send them anyway).
    */
   #movable(w: Wire): boolean {
-    return this.#live(w).every((m) => !m.eoseReceived || (m.eose && m.covered));
+    return (
+      w.paging === undefined && this.#live(w).every((m) => !m.eoseReceived || (m.eose && m.covered))
+    );
   }
 
   #schedule(conn: Role): void {
@@ -1079,6 +1108,7 @@ export class RelayWatcher {
           maxMessageLength: lim.maxMessageLength,
           maxUnitsPerWire:
             typeof cap === "number" ? cap : cap ? this.#softCaps[conn].get(group) : undefined,
+          spareBytesPerFilter: PAGE_BYTES,
           idFor: (i) => `${prefix}${base + i + 1}`,
         }),
       );
@@ -1286,9 +1316,9 @@ export class RelayWatcher {
           since: f.since,
         })),
         members: [],
-        counts: pw.filters.map(() => 0),
-        total: 0,
+        tally: newTally(pw.filters.length),
         eose: false,
+        paging: undefined,
         open: true,
         settled: false,
         timer: undefined,
@@ -1359,6 +1389,9 @@ export class RelayWatcher {
   /** CLOSEs a wire we no longer need (its members are dead or moved). */
   #closeWire(w: Wire): void {
     clearTimeout(w.timer);
+    if (w.paging) {
+      this.#endPages(w.paging);
+    }
     if (w.open && w.gen === this.#conn(w.conn).generation) {
       this.#conn(w.conn).close(w.id);
     }
@@ -1449,7 +1482,8 @@ export class RelayWatcher {
       }
       return;
     }
-    const w = this.#wires.get(reqId);
+    const page = this.#pages.find((p) => p.id === reqId);
+    const w = page?.wire ?? this.#wires.get(reqId);
     if (!w || w.conn !== conn || w.gen !== this.#conn(conn).generation || !w.open) {
       return;
     }
@@ -1463,22 +1497,9 @@ export class RelayWatcher {
     }
     const event = raw as NostrEvent;
     const tagged = new Set(event.tags.filter((t) => t[0] === "p").map((t) => t[1]));
-    if (!w.eose) {
-      // Results before EOSE, per filter and in all: a relay may have truncated at its cap.
-      let any = false;
-      w.filters.forEach((f, i) => {
-        if (
-          f.kinds.includes(event.kind) &&
-          event.created_at >= f.since &&
-          [...f.pubkeys].some((p) => tagged.has(p))
-        ) {
-          w.counts[i] = (w.counts[i] ?? 0) + 1;
-          any = true;
-        }
-      });
-      if (any) {
-        w.total++;
-      }
+    const replay = page !== undefined || !w.eose;
+    if (replay) {
+      count(page?.tally ?? w.tally, w.filters, event, tagged);
     }
     const receivedAt = this.#d.now();
     for (const m of live) {
@@ -1491,20 +1512,21 @@ export class RelayWatcher {
       ) {
         continue;
       }
-      this.#deliver(m, event, receivedAt);
+      this.#deliver(m, event, receivedAt, replay);
     }
   }
 
   /** Today's per-REQ event handling, for one member. */
-  #deliver(r: ReqState, event: NostrEvent, receivedAt: number): void {
+  #deliver(r: ReqState, event: NostrEvent, receivedAt: number, replay: boolean): void {
     const conn = r.conn;
     if (r.group === "dm") {
       r.delivered = true;
     }
-    // Phase as of arrival: events before EOSE belong to the replay. Replaying from a first
+    // Phase as of arrival: events before EOSE, and older ones asked on for, belong to the replay;
+    // what the wire brings meanwhile is new. Replaying from a first
     // baseline boundary, what predates its cutoff (and every gift wrap, which cannot be
     // dated) is baseline.
-    let phase: Phase = r.eoseReceived ? "live" : r.phase;
+    let phase: Phase = replay ? r.phase : "live";
     if (
       phase === "catchup" &&
       r.boundary !== undefined &&
@@ -1572,6 +1594,7 @@ export class RelayWatcher {
     if (probe) {
       this.#probes = this.#probes.filter((p) => p !== probe);
       c.close(reqId);
+      this.#askOn();
       if (probe.gen !== c.generation) {
         return;
       }
@@ -1597,6 +1620,13 @@ export class RelayWatcher {
       }
       return;
     }
+    const page = this.#pages.find((p) => p.id === reqId);
+    if (page) {
+      if (page.wire.conn === conn) {
+        this.#onPage(page);
+      }
+      return;
+    }
     const w = this.#wires.get(reqId);
     if (!w || w.conn !== conn || w.gen !== c.generation || !w.open || w.eose) {
       return;
@@ -1604,7 +1634,6 @@ export class RelayWatcher {
     clearTimeout(w.timer);
     w.eose = true;
     w.settled = true;
-    const live = this.#live(w);
     if (
       this.#nip11Fetching &&
       wireUnits(this.#unitFilters(w)) >= 2 &&
@@ -1612,39 +1641,168 @@ export class RelayWatcher {
     ) {
       this.#capEvidence.push(w);
     }
-    const cap = this.#limits(conn).truncationCap;
-    if (w.total >= cap || w.counts.some((n) => n >= cap)) {
-      // Units: the separate per-subscription REQs the wire merges (kinds, pubkey).
-      const n = wireUnits(this.#unitFilters(w));
+    if (isCut(w.tally, this.#limits(conn).truncationCap)) {
+      // The relay may have left older results out: the EOSE covers nobody yet.
       this.#d.metrics.inc("nostr_push_req_truncated_total", {
         relay: this.url,
-        kind: n >= 2 ? "merged" : "single",
+        kind: wireUnits(this.#unitFilters(w)) >= 2 ? "merged" : "single",
       });
-      if (n >= 2) {
-        // The relay may have dropped older results: the EOSE covers nobody; split the wire.
-        const soft = Math.max(1, Math.floor(n / 2));
-        const caps = this.#softCaps[conn];
-        caps.set(w.group, Math.min(caps.get(w.group) ?? soft, soft));
-        this.#d.logger.info("relay REQ truncated, splitting", {
-          relay: this.url,
-          conn,
-          count: n,
-        });
-        if (this.#split(w, n)) {
-          return;
-        }
-        // No room to split: accept it as covering, with the needed members' catch-up windows
-        // as gaps (an optional REQ's misses are no gap, as in `#compute`).
-        for (const m of live) {
-          if (m.needed && m.reqPhase === "catchup" && m.frozen !== undefined) {
-            this.#d.store.setGap(m.subId, m.frozen, m.sentAt);
-          }
+      w.paging = {
+        wire: w,
+        id: undefined,
+        since: this.#d.now(),
+        asked: 0,
+        until: further([], w.tally) ?? [],
+        tally: w.tally,
+        timer: undefined,
+      };
+      this.#pages.push(w.paging);
+      this.#askOn();
+      return;
+    }
+    for (const r of this.#live(w)) {
+      this.#memberEose(r);
+    }
+  }
+
+  // ---------------------------------------------------------------- asking on
+
+  #openPages(conn: Role): number {
+    return this.#pages.filter((p) => p.id !== undefined && p.wire.conn === conn).length;
+  }
+
+  /**
+   * Whether one more page may be asked for: on the anonymous connection from the places of the
+   * lookups, of which one is left to them if there are more; on the privileged one there is only the
+   * liveness probe's, so they take turns.
+   */
+  #roomForPage(conn: Role): boolean {
+    const open = this.#openPages(conn);
+    if (conn === "anon") {
+      const { lookups } = this.#budget(conn);
+      return open < Math.max(1, lookups - 1) && open + this.#lookups.open < lookups;
+    }
+    const others =
+      this.#openWires(conn).length + this.#probes.filter((p) => p.conn === conn).length;
+    return open === 0 && others < this.#limits(conn).maxSubscriptions;
+  }
+
+  /** Asks for the next page of each cut answer, as far as there is room. */
+  #askOn(): void {
+    for (const p of this.#pages) {
+      const { conn, filters, open } = p.wire;
+      if (p.id !== undefined || !open || this.#stopped || !this.#roomForPage(conn)) {
+        continue;
+      }
+      p.id = `pg:${++this.#pageSeq}`;
+      p.asked++;
+      p.tally = newTally(filters.length);
+      this.#d.metrics.inc("nostr_push_req_pages_total", { relay: this.url });
+      this.#conn(conn).req(
+        p.id,
+        this.#filtersOf(p.wire).map((f, i) => {
+          const until = p.until[i];
+          return until === undefined ? f : { ...f, until };
+        }),
+      );
+      p.timer = setTimeout(
+        () => this.#pageFailed(p),
+        this.#d.config.timing.reqTimeoutSeconds * 1000,
+      );
+      p.timer.unref();
+    }
+  }
+
+  #onPage(p: Paging): void {
+    const w = p.wire;
+    this.#closePage(p);
+    this.liveAt[w.conn] = Math.max(this.liveAt[w.conn], this.#d.now());
+    w.tally = p.tally;
+    const cut = isCut(p.tally, this.#limits(w.conn).truncationCap);
+    const next = further(p.until, p.tally);
+    if (cut && next && p.asked < MAX_PAGES) {
+      p.until = next;
+    } else {
+      p.until = next ?? p.until;
+      this.#settlePages(p, !cut);
+    }
+    this.#askOn();
+    this.#lookups.pump();
+  }
+
+  /** The wire covers its members now, unless they had to be moved for the rest. */
+  #settlePages(p: Paging, complete: boolean): void {
+    this.#endPages(p);
+    if (complete || !this.#splitOrGap(p.wire, p.until)) {
+      for (const r of this.#live(p.wire)) {
+        this.#memberEose(r);
+      }
+    }
+  }
+
+  /** No answer, or a refusal: its people are asked for anew, after a pause, from where they were. */
+  #pageFailed(p: Paging): void {
+    this.#closePage(p);
+    this.#pages = this.#pages.filter((o) => o !== p);
+    // `wire.paging` stays: what the wire brings meanwhile must not move a checkpoint.
+    for (const m of this.#live(p.wire)) {
+      if (!this.#retryTimers.has(m.key)) {
+        this.#scheduleRetry(m.key);
+      }
+    }
+    this.#askOn();
+    this.#lookups.pump();
+  }
+
+  #closePage(p: Paging): void {
+    clearTimeout(p.timer);
+    if (p.id !== undefined && p.wire.gen === this.#conn(p.wire.conn).generation) {
+      this.#conn(p.wire.conn).close(p.id);
+    }
+    p.id = undefined;
+  }
+
+  #endPages(p: Paging): void {
+    this.#closePage(p);
+    this.#pages = this.#pages.filter((o) => o !== p);
+    p.wire.paging = undefined;
+  }
+
+  /**
+   * What is left when asking on did not reach the end: a wire of several units is split. Without
+   * room for that it covers its members, with what lies before `until` as their gap (an optional
+   * REQ's misses are no gap, as in `#compute`). True if the members were moved.
+   */
+  #splitOrGap(w: Wire, until: readonly (number | undefined)[]): boolean {
+    // Units: the separate per-subscription REQs the wire merges (kinds, pubkey).
+    const n = wireUnits(this.#unitFilters(w));
+    if (n >= 2) {
+      const soft = Math.max(1, Math.floor(n / 2));
+      const caps = this.#softCaps[w.conn];
+      caps.set(w.group, Math.min(caps.get(w.group) ?? soft, soft));
+      this.#d.logger.info("relay REQ truncated, splitting", {
+        relay: this.url,
+        conn: w.conn,
+        count: n,
+      });
+      if (this.#split(w, n)) {
+        return true;
+      }
+    }
+    for (const m of this.#live(w)) {
+      if (m.needed && m.reqPhase === "catchup" && m.frozen !== undefined) {
+        const reached = w.filters.flatMap((f, i) =>
+          f.pubkeys.has(m.pubkey) && f.kinds.join() === m.kinds.join()
+            ? [until[i] ?? m.sentAt]
+            : [],
+        );
+        const end = Math.min(m.sentAt, Math.max(...reached));
+        if (end >= m.frozen) {
+          this.#d.store.setGap(m.subId, m.frozen, end);
         }
       }
     }
-    for (const r of live) {
-      this.#memberEose(r);
-    }
+    return false;
   }
 
   /** Today's per-REQ EOSE handling, for one member. */
@@ -1710,6 +1868,13 @@ export class RelayWatcher {
     if (reqId.startsWith("lk:")) {
       if (conn === "anon") {
         this.#lookups.onClosed(reqId, message);
+      }
+      return;
+    }
+    const page = this.#pages.find((p) => p.id === reqId);
+    if (page) {
+      if (page.wire.conn === conn) {
+        this.#pageFailed(page);
       }
       return;
     }
@@ -1793,7 +1958,7 @@ export class RelayWatcher {
     }
     const probes = this.#probes.filter((p) => p.conn === conn && p.gen === c.generation).length;
     const lookups = conn === "anon" ? this.#lookups.open + (this.#lists.open ? 1 : 0) : 0;
-    const accepted = others + probes + lookups;
+    const accepted = others + probes + lookups + this.#openPages(conn);
     if (accepted >= this.#limits(conn).maxSubscriptions) {
       return false;
     }
@@ -1825,6 +1990,13 @@ export class RelayWatcher {
       if (!conn.ready) {
         continue;
       }
+      this.#askOn();
+      for (const p of this.#pages) {
+        // The relay takes fewer subscriptions than there are wires, and these cannot move meanwhile.
+        if (p.wire.conn === c && p.asked === 0 && now - p.since >= NO_ROOM_FOR_PAGES) {
+          this.#settlePages(p, false);
+        }
+      }
       // Safety net: place what still waits for room.
       if (this.#flushTimers[c] === undefined && this.#needsFlush(c)) {
         this.#flush(c);
@@ -1833,7 +2005,11 @@ export class RelayWatcher {
         this.#noListsUntil = 0;
         this.#lists.ask();
       }
-      if (pending.some((p) => p.gen === conn.generation)) {
+      if (
+        pending.some((p) => p.gen === conn.generation) ||
+        // It has the probe's place, and its answer is a sign of life as well.
+        (c === "priv" && this.#openPages(c) > 0)
+      ) {
         continue;
       }
       const id = `probe:${++this.#seq}`;

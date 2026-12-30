@@ -1,7 +1,7 @@
 /**
  * Durable state on SQLite (`node:sqlite`, synchronous): subscriptions, token hashes,
- * endpoint revisions, lists, checkpoints, seen ids, the push queue, storm counters, gaps
- * and NIP-98 replay ids (GUIDE §1.4 rule 8).
+ * endpoint revisions, lists, checkpoints, seen ids, the push queue, storm counters, gaps,
+ * NIP-9A callbacks and NIP-98 replay ids (GUIDE §1.4 rule 8).
  */
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
@@ -68,6 +68,36 @@ export interface QueueRow {
   created_at: number;
 }
 
+/** What was wrong with a relay's last call (NIP-WP `callback-degraded`). */
+export type CallbackFault = "other_relay" | "no_event" | "invalid" | "not_addressed";
+
+/** A NIP-9A callback: the address one relay calls for one subscription (`callbacks.ts`). */
+export interface CallbackRow {
+  /** SHA-256 of the secret in the address. */
+  hash: string;
+  sub_id: string;
+  /** Normalised URL. */
+  relay: string;
+  /** Random; with the gateway's key it gives the secret. */
+  nonce: string;
+  /** When the relay first fetched the challenge. */
+  verified_at: number | null;
+  /** `null` once a call is in order again. */
+  fault: CallbackFault | null;
+  /** Of its subscription. */
+  status: SubscriptionStatus;
+  expires_at: number;
+}
+
+/** A body a relay posted to a callback, waiting to be worked off (`inbox.ts`). */
+export interface CallbackBodyRow {
+  id: number;
+  sub_id: string;
+  relay: string;
+  body: string;
+  received_at: number;
+}
+
 export interface CheckpointRow {
   sub_id: string;
   relay: string;
@@ -89,7 +119,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -163,6 +193,16 @@ CREATE TABLE IF NOT EXISTS storm (
   PRIMARY KEY (sub_id, storm_class)
 );
 CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS callbacks (
+  hash TEXT PRIMARY KEY, sub_id TEXT NOT NULL, relay TEXT NOT NULL, nonce TEXT NOT NULL,
+  verified_at INTEGER, fault TEXT,
+  UNIQUE (sub_id, relay)
+);
+CREATE TABLE IF NOT EXISTS callback_bodies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sub_id TEXT NOT NULL, relay TEXT NOT NULL,
+  body TEXT NOT NULL, received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS callback_bodies_callback ON callback_bodies(sub_id, relay);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -195,8 +235,9 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     // busy_timeout first: another connection (the admin CLI, a backup) may hold a lock briefly.
+    // secure_delete: the private events that relays post are gone once they are worked off.
     this.db.exec(
-      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
+      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
     );
     this.db.exec(SCHEMA);
     this.#migrate();
@@ -221,6 +262,7 @@ export class Store {
    * 4 → 5: storm counters, and the coalesced wakes that sum them up, gain `storm_class`. An
    * older counter mixed both classes; it becomes the `tapped` one, so that it is still told
    * with its count but holds back no reply.
+   * 5 → 6: the tables for NIP-9A callbacks, which `SCHEMA` has made by then.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -456,7 +498,17 @@ export class Store {
   /** Removes everything held for a subscription. */
   deleteSubscription(id: string): void {
     this.tx(() => {
-      for (const t of ["lists", "suppress", "seen", "checkpoints", "gaps", "queue", "storm"]) {
+      for (const t of [
+        "lists",
+        "suppress",
+        "seen",
+        "checkpoints",
+        "gaps",
+        "queue",
+        "storm",
+        "callbacks",
+        "callback_bodies",
+      ]) {
         this.db.prepare(`DELETE FROM ${t} WHERE sub_id = ?`).run(id);
       }
       this.db.prepare("DELETE FROM subscriptions WHERE id = ?").run(id);
@@ -778,6 +830,150 @@ export class Store {
          sent = excluded.sent, suppressed = excluded.suppressed`,
       )
       .run(subId, cls, s.window_start, s.sent, s.suppressed);
+  }
+
+  // --- NIP-9A callbacks ----------------------------------------------------------------
+
+  findCallback(hash: string): CallbackRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT c.*, s.status, s.expires_at
+         FROM callbacks c JOIN subscriptions s ON s.id = c.sub_id WHERE c.hash = ?`,
+      )
+      .get(hash) as CallbackRow | undefined;
+  }
+
+  /** The callbacks of a subscription, or all. */
+  listCallbacks(subId?: string): CallbackRow[] {
+    return this.db
+      .prepare(
+        `SELECT c.*, s.status, s.expires_at
+         FROM callbacks c JOIN subscriptions s ON s.id = c.sub_id
+         WHERE c.sub_id = COALESCE(?, c.sub_id) ORDER BY c.relay`,
+      )
+      .all(subId ?? null) as unknown as CallbackRow[];
+  }
+
+  insertCallback(subId: string, relay: string, nonce: string, hash: string): void {
+    this.db
+      .prepare("INSERT INTO callbacks (hash, sub_id, relay, nonce) VALUES (?,?,?,?)")
+      .run(hash, subId, relay, nonce);
+  }
+
+  /** Takes a callback back, with what its relay posted and still waits. */
+  deleteCallback(subId: string, relay: string): void {
+    for (const t of ["callbacks", "callback_bodies"]) {
+      this.db.prepare(`DELETE FROM ${t} WHERE sub_id = ? AND relay = ?`).run(subId, relay);
+    }
+  }
+
+  /** A new address for a callback, which its relay has yet to ask for a challenge. */
+  renewCallback(subId: string, relay: string, hash: string): void {
+    this.db
+      .prepare(
+        `UPDATE callbacks SET hash = ?, verified_at = NULL, fault = NULL
+         WHERE sub_id = ? AND relay = ?`,
+      )
+      .run(hash, subId, relay);
+  }
+
+  setCallbackFault(subId: string, relay: string, fault: CallbackFault | null): void {
+    this.db
+      .prepare("UPDATE callbacks SET fault = ? WHERE sub_id = ? AND relay = ? AND fault IS NOT ?")
+      .run(fault, subId, relay, fault);
+  }
+
+  verifyCallback(hash: string, now: number): void {
+    this.db.prepare("UPDATE callbacks SET verified_at = ? WHERE hash = ?").run(now, hash);
+  }
+
+  /** Durable when it returns. */
+  addCallbackBody(subId: string, relay: string, body: string, now: number): void {
+    this.db
+      .prepare("INSERT INTO callback_bodies (sub_id, relay, body, received_at) VALUES (?,?,?,?)")
+      .run(subId, relay, body, now);
+  }
+
+  /** The oldest body of a callback after `id`. */
+  nextCallbackBody(subId: string, relay: string, id: number): CallbackBodyRow | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM callback_bodies WHERE sub_id = ? AND relay = ? AND id > ?
+         ORDER BY id LIMIT 1`,
+      )
+      .get(subId, relay, id) as CallbackBodyRow | undefined;
+  }
+
+  deleteCallbackBody(id: number): void {
+    this.db.prepare("DELETE FROM callback_bodies WHERE id = ?").run(id);
+  }
+
+  /** Whether a body still waits: it goes with its relay and with its subscription. */
+  hasCallbackBody(id: number): boolean {
+    return this.db.prepare("SELECT 1 FROM callback_bodies WHERE id = ?").get(id) !== undefined;
+  }
+
+  /** The bodies that wait, by callback. */
+  waitingCallbackBodies(): { sub_id: string; relay: string; count: number }[] {
+    return this.db
+      .prepare(
+        "SELECT sub_id, relay, COUNT(*) AS count FROM callback_bodies GROUP BY sub_id, relay",
+      )
+      .all() as { sub_id: string; relay: string; count: number }[];
+  }
+
+  /** The room that waiting bodies take for a subscription, `each` more for every one of them. */
+  callbackBytes(subId: string, each: number): number {
+    const r = this.db
+      .prepare("SELECT SUM(octet_length(body) + ?) AS bytes FROM callback_bodies WHERE sub_id = ?")
+      .get(each, subId) as { bytes: number | null };
+    return r.bytes ?? 0;
+  }
+
+  /** Every subscription that relays call missed what came between `from` and `until`. */
+  setCallbackGaps(from: number, until: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO gaps (sub_id, from_ts, until_ts)
+         SELECT DISTINCT sub_id, ?, ? FROM callbacks WHERE true
+         ON CONFLICT(sub_id) DO UPDATE SET from_ts = excluded.from_ts, until_ts = excluded.until_ts`,
+      )
+      .run(from, until);
+  }
+
+  /**
+   * A relay called at `now`, and nobody is told if the subscription is `gone`. The window it has
+   * missed began with the first such call since the last push that arrived.
+   */
+  missedWhileGone(subId: string, now: number): void {
+    const sub = this.getSubscription(subId);
+    if (sub?.status === "gone") {
+      const gap = this.getGap(subId);
+      const told = sub.last_delivery_at ?? sub.created_at;
+      this.setGap(subId, gap && gap.until > told ? gap.from : now, now);
+    }
+  }
+
+  /**
+   * Drops the bodies received before `before`, and says so: they were accepted and never told,
+   * which is a `gap`. Returns how many.
+   */
+  dropCallbackBodies(before: number, now: number): number {
+    const old = this.db
+      .prepare(
+        `SELECT sub_id, MIN(received_at) AS since, COUNT(*) AS n FROM callback_bodies
+         WHERE received_at < ? GROUP BY sub_id`,
+      )
+      .all(before) as { sub_id: string; since: number; n: number }[];
+    if (old.length > 0) {
+      this.tx(() => {
+        for (const r of old) {
+          this.setGap(r.sub_id, r.since, now);
+        }
+        this.db.prepare("DELETE FROM callback_bodies WHERE received_at < ?").run(before);
+      });
+    }
+    return old.reduce((n, r) => n + r.n, 0);
   }
 
   // --- NIP-98 replay -------------------------------------------------------------------

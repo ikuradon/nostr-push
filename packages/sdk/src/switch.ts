@@ -7,10 +7,12 @@ import {
   type Category,
   canonicalBase64url,
   type GatewayMetadata,
+  type Nip9aRelay,
   type Nip07Signer,
   type NostrEvent,
   type PreferencesInput,
   type RelaysInput,
+  type Settings,
   unsupportedSources,
 } from "@nostr-push/protocol";
 import type { RecordStore, RoutingRecord } from "@nostr-push/sw/store";
@@ -42,6 +44,36 @@ export type Loss =
   /** Private mutes the new gateway does not take (or the signer cannot encrypt). */
   | { pubkey: string; type: "privateMutes" };
 
+/** What `SwitchNip9a` gets of a switch. */
+export interface SwitchNip9aContext {
+  /** Those that can register at the new gateway. */
+  accounts: { pubkey: string; signer: Nip07Signer; relays?: RelaysInput }[];
+  /** The new gateway. */
+  metadata: GatewayMetadata;
+  api: string;
+  store: RecordStore;
+  fetch: typeof fetch;
+  /** Seconds. */
+  now: () => number;
+  signal: AbortSignal | undefined;
+}
+
+/** The relays that call the gateway (NIP-9A): `nip9aSwitch` of `@nostr-push/sdk/nip9a`. */
+export interface SwitchNip9a {
+  /**
+   * After `confirm` and before the endpoint is released: the relays to register for each account,
+   * the signatures agreed with the user. An account without an entry moves without them.
+   */
+  prepare(ctx: SwitchNip9aContext): Promise<Map<string, Nip9aRelay[]>>;
+  /** After an account's create, before the old subscription is deleted. */
+  register(
+    ctx: SwitchNip9aContext,
+    account: { pubkey: string; signer: Nip07Signer },
+    relays: Nip9aRelay[],
+    settings: Settings,
+  ): Promise<{ done: string[]; missing: string[] }>;
+}
+
 export interface SwitchGatewayOptions {
   /** New gateway URL (reduced to its origin). */
   gateway: string;
@@ -58,6 +90,8 @@ export interface SwitchGatewayOptions {
     subscription: PushSubscriptionJson;
     bridgeProof?: (pubkey: string) => Promise<BridgeProof>;
   }>;
+  /** Step 5. Without it `relays.nip9a` goes to the new gateway as given and nothing is signed. */
+  nip9a?: SwitchNip9a;
   fetch?: typeof fetch;
   now?: () => number;
   /** Bound on each network attempt of the switch (ms, default 30000). */
@@ -73,6 +107,8 @@ export interface SwitchResult {
   failed: { pubkey: string; error: unknown }[];
   /** Old subscriptions whose delete failed; retried by `retryRetiredDeletes`. */
   pendingDeletes: number;
+  /** With the `nip9a` option: which relays took the new registration of an account. */
+  nip9a?: { pubkey: string; done: string[]; missing: string[] }[];
 }
 
 const lossesFor = (pubkey: string, account: SwitchAccount, meta: GatewayMetadata): Loss[] => {
@@ -125,8 +161,8 @@ const narrow = (account: SwitchAccount, meta: GatewayMetadata): SwitchAccount =>
  * Switch every local account on this endpoint to a new gateway:
  * (1) metadata and version, (2) access probe and losses, confirmed before releasing the
  * endpoint, (3) new endpoint, (4) creates with the client's own settings and lists,
- * (6) retire and best-effort bearer DELETE at the old gateway. Step (5), fresh NIP-9A
- * `kind:30390` events, belongs to stage 2.
+ * (5) with the `nip9a` option a fresh `kind:30390` for each relay that calls, (6) retire and
+ * best-effort bearer DELETE at the old gateway.
  */
 export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchResult> => {
   const clients = opts.accounts.map(
@@ -168,6 +204,28 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
     return { status: "cancelled", losses, ...empty };
   }
 
+  const calls = opts.nip9a && {
+    step: opts.nip9a,
+    ctx: {
+      accounts: (
+        await Promise.all(
+          opts.accounts.map(async ({ signer, relays }, i) => ({
+            pubkey: await (clients[i] as NostrPushClient).pubkey(),
+            signer,
+            ...(relays ? { relays } : {}),
+          })),
+        )
+      ).filter((a) => !losses.some((l) => l.pubkey === a.pubkey && l.type === "access")),
+      metadata: meta,
+      api: newApi,
+      store: opts.store,
+      fetch: opts.fetch ?? globalThis.fetch.bind(globalThis),
+      now: opts.now ?? (() => Math.floor(Date.now() / 1000)),
+      signal: opts.signal,
+    },
+  };
+  const calling = await calls?.step.prepare(calls.ctx);
+
   const before = (await opts.store.listRecords()).filter((r) => r.gateway !== newApi && !r.retired);
   // Aborted while the user was deciding (or since): do not release the endpoint.
   throwIfAborted([opts.signal]);
@@ -177,6 +235,7 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
 
   const created: SwitchResult["created"] = [];
   const failed: SwitchResult["failed"] = [];
+  const registered: NonNullable<SwitchResult["nip9a"]> = [];
   for (const [i, client] of clients.entries()) {
     const pubkey = await client.pubkey();
     if (losses.some((l) => l.pubkey === pubkey && l.type === "access")) {
@@ -191,6 +250,11 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
             .then(() => account.signer.nip44?.encrypt(meta.pubkey, mutes))
             .catch(() => undefined)
         : undefined;
+    const callers = calling?.get(pubkey) ?? [];
+    const relays =
+      calling && (account.relays || callers.length > 0)
+        ? { ...account.relays, nip9a: callers }
+        : account.relays;
     try {
       const result = await client.create({
         ...(privateMutes ? { privateMutes } : {}),
@@ -198,11 +262,20 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
         vapidPublicKey: meta.vapid_public_key,
         ...(account.label !== undefined ? { label: account.label } : {}),
         ...(account.preferences ? { preferences: account.preferences } : {}),
-        ...(account.relays ? { relays: account.relays } : {}),
+        ...(relays ? { relays } : {}),
         ...(account.lists ? { lists: account.lists } : {}),
         ...(bridgeProof ? { bridgeProof: await bridgeProof(pubkey) } : {}),
       });
       created.push({ pubkey, result });
+      if (calls) {
+        registered.push({
+          pubkey,
+          ...(await calls.step
+            .register(calls.ctx, { pubkey, signer: account.signer }, callers, result.settings)
+            // The account has moved, whatever became of its relays.
+            .catch(() => ({ done: [], missing: callers.map((r) => r.url) }))),
+        });
+      }
     } catch (error) {
       failed.push({ pubkey, error });
     }
@@ -215,7 +288,14 @@ export const switchGateway = async (opts: SwitchGatewayOptions): Promise<SwitchR
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
   });
-  return { status: "switched", losses, created, failed, pendingDeletes };
+  return {
+    status: "switched",
+    losses,
+    created,
+    failed,
+    pendingDeletes,
+    ...(opts.nip9a ? { nip9a: registered } : {}),
+  };
 };
 
 /**

@@ -21,4 +21,11 @@ export {
 } from "./fake-gateway.ts";
 export * from "./fake-relays.ts";
 export * from "./fake-signer.ts";
-export { createTestPush, idle, type TestPush, type TestPushOverrides } from "./test-push.ts";
+export {
+  createTestNip9aPush,
+  createTestPush,
+  idle,
+  type TestNip9aPush,
+  type TestPush,
+  type TestPushOverrides,
+} from "./test-push.ts";

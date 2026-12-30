@@ -65,6 +65,12 @@ export interface GatewayConfig {
    * with private mutes: delivery counters on a quiet gateway can reveal a mute decision.
    */
   metricsToken: string | null;
+  /**
+   * `ACCEPT_NIP9A`: relays may call the gateway with events for its users (NIP-9A). Off by
+   * default. Turned off again, the callbacks issued so far answer `503` and count when it is
+   * back on.
+   */
+  acceptNip9a: boolean;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -148,6 +154,11 @@ export interface GatewayTiming {
   senderPollMs: number;
   /** Anonymous readability lookup timeout (milliseconds). */
   anonymousFetchTimeoutMs: number;
+  /**
+   * How long the connection for such a question to a relay that calls (NIP-9A) stays open after
+   * the last one, and how long a relay that gave no answer is not asked again (milliseconds).
+   */
+  anonymousLingerMs: number;
 }
 
 export const DEFAULT_TIMING: GatewayTiming = {
@@ -161,6 +172,7 @@ export const DEFAULT_TIMING: GatewayTiming = {
   maintenanceIntervalSeconds: 60,
   senderPollMs: 250,
   anonymousFetchTimeoutMs: 3000,
+  anonymousLingerMs: 30000,
 };
 
 export const DEFAULT_LIMITS: Required<GatewayLimits> = {
@@ -171,6 +183,7 @@ export const DEFAULT_LIMITS: Required<GatewayLimits> = {
   max_mute_entries: 2000,
   max_suppress_ids: 50,
   max_body_bytes: 524288,
+  max_nip9a_relays: 10,
 };
 
 const required = (env: Record<string, string | undefined>, name: string): string => {
@@ -406,7 +419,8 @@ export const makeConfig = (
   if (!/^(mailto:|https:)/.test(c.vapid.subject)) {
     throw new Error("VAPID subject must be a mailto: or https: URI");
   }
-  if (c.attachedRelays.length === 0) {
+  const acceptNip9a = c.acceptNip9a ?? false;
+  if (c.attachedRelays.length === 0 && !acceptNip9a) {
     throw new Error("at least one attached relay is required (relay-attached mode)");
   }
   const attachedRelays = c.attachedRelays.map((u) => normalizeRelayUrl(u));
@@ -429,6 +443,9 @@ export const makeConfig = (
   }
   if (privateMutes && metricsToken === null) {
     throw new Error("PRIVATE_MUTES=1 needs METRICS_TOKEN (metrics can reveal mute decisions)");
+  }
+  if (acceptNip9a && !origin.startsWith("https:") && !c.allowInsecureEndpoints) {
+    throw new Error("ACCEPT_NIP9A=1 needs an https: GATEWAY_ORIGIN (relays call only https:)");
   }
   const rateLimitPerMinute = c.rateLimitPerMinute ?? 600;
   if (!Number.isSafeInteger(rateLimitPerMinute) || rateLimitPerMinute < 1) {
@@ -465,6 +482,7 @@ export const makeConfig = (
     privilegedPublicKinds: c.privilegedPublicKinds ?? [],
     privateMutes,
     metricsToken,
+    acceptNip9a,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -486,14 +504,19 @@ const logSalt = (v: string | undefined): string => {
 
 /**
  * `DM_NOTIFICATIONS`: unset follows `MAY_READ` (off for `deny`), `0` turns DM notifications
- * off, `1` requires a read policy (with `deny` no DM could ever be delivered).
+ * off, `1` requires a read policy for attached relays (with `deny` no DM of theirs could ever be
+ * delivered). A relay that calls the gateway has decided itself.
  */
-const dmNotifications = (v: string | undefined, mayRead: MayReadMode): boolean | undefined => {
+const dmNotifications = (
+  v: string | undefined,
+  mayRead: MayReadMode,
+  attached: boolean,
+): boolean | undefined => {
   if (v === undefined || v === "") {
     return undefined;
   }
   const on = flag("DM_NOTIFICATIONS", v, false);
-  if (on && mayRead.type === "deny") {
+  if (on && attached && mayRead.type === "deny") {
     throw new Error("DM_NOTIFICATIONS=1 needs a read policy: MAY_READ=p-tag or command:<path>");
   }
   return on;
@@ -506,7 +529,10 @@ export const loadConfig = (
   const pushOrigins = env.PUSH_ORIGINS ? (JSON.parse(env.PUSH_ORIGINS) as PushOrigin[]) : undefined;
   const contact = env.GATEWAY_CONTACT;
   const mayRead = parseMayRead(env.MAY_READ);
-  const dm = dmNotifications(env.DM_NOTIFICATIONS, mayRead);
+  const acceptNip9a = flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, false);
+  // A gateway that relays call needs none of its own.
+  const attachedRelays = list(acceptNip9a ? env.ATTACHED_RELAYS : required(env, "ATTACHED_RELAYS"));
+  const dm = dmNotifications(env.DM_NOTIFICATIONS, mayRead, attachedRelays.length > 0);
   return makeConfig({
     origin: required(env, "GATEWAY_ORIGIN"),
     apiPath: env.GATEWAY_API_PATH ?? "/v1",
@@ -520,7 +546,7 @@ export const loadConfig = (
       privateKey: required(env, "VAPID_PRIVATE_KEY"),
       subject: required(env, "VAPID_SUBJECT"),
     },
-    attachedRelays: list(required(env, "ATTACHED_RELAYS")),
+    attachedRelays,
     pushOrigins,
     access: env.ACCESS === "closed" ? "closed" : "open",
     approvedPubkeys: new Set(list(env.APPROVED_PUBKEYS)),
@@ -529,6 +555,7 @@ export const loadConfig = (
       max_expiry_seconds: int(env.MAX_EXPIRY_SECONDS, 30 * 86400),
       max_payload_bytes: int(env.MAX_PAYLOAD_BYTES, 2400),
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
+      max_nip9a_relays: int(env.MAX_NIP9A_RELAYS, DEFAULT_LIMITS.max_nip9a_relays),
     },
     capacity: {
       maxSubscriptions: int(env.MAX_SUBSCRIPTIONS_TOTAL, 0),
@@ -541,6 +568,7 @@ export const loadConfig = (
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
     privateMutes: flag("PRIVATE_MUTES", env.PRIVATE_MUTES, false),
     metricsToken: env.METRICS_TOKEN || null,
+    acceptNip9a,
     logSalt: logSalt(env.LOG_SALT),
     logLevel: (env.LOG_LEVEL as GatewayConfig["logLevel"]) ?? "info",
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",

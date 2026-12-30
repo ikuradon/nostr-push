@@ -5,7 +5,14 @@
  * byte for byte). Records every frame a client sends. NIP-11 documents are served by `fetch`.
  * Test-framework-agnostic.
  */
-import { type NostrEvent, tryNormalizeRelayUrl } from "@nostr-push/protocol";
+import {
+  firstTag,
+  type NostrEvent,
+  randomId,
+  tagValues,
+  tryNormalizeRelayUrl,
+} from "@nostr-push/protocol";
+import type { Nip9aHooks, PublishAnswer } from "../nip9a/types.ts";
 import type { EventFetcher } from "../relays.ts";
 import { builtinFetcher } from "../ws-fetcher.ts";
 
@@ -28,8 +35,16 @@ export interface FakeRelayBehaviour {
   throws?: boolean;
   /** `fetcher` reports this relay's events as coming from here (a misbehaving fetcher). */
   reportAs?: string;
-  /** NIP-11 document (served by `fetch` at the relay's HTTP URL). */
+  /**
+   * NIP-11 document (served by `fetch` at the relay's HTTP URL). `{ supported_nips: ["9a"] }`
+   * makes it a relay that calls push servers (NIP-9A).
+   */
   nip11?: unknown;
+  /**
+   * What the relay answers to an event given to `publish` instead of checking the callback:
+   * its `OK`, or `silent` for no answer at all.
+   */
+  onPublish?: PublishAnswer | "silent";
 }
 
 const CONNECTING = 0;
@@ -58,6 +73,11 @@ export class FakeRelays {
   readonly nip11Requests: { url: string; accept: string | null }[] = [];
   /** Most sockets open at once. */
   maxOpen = 0;
+  /** What was given to `publish`, in order. */
+  readonly published: { relay: string; event: NostrEvent; interactive: boolean }[] = [];
+  /** How the relays reach the gateway's addresses (`createTestPush` sets it). */
+  reach: typeof fetch = async () => new Response(null, { status: 404 });
+  readonly #held = new Map<string, Map<string, NostrEvent>>();
 
   /** Adds or replaces a relay (URL normalised). */
   set(url: string, behaviour: FakeRelayBehaviour = {}): this {
@@ -108,6 +128,75 @@ export class FakeRelays {
         }
       },
     };
+  }
+
+  /**
+   * The `publish` hook of `@nostr-push/sdk/nip9a`: the relay takes a registration as NIP-9A
+   * says, that is once its callback answered the challenge.
+   */
+  readonly publish: Nip9aHooks["publish"] = async (url, event, { interactive, signal }) => {
+    const relay = tryNormalizeRelayUrl(url) ?? url;
+    this.published.push({ relay, event, interactive });
+    const behaviour = this.relays.get(relay);
+    if (!behaviour || behaviour.onPublish === "silent") {
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("no answer")));
+      });
+    }
+    if (behaviour.onPublish) {
+      return behaviour.onPublish;
+    }
+    const challenge = randomId(128);
+    const res = await this.reach(`${firstTag(event, "callback")?.[1]}?challenge=${challenge}`);
+    if (!res.ok || (await res.text()) !== challenge) {
+      return { ok: false, message: "error: the callback did not answer the challenge" };
+    }
+    const d = firstTag(event, "d")?.[1] ?? "";
+    const held = this.#held.get(relay) ?? new Map<string, NostrEvent>();
+    if ((held.get(d)?.created_at ?? 0) > event.created_at) {
+      return { ok: false, message: "invalid: a newer one is here" };
+    }
+    this.#held.set(relay, held.set(d, event));
+    return { ok: true, message: "" };
+  };
+
+  /** The `readBack` hook, for an app that is signed in at the relay as the author. */
+  readonly readBack: NonNullable<Nip9aHooks["readBack"]> = async (url, filter) =>
+    this.registrations(url).find((e) => filter["#d"].includes(firstTag(e, "d")?.[1] ?? "")) ?? null;
+
+  /** The registrations (`kind:30390`) `relay` holds. */
+  registrations(relay: string): NostrEvent[] {
+    return [...(this.#held.get(tryNormalizeRelayUrl(relay) ?? relay)?.values() ?? [])];
+  }
+
+  /**
+   * `event` arrives at `relay`, which calls everybody whose registration it matches and forgets
+   * a registration answered with `404`. Resolves to the answers.
+   */
+  async call(relay: string, event: NostrEvent): Promise<number[]> {
+    const url = tryNormalizeRelayUrl(relay) ?? relay;
+    const answers: number[] = [];
+    for (const held of this.registrations(url)) {
+      const wanted = tagValues(held, "filter").some((f) => {
+        const filter = JSON.parse(f) as { kinds: number[]; "#p": string[] };
+        return (
+          filter.kinds.includes(event.kind) &&
+          tagValues(event, "p").some((p) => filter["#p"].includes(p))
+        );
+      });
+      if (!wanted || event.pubkey === held.pubkey) {
+        continue;
+      }
+      const res = await this.reach(firstTag(held, "callback")?.[1] ?? "", {
+        method: "POST",
+        body: JSON.stringify({ id: event.id, relay: url, event }),
+      });
+      answers.push(res.status);
+      if (res.status === 404) {
+        this.#held.get(url)?.delete(firstTag(held, "d")?.[1] ?? "");
+      }
+    }
+    return answers;
   }
 
   /** Serves NIP-11 documents; other requests get a 404. */

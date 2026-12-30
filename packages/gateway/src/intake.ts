@@ -38,7 +38,12 @@ export interface IntakeContext {
   sub: SubscriptionRow;
   relay: string;
   group: FilterGroup;
-  conn: "anon" | "priv";
+  /** Which REQ brought it, or that the relay called with it (NIP-9A). */
+  conn: "anon" | "priv" | "callback";
+  /** Of a callback's event: whether everybody may read it; `ask` the relay that called. */
+  isPublic?: boolean | "ask";
+  /** The stored body it came in. Taken away with its relay, the event is not told any more. */
+  body?: number;
   /**
    * Whether this event may advance the REQ's own checkpoint (sub, relay, group, conn): false
    * after a failed commit on the REQ, which keeps the checkpoint frozen. A function is
@@ -55,7 +60,8 @@ export interface IntakeContext {
 
 /** The checkpoint a live event advances, if any, decided at commit time. */
 const advances = (ctx: IntakeContext): ConnRole | false => {
-  if (ctx.phase !== "live") {
+  // Callbacks have no checkpoint (GUIDE §1.4 rule 7).
+  if (ctx.phase !== "live" || ctx.conn === "callback") {
     return false;
   }
   const p = typeof ctx.primary === "function" ? ctx.primary() : ctx.primary;
@@ -73,7 +79,7 @@ export type Outcome =
   | "stale"
   /** Past its NIP-40 expiration. */
   | "event-expired"
-  /** The subscription is no longer active. */
+  /** The subscription is no longer active, or the relay that called was taken away. */
   | "expired"
   /** The read policy could not answer: not seen, the REQ's checkpoint must stay frozen. */
   | "deferred"
@@ -104,7 +110,7 @@ export interface IntakeDeps {
   store: Store;
   config: GatewayConfig;
   policy: ReadPolicy;
-  /** Anonymous read of one event id from the relay (the "anonymous read" of GUIDE §1.6). */
+  /** Whether an anonymous read finds the event on the relay (GUIDE §1.6). */
   anonymousLookup: (relay: string, id: string) => Promise<boolean>;
   metrics: Metrics;
   logger: Logger;
@@ -136,7 +142,7 @@ export class Intake {
    * name hundreds of them, and what happens between two awaits holds up the sockets, the HTTP
    * API and the sender: they get their turn after each `SLICE`.
    */
-  #turn(): Promise<void> {
+  turn(): Promise<void> {
     this.#turns = this.#turns.then(async () => {
       if (performance.now() - this.#since >= SLICE) {
         await new Promise((resolve) => setImmediate(resolve));
@@ -161,7 +167,7 @@ export class Intake {
     const { store, config, policy } = this.#d;
     const { sub } = ctx;
     // Before the look at the seen ids, or another relay's copy could come in between.
-    await this.#turn();
+    await this.turn();
     if (store.isSeen(sub.id, event.id)) {
       return "duplicate";
     }
@@ -183,6 +189,10 @@ export class Intake {
     if (ctx.conn === "anon") {
       recipientMay = true;
       anonymousReadable = !protectedEvent;
+    } else if (ctx.conn === "callback") {
+      // The relay called for this user, so they may read it. Whether everybody may, it has not
+      // said: it is asked below, once it is clear that the event will be told.
+      recipientMay = true;
     } else {
       if (PUBLIC_KINDS.includes(event.kind) && !protectedEvent) {
         if (await this.#d.anonymousLookup(ctx.relay, event.id)) {
@@ -201,7 +211,7 @@ export class Intake {
         anonymousReadable =
           recipientMay && !protectedEvent && (await policy.mayRead(ANONYMOUS, event)) === "allow";
       }
-      await this.#turn();
+      await this.turn();
       if (store.isSeen(sub.id, event.id)) {
         return "duplicate";
       }
@@ -245,6 +255,16 @@ export class Intake {
         }
       });
       return "stale";
+    }
+
+    if (ctx.isPublic === "ask" && category !== "dm" && !protectedEvent) {
+      anonymousReadable = await this.#d.anonymousLookup(ctx.relay, event.id);
+      await this.turn();
+      if (store.isSeen(sub.id, event.id)) {
+        return "duplicate";
+      }
+    } else if (ctx.isPublic === true) {
+      anonymousReadable = true;
     }
 
     const payload: EventPayload = {
@@ -347,8 +367,10 @@ export class Intake {
       // The lease, status and endpoint revision come from the live row, never from the
       // watcher's snapshot: a renew, re-create or endpoint replacement may have changed them.
       const sub = store.getSubscription(ctx.sub.id);
-      if (sub?.status !== "active" || sub.expires_at <= now) {
-        if (sub) {
+      const kept = ctx.body === undefined || store.hasCallbackBody(ctx.body);
+      if (sub?.status !== "active" || sub.expires_at <= now || !kept) {
+        // Not a callback's: its body may be judged again.
+        if (sub && ctx.body === undefined) {
           store.markSeen(sub.id, eventId, now);
         }
         return "expired";

@@ -3,6 +3,7 @@
  * Just enough of the NIP's registration API to exercise a client. Test-framework-agnostic.
  */
 import {
+  answerChallenge,
   type CreateBody,
   checkPreferences,
   dropLegacyOff,
@@ -11,6 +12,7 @@ import {
   type GatewayMetadata,
   LIST_KINDS,
   type NostrEvent,
+  normalizeRelayUrl,
   offeredRelays,
   randomId,
   type Settings,
@@ -29,6 +31,14 @@ interface Sub {
   lists?: Map<number, NostrEvent>;
   /** The stored private mutes payload (ciphertext). */
   privateMutes?: string;
+  /** The secret addresses relays call (NIP-9A), by normalised relay URL. */
+  callbacks?: Map<string, Callback>;
+}
+
+interface Callback {
+  secret: string;
+  state: "callback-pending" | "callback-verified" | "callback-degraded";
+  message: string | null;
 }
 
 /**
@@ -96,6 +106,8 @@ export class FakeGateway {
    * `fetch` throws) and is not recorded: the gateway is down until set back to `false`.
    */
   down = false;
+  /** What relays posted to their secret addresses (NIP-9A), and how each was answered. */
+  readonly called: { relay: string | null; status: number; body: unknown }[] = [];
   /** Set (with `meta.pubkey` and `preferences.private_mutes: true`) by `privateMutes`. */
   decryptPrivateMutes: PrivateMuteDecrypt | undefined;
 
@@ -302,6 +314,85 @@ export class FakeGateway {
     }
   }
 
+  /**
+   * The gateway's key changed: every relay has a new secret address and has to be told, the old
+   * ones answer `404`.
+   */
+  renewCallbacks(): void {
+    for (const sub of this.subs.values()) {
+      sub.callbacks?.clear();
+      this.#assignCallbacks(sub);
+    }
+  }
+
+  /** The last call of `relay` was wrong (`callback-degraded` in the diagnostics). */
+  degradeCallback(relay: string, message: string | null = null): void {
+    for (const sub of this.subs.values()) {
+      const callback = sub.callbacks?.get(normalizeRelayUrl(relay));
+      if (callback) {
+        callback.state = "callback-degraded";
+        callback.message = message;
+      }
+    }
+  }
+
+  /** One address for each relay in `relays.nip9a`; a relay that stays keeps its own. */
+  #assignCallbacks(sub: Sub): void {
+    const old = sub.callbacks ?? new Map<string, Callback>();
+    sub.callbacks = new Map();
+    sub.settings.callbacks = {};
+    for (const { url } of sub.settings.relays.nip9a) {
+      const relay = normalizeRelayUrl(url);
+      const callback = old.get(relay) ?? {
+        secret: randomId(256),
+        state: "callback-pending" as const,
+        message: null,
+      };
+      sub.callbacks.set(relay, callback);
+      sub.settings.callbacks[url] = `${this.origin}/v1/9a/${callback.secret}`;
+    }
+  }
+
+  /** The gateway's checks of `relays.nip9a`: a relay named twice, or too many of them. */
+  #nip9aProblem(relays: CreateBody["relays"]): Response | undefined {
+    const asked = this.meta.accepts_nip9a ? (relays?.nip9a ?? []) : [];
+    if (new Set(asked.map((r) => normalizeRelayUrl(r.url))).size < asked.length) {
+      return this.#json(400, { error: "bad_request" });
+    }
+    const max = this.meta.limits?.max_nip9a_relays;
+    return max !== undefined && asked.length > max
+      ? this.#json(429, { error: "limit" })
+      : undefined;
+  }
+
+  /** A relay calls: `GET` with a challenge, `POST` with an event. */
+  #callback(secret: string, method: string, query: string, body: string | undefined): Response {
+    for (const sub of this.subs.values()) {
+      for (const [relay, callback] of sub.callbacks ?? []) {
+        if (callback.secret !== secret || sub.settings.expires_at <= this.now) {
+          continue;
+        }
+        if (!this.meta.accepts_nip9a) {
+          return new Response(null, { status: 503 });
+        }
+        if (method === "POST") {
+          this.called.push({ relay, status: 200, body: JSON.parse(body ?? "null") });
+          return new Response(null, { status: 200 });
+        }
+        const answer = answerChallenge(query);
+        if (answer.status !== 200) {
+          return new Response(null, { status: answer.status });
+        }
+        callback.state = "callback-verified";
+        return new Response(answer.body, { headers: { "Content-Type": "text/plain" } });
+      }
+    }
+    if (method === "POST") {
+      this.called.push({ relay: null, status: 404, body: JSON.parse(body ?? "null") });
+    }
+    return new Response(null, { status: 404 });
+  }
+
   #some(id: string | undefined): Sub[] {
     if (id === undefined) {
       return [...this.subs.values()];
@@ -370,6 +461,11 @@ export class FakeGateway {
     if (path === "/.well-known/nostr-push.json") {
       this.seen.push({ method, path, auth: "none" });
       return this.#json(200, this.meta);
+    }
+    // Not in `seen`: these are a relay's requests, not the client's.
+    const callback = /^\/v1\/9a\/([^/?]+)(?:\?(.*))?$/.exec(path);
+    if (callback) {
+      return this.#callback(callback[1] as string, method, callback[2] ?? "", body);
     }
     if (body && body.length > this.maxBodyBytes) {
       return this.#json(413, { error: "too_large" });
@@ -456,7 +552,9 @@ export class FakeGateway {
           return this.#json(409, { error: "generation", generation: sub.settings.generation });
         }
         const refused =
-          this.#prefsProblem(parsed) ?? this.#privateMutesProblem(sub.pubkey, parsed.private_mutes);
+          this.#prefsProblem(parsed) ??
+          this.#nip9aProblem(parsed.relays) ??
+          this.#privateMutesProblem(sub.pubkey, parsed.private_mutes);
         if (refused) {
           return refused;
         }
@@ -480,10 +578,11 @@ export class FakeGateway {
           sub.settings.label = parsed.label;
         }
         if (parsed.relays) {
-          sub.settings.relays = offeredRelays(
-            fillRelays(parsed.relays),
+          sub.settings.relays = this.#relays(
+            parsed.relays,
             unsupportedSources(parsed.relays, this.meta),
           );
+          this.#assignCallbacks(sub);
         }
         sub.settings.generation++;
         return this.#json(200, sub.settings);
@@ -530,11 +629,25 @@ export class FakeGateway {
           readiness: { public: "ok", dm: "off" },
           missing_lists: [],
           gap: null,
-          relays: [],
+          // While it takes no calls it says nothing of them, and keeps the addresses.
+          relays: [...((this.meta.accepts_nip9a && sub.callbacks) || [])].map(
+            ([url, { state, message }]) => ({
+              url,
+              sources: ["nip9a"],
+              state: { callback: state },
+              message,
+            }),
+          ),
         });
       default:
         return this.#json(404, { error: "not_found" });
     }
+  }
+
+  /** `relays` as the gateway stores them. */
+  #relays(input: CreateBody["relays"], unsupported: Settings["unsupported"]): Settings["relays"] {
+    const relays = offeredRelays(fillRelays(input), unsupported);
+    return { ...relays, nip9a: relays.nip9a.map((r) => ({ ...r, refetch: r.refetch === true })) };
   }
 
   /** The gateway's check of advertised vocabulary and limits (`400`, or `422 relay`). */
@@ -551,6 +664,7 @@ export class FakeGateway {
     // private mutes are offered is checked then.
     const refused =
       this.#prefsProblem(b) ??
+      this.#nip9aProblem(b.relays) ??
       this.#privateMutesProblem(pubkey, b.private_mutes, existing !== undefined);
     if (refused) {
       return refused;
@@ -583,7 +697,7 @@ export class FakeGateway {
       vapid_public_key: b.vapid_public_key,
       endpoint_origin: new URL(b.endpoint).origin,
       preferences: dropLegacyOff(fillPreferences(b.preferences, this.meta.preferences)),
-      relays: offeredRelays(fillRelays(b.relays), unsupported),
+      relays: this.#relays(b.relays, unsupported),
       callbacks: {},
       unsupported,
       has_private_mutes: typeof b.private_mutes === "string",
@@ -600,6 +714,7 @@ export class FakeGateway {
     if (!this.#putLists(sub, b.lists)) {
       return this.#json(400, { error: "bad_request" });
     }
+    this.#assignCallbacks(sub);
     this.subs.set(settings.id, sub);
     return this.#json(201, { ...settings, token });
   }

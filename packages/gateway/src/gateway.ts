@@ -1,4 +1,7 @@
-/** Composition of the reference gateway (relay-attached mode, `watches_external: false`). */
+/**
+ * Composition of the reference gateway (`watches_external: false`): attached relays that it
+ * reads, relays that call it (NIP-9A), or both.
+ */
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -12,24 +15,35 @@ import {
   WIRE_VERSION,
 } from "@nostr-push/protocol";
 import { BridgeVerifier, httpKeyFetcher, type KeyFetcher } from "./bridge.ts";
+import { Callbacks } from "./callbacks.ts";
 import type { GatewayConfig } from "./config.ts";
-import { type ConnRole, Store, type SubscriptionRow } from "./db.ts";
+import { type CallbackFault, type ConnRole, Store, type SubscriptionRow } from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
+import { Inbox } from "./inbox.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
+import { Asker } from "./relay/asker.ts";
 import { neededLists } from "./relay/lists.ts";
 import { RelayWatcher } from "./relay/watcher.ts";
 
-/** `meta` key: the gateway pubkey the stored private mutes are encrypted to. */
+/** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
 export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
 
 /** Diagnostics message for a stored `dm` preference while DM notifications are off. */
 export const DM_OFF_MESSAGE = "dm notifications are not offered by this gateway";
+
+/** Diagnostics messages for `callback-degraded`: what was wrong with the relay's last call. */
+export const FAULT_MESSAGES: Record<CallbackFault, string> = {
+  other_relay: "the relay calls itself by another name than the one registered",
+  no_event: "the relay calls without the event, and the gateway could not read it there",
+  invalid: "the relay sent an event whose id or signature is wrong",
+  not_addressed: "the relay sent an event that is not for this user",
+};
 
 export interface GatewayOptions {
   logger?: Logger;
@@ -50,6 +64,12 @@ export class Gateway {
   readonly intake: Intake;
   /** Decrypted private mutes, in memory only (never logged). */
   readonly privateMutes: PrivateMuteCache;
+  /** The addresses relays call (NIP-9A). */
+  readonly callbacks: Callbacks;
+  /** What relays posted there. */
+  readonly inbox: Inbox;
+  /** Asks those relays for single events. */
+  readonly asker: Asker;
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
@@ -66,6 +86,11 @@ export class Gateway {
     this.privateMutes = new PrivateMuteCache(config.secretKey, {
       onError: () => this.metrics.inc("nostr_push_private_mutes_unreadable_total"),
     });
+    this.callbacks = new Callbacks(
+      this.store,
+      config.secretKey,
+      `${config.origin}${config.apiPath}/9a/`,
+    );
     this.sender = new Sender({
       store: this.store,
       config,
@@ -75,17 +100,38 @@ export class Gateway {
       now: this.now,
       onGone: (sub) => this.#forEachWatcher((w) => w.removeSubscription(sub.id)),
     });
+    const attached = (relay: string) => this.watchers.find((w) => w.url === relay);
     this.intake = new Intake({
       store: this.store,
       config,
       policy: this.policy,
-      anonymousLookup: (relay, id) =>
-        this.watchers.find((w) => w.url === relay)?.anonymousLookup(id) ?? Promise.resolve(false),
+      anonymousLookup: async (relay, id) => {
+        const watcher = attached(relay);
+        return watcher
+          ? ((await watcher.anonymousLookup(id)) ?? null) !== null
+          : this.asker.isPublic(relay, id);
+      },
       metrics: this.metrics,
       logger: this.logger,
       onQueued: () => this.sender.kick(),
       now: this.now,
       privateMutes: this.privateMutes,
+    });
+    this.asker = new Asker({
+      timeoutMs: config.timing.anonymousFetchTimeoutMs,
+      lingerMs: config.timing.anonymousLingerMs,
+      concurrency: config.reqPlanning.maxConcurrentLookups,
+      // Not `allowPrivateRelays`: that is for the operator's own relays, and users name these.
+      allowPrivate: config.allowInsecureEndpoints,
+    });
+    this.inbox = new Inbox({
+      store: this.store,
+      intake: this.intake,
+      isAttached: (relay) => attached(relay) !== undefined,
+      ask: (relay, id) => attached(relay)?.anonymousLookup(id) ?? this.asker.event(relay, id),
+      metrics: this.metrics,
+      logger: this.logger,
+      now: this.now,
     });
     this.watchers = config.attachedRelays.map(
       (url) =>
@@ -107,10 +153,15 @@ export class Gateway {
       store: this.store,
       logger: this.logger,
       bridge,
+      callbacks: this.callbacks,
+      inbox: this.inbox,
       now: this.now,
       metadata: () => this.metadata(),
       privateMutes: this.privateMutes,
-      onChanged: (sub) => this.#forEachWatcher((w) => w.setSubscription(sub)),
+      onChanged: (sub) => {
+        this.#forEachWatcher((w) => w.setSubscription(sub));
+        this.inbox.resume(sub.id);
+      },
       onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.#forEachWatcher((w) => w.refreshSubscription(sub)),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
@@ -153,20 +204,26 @@ export class Gateway {
   }
 
   /**
-   * Stored private mutes are encrypted to the gateway pubkey: after a key change none of them
-   * decrypts, so all are cleared (clients see `has_private_mutes: false` and the pubkey change,
-   * and send them again). Runs before anything reads them.
+   * After a change of the gateway's key. Stored private mutes are encrypted to its pubkey: none of
+   * them decrypts any more, so all are cleared (clients see `has_private_mutes: false` and the
+   * pubkey change, and send them again). Callbacks get the addresses the new key makes. Runs
+   * before anything reads either.
    */
-  #sweepPrivateMutes(): void {
-    const cleared = this.store.tx(() => {
+  #sweepAfterKeyChange(): void {
+    const { cleared, renewed } = this.store.tx(() => {
       const was = this.store.getMeta(PRIVATE_MUTES_KEY);
-      const n =
-        was !== undefined && was !== this.config.pubkey ? this.store.clearPrivateMutes() : 0;
+      const changed = was !== undefined && was !== this.config.pubkey;
       this.store.setMeta(PRIVATE_MUTES_KEY, this.config.pubkey);
-      return n;
+      return {
+        cleared: changed ? this.store.clearPrivateMutes() : 0,
+        renewed: changed ? this.callbacks.renew() : 0,
+      };
     });
     if (cleared > 0) {
       this.logger.info("private mutes cleared after a gateway key change", { count: cleared });
+    }
+    if (renewed > 0) {
+      this.logger.info("callbacks renewed after a gateway key change", { count: renewed });
     }
   }
 
@@ -178,11 +235,12 @@ export class Gateway {
 
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
-    this.#sweepPrivateMutes();
+    this.#sweepAfterKeyChange();
     for (const sub of this.store.listSubscriptions("active")) {
       this.#forEachWatcher((w) => w.setSubscription(sub));
     }
     this.#checkOutage();
+    this.inbox.sweep();
     this.#forEachWatcher((w) => w.start());
     this.sender.start();
     this.#maintenance = setInterval(
@@ -206,20 +264,39 @@ export class Gateway {
       this.server.close(() => resolve());
       this.server.closeAllConnections();
     });
+    // First, so that what it has asked the relays is still answered.
+    await this.inbox.stop();
+    this.asker.stop();
     await Promise.all(this.watchers.map((w) => w.stop()));
     await this.sender.stop();
-    this.store.setMeta("last_alive", String(this.now()));
+    this.#stillAlive();
     this.policy.close();
     this.store.close();
   }
 
-  /** Records the last time the gateway was alive (for NIP-9A outage gaps in stage 2). */
+  /**
+   * After more than an hour without taking calls, relays' retries come too late to be told: each
+   * subscription they call for gets a `gap` (GUIDE §1.4 rule 7). The time the operator had
+   * callbacks turned off counts too.
+   */
   #checkOutage(): void {
-    this.store.setMeta("last_alive", String(this.now()));
+    const now = this.now();
+    const last = Number(this.store.getMeta("last_alive") ?? now);
+    if (this.config.acceptNip9a && now - last > this.config.timing.marginSeconds) {
+      this.store.setCallbackGaps(last, now);
+    }
+    this.#stillAlive();
+  }
+
+  #stillAlive(): void {
+    if (this.config.acceptNip9a) {
+      this.store.setMeta("last_alive", String(this.now()));
+    }
   }
 
   metadata(): GatewayMetadata {
     const c = this.config;
+    const { max_nip9a_relays, ...limits } = c.limits;
     return {
       version: WIRE_VERSION,
       name: c.name,
@@ -228,13 +305,13 @@ export class Gateway {
       vapid_public_key: c.vapid.publicKey,
       retiring_vapid_keys: [],
       watches_external: false,
-      accepts_nip9a: false,
+      accepts_nip9a: c.acceptNip9a,
       attached_relays: c.attachedRelays,
       fallback_relays: [],
       ...(c.pushOrigins ? { push_origins: c.pushOrigins } : {}),
       access: c.access,
       payment_url: null,
-      limits: c.limits,
+      limits: c.acceptNip9a ? { ...limits, max_nip9a_relays } : limits,
       preferences: {
         // `dm` only while DM notifications are on (`config.dm`): a category the gateway would
         // never deliver is not offered, so creating or changing a subscription with it gets
@@ -306,7 +383,8 @@ export class Gateway {
     }
     this.store.pruneSeen(now - timing.seenRetentionSeconds);
     this.store.pruneNip98(now);
-    this.store.setMeta("last_alive", String(now));
+    this.inbox.sweep();
+    this.#stillAlive();
   }
 
   diagnostics(sub: SubscriptionRow): Diagnostics {
@@ -316,8 +394,6 @@ export class Gateway {
       dm: cats.includes("dm"),
     };
     const relays: DiagnosticsRelay[] = [];
-    const covered: Record<FilterGroup, number> = { public: 0, dm: 0 };
-    const total = sub.relays.attached && sub.status === "active" ? this.watchers.length : 0;
     if (sub.relays.attached) {
       for (const w of this.watchers) {
         const states = sub.status === "active" ? w.groupStates(sub) : {};
@@ -337,23 +413,39 @@ export class Gateway {
           const s = states[g] ?? { state: "disconnected", message: null };
           state[g] = s.state;
           message ??= s.message;
-          if (s.state === "caught-up" || (g === "dm" && s.state === "quiet")) {
-            covered[g]++;
-          }
         }
         relays.push({ url: w.url, sources: ["attached"], state, message });
       }
     }
+    for (const c of this.config.acceptNip9a ? this.store.listCallbacks(sub.id) : []) {
+      const asked = c.verified_at === null ? "callback-pending" : "callback-verified";
+      const callback = c.fault === null ? asked : "callback-degraded";
+      const message = c.fault === null ? null : FAULT_MESSAGES[c.fault];
+      const attached = relays.find((r) => r.url === c.relay);
+      if (attached) {
+        attached.sources.push("nip9a");
+        attached.state.callback = callback;
+        attached.message ??= message;
+      } else {
+        relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message });
+      }
+    }
+    // Which groups a relay's registration names only the client knows (NIP-WP "Acceptance").
+    const covers = ({ state }: DiagnosticsRelay, g: FilterGroup): boolean =>
+      state[g] === "caught-up" ||
+      (g === "dm" && state.dm === "quiet") ||
+      (state.callback === "callback-verified" && (g !== "dm" || this.config.dm));
     const gap = this.store.getGap(sub.id);
     const readiness = (g: FilterGroup): Readiness => {
       if (!enabled[g]) {
         return "off";
       }
-      if (covered[g] === 0) {
+      const covered = sub.status === "active" ? relays.filter((r) => covers(r, g)).length : 0;
+      if (covered === 0) {
         return "none";
       }
-      // Attached-only subscriptions need no lists for readiness.
-      return covered[g] === total && gap === null ? "ok" : "degraded";
+      // These sources need no lists for readiness.
+      return covered === relays.length && gap === null ? "ok" : "degraded";
     };
     const held = this.store.listRefs(sub.id).map((l) => l.kind);
     return {
@@ -367,7 +459,8 @@ export class Gateway {
   /**
    * Healthy when every attached relay is subscribed and caught up: its connections (the
    * privileged one only where it is used, see `RelayWatcher.privileged`) ready and
-   * answering liveness probes, every needed REQ open, at EOSE and fully committed.
+   * answering liveness probes, every needed REQ open, at EOSE and fully committed. A gateway
+   * that is only called by relays is healthy while it can store what they bring.
    */
   health(): { ok: boolean; detail: Record<string, unknown> } {
     const relays = this.watchers.map((w) => ({
@@ -375,6 +468,15 @@ export class Gateway {
       privileged: w.privileged,
       ...w.health(),
     }));
+    if (relays.length === 0) {
+      let ok = true;
+      try {
+        this.#stillAlive();
+      } catch {
+        ok = false;
+      }
+      return { ok, detail: { relays, stores: ok } };
+    }
     const ok = relays.every((r) => r.subscribed && r.caughtUp);
     return {
       ok,
@@ -491,6 +593,14 @@ export class Gateway {
       help: "Age of the oldest checkpoint of an active subscription",
     });
     gauges.push({ name: "nostr_push_queue_depth", value: this.store.queueDepth() });
+    const waiting = this.store.waitingCallbackBodies();
+    if (this.config.acceptNip9a || waiting.length > 0) {
+      gauges.push({
+        name: "nostr_push_callback_bodies_waiting",
+        value: waiting.reduce((n, w) => n + w.count, 0),
+        help: "Stored bodies of NIP-9A callbacks that are not worked off yet",
+      });
+    }
     for (const [status, n] of Object.entries(this.store.countByStatus())) {
       gauges.push({ name: "nostr_push_subscriptions", labels: { status }, value: n });
     }

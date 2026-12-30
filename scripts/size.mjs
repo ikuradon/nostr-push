@@ -41,6 +41,18 @@ const ENTRIES = {
     format: "esm",
     forbid: ["@noble/curves"],
   },
+  // manager-core for apps whose users' relays call the push server (NIP-9A), switched on.
+  "manager-nip9a": {
+    stdin: {
+      contents: [
+        `import { createNostrPush } from "./packages/sdk/src/nip9a/index.ts";`,
+        `export const create = (opts) => createNostrPush({ ...opts, verifier: () => true, nip9a: true });`,
+      ].join("\n"),
+      resolveDir: root,
+    },
+    format: "esm",
+    forbid: ["@noble/curves"],
+  },
   // As shipped for importScripts (packages/sw/build.mjs).
   "sw-iife": { entryPoints: ["packages/sw/src/iife.ts"], format: "iife" },
 };

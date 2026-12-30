@@ -43,8 +43,9 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     (selected gateway, `sub`, `to`) until the create returns (dropped after 10 minutes).
     The SDK saves the record before it scans for codes, and the worker stores the code before
     it looks for the record again, so whichever runs second posts the code.
-11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is out of scope until
-    stage 2 (NIP-9A ingest); `switchGateway` performs the other steps.
+11. **Gateway switch step 5** (fresh `kind:30390` per NIP-9A relay) is done by `switchGateway`
+    where the app hands it `nip9aSwitch` from `@nostr-push/sdk/nip9a`. Without it, `relays.nip9a`
+    goes into the create as the app wrote it and nothing is published.
 
 ## Gateway (`packages/gateway`)
 
@@ -329,3 +330,122 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     while there is no copy, or only one older than a day, is asked once a minute, as long as the
     `503` tells clients to wait, and not every five: nobody can register through it until it
     answers.
+
+## NIP-9A callbacks (`packages/gateway`)
+
+The draft was read again before this was written: PR #2194 still stands at `8034a82`.
+
+45. **What `refetch` allows.** It was consent to fetch an event that a callback left out. An event
+    from a callback counts as not public, because only the relay's own word would say otherwise and
+    NIP-9A has no word for it. Its push therefore carried neither `from` nor `preview`, for every
+    user of every such relay. `refetch: true` now also allows the question whether the public may
+    read the event: one anonymous question by id, at the relay that called. The relay learns nothing
+    new from it, it has just named the event itself, and the question names no user. It does not
+    need `watches_external`, which GUIDE §1.5 asked for before. "Data reaches a gateway in one hop"
+    stays as it was.
+46. **`max_nip9a_relays`.** New in `limits`, 10 by default, advertised only by a gateway that
+    accepts callbacks. More relays than that get `429 limit`, the code for a count in `limits` that
+    is reached: every relay is a registration with an address of its own. This is not what the
+    other arrays of a request answer (`400 too_many`), and the SDK reads `429 limit` on a create as
+    "delete a stale device"; a client that keeps to the advertised limit never sees it.
+    One relay named twice is `400 bad_request`: there is one address for each.
+47. **The address of a callback.** The gateway stores the SHA-256 of the secret, to find it, and a
+    random number of 32 bytes. The secret itself is an HMAC of that number, the subscription's id
+    and the relay under a key derived from `GATEWAY_SECRET_KEY`, so Settings can show it at any time
+    and a copy of the database gives none away. Encrypting a stored secret would have done the same
+    with one more thing that can fail to be read. A new gateway key gives every callback a new
+    address at the next start, as it clears private mutes (36): the old ones answer `404`, the
+    relays delete their registrations, and clients find the new address in Settings. Keeping the
+    old ones would leave addresses valid that the old key and a copy of the database give away.
+    `callbacks` has one entry for each of `relays.nip9a`, under the `url` as the client wrote it; the
+    same relay in another spelling keeps its address.
+48. **Callbacks turned off.** The NIP did not say what becomes of issued callbacks when a gateway
+    stops accepting them. It keeps them and answers `503`; with `404` every relay would delete the
+    registration, and each user would have to sign a new one. `unsupported` then names `nip9a` in
+    every Settings response of a subscription that has some, not only in the answer to the request
+    that asked for them. A gateway that never accepted callbacks answers as before, `404 not_found`
+    for the address as for any unknown path.
+49. **What a `POST` answers.** `200` for a body that is stored, and for one that is dropped for
+    good: another relay in `relay`, a subscription that is `gone`. `400` for what is no NIP-9A body,
+    `413` over 256 KiB, `429` over 60 a minute (after a burst of 120), `503` where storing failed or
+    1 MiB waits for the subscription already (each body counts 1 KiB more than its length). Bodies
+    are worked off in the order they came, for each callback on its own, so that neither a slow
+    relay nor an address that is flooded holds up anybody else's. There is no limit for all
+    subscriptions together: whoever registered with relays that never answer could use it up and
+    keep it so, and every other user's events would get `503`. What all of them can take is bounded
+    by how many there are (`MAX_SUBSCRIPTIONS_TOTAL`), and the lists each may store are larger. A
+    body without its event is stored as its id. One that a fault kept from being judged is tried
+    again each minute, and none is kept for longer than 50 minutes: after a long outage an event is
+    not told late but reported as a `gap`, because it was accepted. What comes for a subscription
+    that is not activated waits in the same way until it is. Dropping it lost events without a word
+    wherever `PUSH_ORIGINS` is not set, between a browser's change of the endpoint and the code that
+    comes back; `503` would have done for new calls, but not for a body accepted just before, and
+    relays may give up an address that answers with errors. An event whose relay the user takes away
+    while it is judged is not told.
+50. **The anonymous question.** One question by id at the relay that called, if the client allowed it
+    with `refetch` or the relay is attached: at most 3 s and never an `AUTH`. Where the event came
+    along, only if the push would say more for it: not about a direct message, a NIP-70 event or
+    something the settings drop. A found event is public; an `EOSE`, or
+    a `CLOSED` other than `rate-limited:` and `error:`, means it is not; anything else is no answer.
+    Then the push goes out without name and text, and a body without its event waits for the next
+    minute instead of being lost. The connection closes 30 s after the last question. A relay that
+    gave no answer is not asked for the same 30 s: at 3 s for each, a relay that is down would
+    delay everything that comes from it. 20 connections are open at once at most. When all are busy
+    there is no answer, and nobody waits.
+    `ALLOW_PRIVATE_RELAYS` does not count for these relays: it is an exception for the operator's
+    own, and whoever registers could otherwise make the gateway knock at its internal network.
+51. **`callback-degraded`.** The last call decides: a call in another relay's name, without an event
+    that could be had, with a wrong id or signature, or with an event that does not name the user
+    sets the state, and the next event in order ends it. It wins over `callback-pending`, because
+    it says more; a relay that calls without ever having fetched the challenge otherwise stays
+    pending, and its events are told all the same. `message` was "the relay's own text"; here it is
+    the gateway's, for the relay does not know.
+52. **Readiness with callbacks.** The NIP computed readiness "over attached relays only" for a
+    subscription without external sources, and also said that a `callback-verified` relay covers a
+    group. It now counts both kinds of relay. A gateway cannot know which groups a registration
+    names, so a verified relay covers all that are enabled; the client narrows it ("Acceptance").
+    Subscriptions with attached relays alone get the answers they always got.
+53. **`gap` with callbacks.** Set for each subscription that relays call after more than an hour in
+    which the gateway took no calls, down or turned off; and for a `gone` one with each call it
+    misses, from the first after its last push, so that a client that revives it knows. A
+    subscription has one `gap`, not one for each relay (17 holds here too).
+54. **A gateway without an attached relay.** The NIP asks for at least one source, and callbacks are
+    one: `ATTACHED_RELAYS` may be empty with `ACCEPT_NIP9A=1`. Such a gateway may offer `dm` without
+    a read policy, because the relay that calls has decided who may read. `/healthz` then says
+    whether the database takes what relays bring.
+
+## NIP-9A in the browser SDK (`packages/sdk`)
+
+The draft was read once more before this was written: PR #2194 still stands at `8034a82`.
+
+55. **Which relays.** Those the app approved for reading, or the user's NIP-65 read relays, without
+    the gateway's attached ones, if their NIP-11 names `"9a"`. The list is looked up once a day. A
+    document that cannot be read says neither yes nor no: a relay that is registered stays so, a new
+    one waits. Before each sending the document is read again and has to say `"9a"` then: a relay
+    that has given up NIP-9A keeps the event like any other and shows it to everybody.
+56. **Reading back.** GUIDE §5 asked the SDK to read the event back from the relay. A relay that
+    keeps to NIP-9A shows it to its author only, and the SDK never signs in at a relay, so finding
+    nothing proves nothing. The app may pass a hook that reads as the user; without one, `OK true`
+    and the fetched challenge count, which is what the NIP's "Acceptance" asks for.
+57. **How many signatures.** One for each relay, and two for the gateway when it has to give out an
+    address: reading the settings and changing them are NIP-98 requests of their own. The SDK names
+    the sum before the first and does not go beyond it: a `409 generation` ends the attempt instead
+    of reading again, and a request refused with `401` is not signed once more. A filter names the
+    kinds of the enabled categories and no others, as the NIP's table of who sees what says, so
+    each change of them costs one signature for each relay.
+    Reply and mention share their kinds except for one. Until the relay took the new revision, a
+    group that gained a kind counts as pending there; one that lost a kind stays covered, because
+    the gateway applies the stored preferences to all that comes.
+58. **`429 limit` in the SDK.** Point 46 stands. The SDK sends no more relays than
+    `max_nip9a_relays` says (10 where a gateway that accepts callbacks names no number), so that a
+    create that answers `429 limit` still means too many devices.
+59. **An address that changed.** The gateway does not announce it (47). A relay that had fetched the
+    challenge and is `callback-pending` again, or is missing in the diagnostics, tells it. The SDK
+    then asks for a tap and uses a fresh `d`, because a `d` never goes with another callback.
+    A gateway that has callbacks turned off (48) leaves these relays out of the diagnostics too, and
+    a page that stayed open does not know of it. So a missing relay counts only after the metadata
+    was read again and still says `accepts_nip9a`; otherwise users would sign new registrations for
+    addresses that never changed, and the relays would call twice for each event.
+60. **What a relay says.** `OK false` comes with a text, and the likely one quotes the address that
+    did not answer. The text is shown unless it holds eight characters in a row of the secret. What
+    the app's own `publish` throws is not passed on at all: libraries put the event into it.

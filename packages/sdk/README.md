@@ -300,6 +300,97 @@ never stores them: only a salted digest is persisted, the list is kept in memory
   Upkeep never does (it does not use the signer).
 
 
+### Relays that call the push server (`@nostr-push/sdk/nip9a`)
+
+A relay with NIP-9A calls the push server itself when an event for the user arrives, so
+notifications also come from relays the push server does not read. The user signs one
+registration (`kind:30390`) for each such relay. NIP-9A is a draft (read at `8034a82`) and few
+relays have it: **0 relays is the normal answer today**.
+
+It is an entry of its own, `/manager/core` with one more option. The other entries know nothing
+of it, and without `nip9a: true` this one sends the same requests as they do:
+
+```ts
+// file: push-nip9a.ts
+import { createNostrPush, type Nip9aHooks } from "@nostr-push/sdk/nip9a";
+import { verifyEvent } from "nostr-tools/pure";
+
+/** Sends the event to this one relay and waits for its OK. */
+const publish: Nip9aHooks["publish"] = (relay, event, { signal }) =>
+  new Promise((resolve, reject) => {
+    const ws = new WebSocket(relay);
+    signal.addEventListener("abort", () => ws.close());
+    ws.onopen = () => ws.send(JSON.stringify(["EVENT", event]));
+    ws.onerror = () => reject(new Error("no connection"));
+    ws.onmessage = ({ data }) => {
+      const [type, id, ok, message] = JSON.parse(String(data));
+      if (type === "OK" && id === event.id) {
+        resolve({ ok, message });
+        ws.close();
+      }
+    };
+  });
+
+export const push = createNostrPush({
+  gateway: "https://push.example.com",
+  verifier: verifyEvent,
+  nip9a: true,
+  publish,
+  // Your own dialog; only `true` goes on.
+  confirmSignatures: ({ signatures, relays }) =>
+    confirm(`Your signer will ask ${signatures} times, for: ${relays.join(", ")}`),
+});
+
+/** The button; shown for `off` and `incomplete`, or whenever `signatures` is not 0. */
+export const connect = () => push.connectRelays();
+
+push.subscribe(({ nip9a }) => {
+  if (nip9a) {
+    console.log(nip9a.statement.en, nip9a.relays);
+  }
+});
+```
+
+- **Which relays.** The relays taps are fetched from (`relays`, or the account's NIP-65 read
+  relays) whose NIP-11 document says `"9a"`, without those the push server reads itself, up to its
+  limit. They are asked once a day after `start()`, and only while push is on and the push server
+  takes calls. Nothing is guessed: no `"9a"`, no registration.
+- **`state.nip9a`** (`null` while push is off): `status` with a ready `statement`
+  (`{ id, en }`; use your own words by `id`), `signatures` (what `connectRelays()` would ask for
+  now), `busy`, and for each relay what it `covers` (`public`, `dm`), what is `pending`, and a
+  `problem` with the relay's own `message` (render it as text).
+
+  | `status` | Meaning |
+  | --- | --- |
+  | `unknown` | not looked yet; after an upgrade from the low-level API until `refresh()` or an edit has read the settings |
+  | `notOffered` | this push server takes no calls |
+  | `noRelays` | none of the user's relays can call: no error, notifications arrive as before |
+  | `off` | some can; offer the button |
+  | `incomplete` | connected, but a relay is missing or does not cover something enabled |
+  | `on` | every relay covers everything enabled |
+
+- **`connectRelays()`**, from a tap, after the app showed `NIP9A_STATEMENTS`. One signature for each
+  relay and two for the push server, never more than `confirmSignatures` was told. A signer that
+  refuses or does not answer ends the asking: what was done stays, the rest is `missing`, and the
+  next `connectRelays()` signs only that. An event a relay did not take goes out again without a
+  new signature. `cancelled`: the user did not agree, nothing was sent.
+- **Changed categories.** After `setCategories`, `setDm`, `enable` or `repair` changed what is
+  enabled, `confirmSignatures` is asked again (`reason: "categories"`), once for each relay; the
+  edit itself does not wait. Until the relay took the new registration, or if the user says no, a
+  new group is `pending` there.
+- **In the background** nothing is signed: about once a week the same event goes out again
+  (`publish` with `interactive: false`), and the push server is asked whether the relays' addresses
+  hold. A relay whose address is gone (`problem: "address"`) needs a tap.
+- **The end.** `disable()` or `disconnectRelays()` publishes nothing. The push server answers the
+  relay's next call with `404` and the relay forgets the registration.
+- **The event is a secret.** Whoever knows the address in it can call in the relay's name. Send it to
+  that relay alone, and keep it out of logs and shared event caches. The SDK keeps the address out
+  of its state, outcomes, `log` lines and messages between tabs; a relay's message that quotes it
+  becomes `null`, and what `publish` throws is dropped.
+- **`readBack(relay, filter)`** is optional. A relay with NIP-9A shows the event to its author only.
+  An app that signs in at relays (NIP-42) can read it for the SDK, `null` meaning that it is not
+  there; without the hook the relay's `OK` counts.
+
 ### Storage, tabs and the Service Worker
 
 - One value in the `RecordStore` shared with the Service Worker (default
@@ -383,8 +474,8 @@ push.onNotificationClick((click) => {
 none>`, e.g. `tap warm event notFound`). Lines carry codes only: no ids, accounts, relays,
 tokens, endpoints or content.
 
-Not yet: NIP-9A `kind:30390` publishing, private word and thread mutes, Web Component / drop-in script,
-NIP-42 AUTH for fetching, switching the gateway while registrations exist (disable first).
+Not yet: private word and thread mutes, Web Component / drop-in script, NIP-42 AUTH for fetching,
+switching the gateway while registrations exist (disable first).
 
 ## Recipes
 
@@ -1167,6 +1258,10 @@ for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) t
   with a key of the test, e.g. nostr-tools' `nip44.decrypt` with a key generated in the test,
   and `privateMutes(subId)` returns the pubkeys it holds), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
   `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
+  `createTestNip9aPush()` (`createTestPush` with `nip9a: true`: `asks` holds what the user was asked,
+  `agree = false` says no; a relay with `nip11: { supported_nips: ["9a"] }` checks the address
+  and takes the registration, `onPublish` answers something else, `relays.call(url, event)` lets it
+  call; `gateway.called`, `renewCallbacks()` and `degradeCallback(url)` are the gateway's side),
   `fakePushManager()`, `fakeNotification(permission)`, `fakeServiceWorker()` (`postClick`,
   `postEndpointChanged`, `postSync`), `fakeLocks()`, `fakeBroadcastChannel()`, `FakeClock`.
 - **`recordStoreContract(makeStore, { otherConnection })`**: records and values, atomic
@@ -1308,7 +1403,11 @@ copy of the curve code. The SDK still recomputes the id and does every other che
 - `switchGateway`: uncoordinated switch per GUIDE §5 (metadata/version, access probe and
   losses confirmed before the endpoint is released, new endpoint, creates with the client's
   own settings and lists, retire + best-effort bearer DELETE at the old gateway;
-  `retryRetiredDeletes` on later starts). NIP-9A republishing (step 5) arrives with stage 2.
+  `retryRetiredDeletes` on later starts). With `nip9a: nip9aSwitch({ publish, confirmSignatures,
+  verifier })` from `@nostr-push/sdk/nip9a` the
+  [relays that called](#relays-that-call-the-push-server-nostr-pushsdknip9a) the old gateway go
+  along: the signatures are asked for after the losses and before the endpoint is released, each
+  relay gets a fresh address after the create, and `result.nip9a` names those that are missing.
 
 ### Helpers for code built on the client
 

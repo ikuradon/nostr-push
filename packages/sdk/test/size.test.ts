@@ -36,6 +36,7 @@ describe("@nostr-push/sdk/testing stays out of the other entries", () => {
     [".", "../src/index.ts"],
     ["./manager", "../src/manager/index.ts"],
     ["./manager/core", "../src/manager/core-index.ts"],
+    ["./nip9a", "../src/nip9a/index.ts"],
   ])("%s reaches no testing module", async (_name, entry) => {
     const { reached, bundled } = await modulesOf(entry);
     expect(reached.length).toBeGreaterThan(5);
@@ -46,6 +47,17 @@ describe("@nostr-push/sdk/testing stays out of the other entries", () => {
     const { reached } = await modulesOf("../src/testing/index.ts");
     expect(reached.filter(testingKit).length).toBeGreaterThan(5);
     expect(reached.filter((i) => /vitest|node:test|@vitest|jest|mocha/.test(i))).toEqual([]);
+  });
+});
+
+describe("the entries of apps that do not ask for NIP-9A", () => {
+  it.each([
+    ["./manager", "../src/manager/index.ts"],
+    ["./manager/core", "../src/manager/core-index.ts"],
+    [".", "../src/index.ts"],
+  ])("%s carries none of it", async (_name, entry) => {
+    const { reached } = await modulesOf(entry);
+    expect(reached.filter((i) => i.includes("src/nip9a/"))).toEqual([]);
   });
 });
 

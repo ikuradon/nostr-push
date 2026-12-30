@@ -26,6 +26,11 @@
       "types": "./dist/adapters/ndk.d.ts",
       "default": "./dist/adapters/ndk.js"
     },
+    "./nip9a": {
+      "@nostr-push/source": "./src/nip9a/index.ts",
+      "types": "./dist/nip9a/index.d.ts",
+      "default": "./dist/nip9a/index.js"
+    },
     "./nostr-login": {
       "@nostr-push/source": "./src/adapters/nostr-login.ts",
       "types": "./dist/adapters/nostr-login.d.ts",

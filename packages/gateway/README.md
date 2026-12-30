@@ -1,8 +1,9 @@
 # @nostr-push/gateway
 
-Reference [NIP-WP](../../spec/NIP-WP.md) push gateway, pilot stage 1: **relay-attached mode**
-(`watches_external: false`, `accepts_nip9a: false`). It implements the operation table of the
-NIP and follows [GUIDE §1–2](../../spec/GUIDE.md).
+Reference [NIP-WP](../../spec/NIP-WP.md) push gateway in **relay-attached mode**
+(`watches_external: false`), which can also let other relays call it, or live on such calls alone
+(`ACCEPT_NIP9A`, see **NIP-9A callbacks**). It implements the operation table of the NIP and follows
+[GUIDE §1–2](../../spec/GUIDE.md).
 
 ```sh
 cp .env.example .env   # fill in keys; never commit them
@@ -22,7 +23,7 @@ node --env-file=.env packages/gateway/dist/main.js
   storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
-  Schema 5 keeps the storm counters by class. An older gateway does not work on an upgraded
+  Schema 5 keeps the storm counters by class, schema 6 adds the NIP-9A callbacks. An older gateway does not work on an upgraded
   file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
@@ -70,7 +71,8 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Leases**: one expiring push 36 h before expiry, deletion at expiry, seen-id pruning.
 - **Operations**: `GET /healthz` is `503` unless every attached relay is subscribed, caught
   up and recently probed (stale or refused connections fail it; a privileged connection that
-  is not opened is not part of it, and its `privileged` field says which); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
+  is not opened is not part of it, and its `privileged` field says which; without an attached relay
+  see **NIP-9A callbacks**); `GET /metrics` (Prometheus) reports relay last-event age, subscribed/caught-up, pending
   REQs, open wire REQs, REQs waiting for room, queued anonymous lookups, truncated REQs,
   newer lists read (`nostr_push_lists_read_total`), cursor lag (oldest active checkpoint), probe age, probe timeouts, queue depth, HTTP
   requests by route, method and status, and counters. Rate limits
@@ -89,7 +91,8 @@ node --env-file=.env packages/gateway/dist/main.js
 off with `deny` (the default), because a gateway whose read policy denies everything
 could never deliver a DM; `0` turns DM off with any policy (for example while the relay's read
 grant is not set up yet); `1` needs `MAY_READ=p-tag` or `command:<path>` (an empty command is
-a configuration error). With DM off:
+a configuration error), or a gateway without attached relays, where the relay that calls has decided
+who may read. With DM off:
 
 - the metadata's `preferences.categories` has no `dm`, so a create or PATCH that asks for it
   gets `400 preference` (the NIP's rule for a category that is not advertised), and the default
@@ -110,6 +113,87 @@ a configuration error). With DM off:
   message `dm notifications are not offered by this gateway` unless the relay already reported
   one. A PATCH must drop `dm`; the SDK's
   manager does that on the next edit.
+
+## NIP-9A callbacks
+
+[NIP-9A](https://github.com/nostr-protocol/nips/pull/2194) turns the direction round: a relay
+calls the gateway when something for a user comes in. The gateway needs no connection to that
+relay, and gets protected events too, because the relay itself decides whom it tells what.
+
+`ACCEPT_NIP9A=1` turns it on. It is off by default, and a gateway that leaves it off stays exactly
+as it is. Turned on:
+
+- **The gateway takes events of other relays for its registered users**, also one that so far
+  only read its attached relay. Which relays, each user decides: their client names them
+  (`relays.nip9a`) and registers the gateway there with an event the user signs. Nothing comes for
+  users whose client does not ask, and no relay but those named is let in.
+- The metadata says `accepts_nip9a: true` and `limits.max_nip9a_relays` (`MAX_NIP9A_RELAYS`, 10 by
+  default, for each subscription; more get `429 limit`).
+- Each subscription gets one secret address for each such relay, `<api>/9a/<secret>`, shown in
+  `callbacks` of its Settings. Whoever knows it can post in the relay's name. The database holds a
+  hash and a random number; the secret is made from the latter with `GATEWAY_SECRET_KEY`, so a
+  copy of the database gives none away. **A reverse proxy in front of the gateway writes the path
+  into its access log: cut it before `/9a/` there**, or leave these requests out. The gateway
+  itself logs no paths, and its metrics know only `/v1/9a/:secret`.
+- A relay asks once for proof that the address wants its calls (`GET ?challenge=`). The user's
+  diagnostics show `callback-pending` until then and `callback-verified` afterwards. A relay that
+  never asks stays pending, and its events ring all the same. Calls and
+  challenges to a known address do not count toward `RATE_LIMIT_PER_MINUTE`, because a relay calls
+  for all its users from one address on the network; those to unknown ones do.
+- An address answers `404` once the user has removed the relay, or the subscription is deleted or
+  expired, and the relay deletes the registration. The relay added again gets a new address.
+- **What a relay posts** (`src/inbox.ts`) gets its `200` once the body is stored, and is worked off
+  after that, for each address in the order it came. What a restart finds stored is worked off first,
+  and an event rings once for each registration, however often and from wherever it comes. It is
+  checked as strictly as one the gateway reads itself: id, signature, a `p` tag for the user, then
+  their settings and mutes. One that comes more than an hour after it was written is dropped, but
+  for closed messages, whose dates are blurred on purpose.
+- **Names and text** (`src/relay/asker.ts`). The relay has not said whether the public may read the
+  event. If the user's client allowed it (`refetch: true` for that relay), the gateway asks the relay
+  for that one id as anybody could: found means public, and the push names the sender and shows the
+  text; if not, or after 3 seconds, it goes out without. So comes an event the relay left out of its
+  call. The connection closes 30 seconds after the last question, 20 are open at once at most, and
+  the gateway never signs in there. It goes to public `wss:` addresses only, whatever
+  `ALLOW_PRIVATE_RELAYS` says, because users name these relays. A relay that gave no answer is left
+  alone for 30 seconds; pushes from it carry no names meanwhile. An attached relay that calls is
+  asked without that consent, on the connection there is.
+- **When a relay's calls are wrong** the user's diagnostics show `callback-degraded` and say why: the
+  relay goes by another name than the registered one, leaves events out that cannot be had, or sends
+  what does not verify or is not for the user. The next event that is in order ends it.
+- The bodies are events, private ones among them, and stand in the database until they are worked
+  off: normally for less than a second. One that lies there for 50 minutes is dropped, at the next
+  start if the gateway was stopped meanwhile, and the user's diagnostics show a `gap`. A backup
+  holds those that wait at that moment.
+- After more than an hour in which the gateway took no calls, stopped or with the switch off, each
+  registration with such relays shows that time as a `gap`: what relays send again by then is too
+  late to be told.
+- Limits: 256 KiB for a body (`413`); 60 a minute for each address, 120 at once (`429` with
+  `Retry-After`); 1 MiB waiting for each subscription, after which, or when the disk is full, its
+  relays get `503` and come again. Nobody can use up the room of others. What all may take together
+  follows from the number of subscriptions, which `MAX_SUBSCRIPTIONS_TOTAL` caps.
+- Where `PUSH_ORIGINS` is not set, a browser's new push address has to be confirmed first
+  (`pending_activation`). What relays bring until then waits and rings afterwards.
+- **Metrics**: `nostr_push_callback_bodies_received_total` counts what came,
+  `nostr_push_callback_bodies_stored_total` what was taken in, and
+  `nostr_push_callback_bodies_waiting` what is stored and not worked off yet: more than a handful
+  for minutes means a fault, which the log names, a relay that leaves its events out and does not
+  answer, or a subscription that is not activated. `nostr_push_callback_bodies_dropped_total` counts
+  by `reason` what was dropped before settings and mutes were looked at: `other_relay` (the body
+  names another relay), `inactive` (the subscription is `gone`), `no_event`, `invalid` (id or
+  signature wrong), `not_addressed` (no `p` tag for the user), `too_old` (it waited for 50 minutes).
+  None names a relay or a person.
+
+**Without an attached relay.** With the switch on, `ATTACHED_RELAYS` may be empty: the gateway then
+opens no connection to a relay but for the questions above. Direct messages need
+`DM_NOTIFICATIONS=1` there; with an attached relay they need its read policy, also those that other
+relays call with. `/healthz` answers `200` as long as the database takes what relays
+bring; whether one calls at all it cannot know. A gateway with an attached relay keeps its
+`/healthz` as it is, whatever happens to the calls.
+
+**Turned off again** (`ACCEPT_NIP9A=0`), the gateway keeps the addresses and answers `503`, so that
+relays keep the registrations; Settings name `nip9a` in `unsupported`. Turned on, all of them work
+as before. **A new `GATEWAY_SECRET_KEY`** gives every callback a new address: the old ones answer
+`404`, and pushes from those relays come back when the user's client has registered the new ones.
 
 ## REQ batching
 
@@ -219,7 +303,7 @@ available in CI.
   | Address | For whom | What it says |
   | --- | --- | --- |
   | `/.well-known/nostr-push.json` | everybody: clients read it first, and so can a monitor outside | `200` with the public description: name, certificate, proxy and process work. It stays `200` when a relay is away |
-  | `/healthz` | the machine itself: the image's health check, an orchestrator, a monitor in the same network | `200`, or `503` while posts from an attached relay do not arrive. Restarting the gateway does not bring a relay back |
+  | `/healthz` | the machine itself: the image's health check, an orchestrator, a monitor in the same network | `200`, or `503` while posts from an attached relay do not arrive (without one: while the database cannot be written). Restarting the gateway does not bring a relay back |
   | `/metrics` | a Prometheus in the same network, with `METRICS_TOKEN` if anybody else reaches the port | counters and gauges. On a small gateway they show when somebody got a notification |
 
   `HEAD` works where `GET` does. To see from outside whether posts arrive, register a device of
@@ -283,9 +367,9 @@ available in CI.
   to the restored database, and in the image make the restored file writable by its `node`
   user (uid 1000).
 
-## Not in stage 1
+## Not yet
 
-NIP-9A callbacks, external relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
+External relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

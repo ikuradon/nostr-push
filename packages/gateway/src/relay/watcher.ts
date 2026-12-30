@@ -861,7 +861,8 @@ export class RelayWatcher {
 
   /**
    * Where the relay refuses any question because there are too many, the one for lists gives its
-   * place back: posts come first. For a day, or every new socket would begin with a refusal.
+   * place back: posts come first. For a day, or every new socket would begin with a refusal;
+   * then the first probe asks again.
    */
   #checkRoomForLists(conn: Role, message: string): void {
     if (conn !== "anon" || !isSubscriptionLimitMessage(message)) {
@@ -1868,6 +1869,10 @@ export class RelayWatcher {
       // Safety net: place what still waits for room.
       if (this.#flushTimers[c] === undefined && this.#needsFlush(c)) {
         this.#flush(c);
+      }
+      if (c === "anon" && this.#noListsUntil > 0 && now >= this.#noListsUntil) {
+        this.#noListsUntil = 0;
+        this.#lists.ask();
       }
       if (pending.some((p) => p.gen === conn.generation)) {
         continue;

@@ -156,8 +156,8 @@ rx-nostr (GUIDE §1.13):
   after a start the lists as they are, for a quarter of the result cap of users at once, then one
   that stays open for changes; it is sent again when a user comes or goes and after a reconnect. A
   refusal waits 15 s, doubling to an hour, and touches neither health nor diagnostics. A relay that
-  refuses any question for their number gets no question for lists for a day: set `RELAY_LIMITS`
-  where a relay does not declare its limit.
+  refuses any question for their number gets no question for lists for a day, then one again: set
+  `RELAY_LIMITS` where a relay does not declare its limit.
 - Logs about planning carry the relay URL and counts only.
 
 ## Attached relay (read grant)

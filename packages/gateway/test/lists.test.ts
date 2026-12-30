@@ -3,9 +3,10 @@ import { finalizeEvent, unixNow } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConfigInput } from "../src/config.ts";
+import type { GatewayOptions } from "../src/gateway.ts";
 import { ListReader } from "../src/relay/lists.ts";
 import { BUILTIN_LIMITS } from "../src/relay/planner.ts";
-import { createHarness, type Harness, note, sleep, waitFor } from "./support/harness.ts";
+import { createHarness, type Harness, isWireOf, note, sleep, waitFor } from "./support/harness.ts";
 
 const { alice, bob, carol } = TEST_SECRET_KEYS;
 const A = TEST_PUBKEYS.alice;
@@ -54,8 +55,8 @@ const rings = async (name: string, subId: string, sk: Uint8Array): Promise<boole
 };
 const held = (subId: string, kind: number) => h.gateway.store.getList(subId, kind)?.id;
 
-const start = async (over: ConfigInput = {}) => {
-  await h.start(over);
+const start = async (over: ConfigInput = {}, opts: GatewayOptions = {}) => {
+  await h.start(over, opts);
 };
 
 describe("lists read on the attached relay", () => {
@@ -235,6 +236,26 @@ describe("lists read on the attached relay", () => {
       await h.ready();
     },
   );
+
+  it("a relay that had no room is asked again a day later, on the same connection", async () => {
+    let clock = unixNow();
+    await start({}, { now: () => clock });
+    const sub = await h.subscribe(alice, await h.push.device("phone"), follows);
+    await h.ready();
+    await listening(A);
+    h.relay.closeSubsWhere((id) => isWireOf(id, "anon"), "error: too many concurrent REQs");
+    await waitFor(() => open().length === 0);
+    clock += 86_000;
+    await sleep(1500);
+    expect(open()).toEqual([]);
+
+    clock += 400;
+    await listening(A);
+    const now = list(3, [["p", B]]);
+    h.relay.publish(now);
+    await waitFor(() => held(sub.id, 3) === now.id);
+    expect(h.relay.connections).toBe(2);
+  });
 });
 
 describe("more people than fit into one question", () => {

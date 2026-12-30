@@ -14,8 +14,11 @@ const REFUSALS = 10;
 /** Attempts at an address that never answered like a relay, before it is left alone for a day. */
 const ATTEMPTS = 3;
 const SILENCE = 3 * DAY;
-/** So long a connection has to hold until its loss counts as the first one. */
-const GOOD = 60;
+/**
+ * So long a connection with an answer has to hold until its loss counts as the first one. Some relays
+ * and proxies end each after a minute.
+ */
+const GOOD = 30;
 /** Between two looks whether there is a connection to spare for a host. */
 const LOOK_AGAIN = 60;
 
@@ -50,7 +53,8 @@ export class Patience {
   #refused = { until: 0, wait: 0 };
   /** Connections in a row that failed or did not hold. */
   #misses = 0;
-  #openedAt = 0;
+  /** When the connection there is came about. */
+  #openedAt: number | undefined;
   #answeredAt: number | undefined;
   #silentSince: number | undefined;
 
@@ -113,15 +117,16 @@ export class Patience {
 
   /** No connection came about, or it was lost. */
   missed(): void {
+    const opened = this.#openedAt;
+    this.#openedAt = undefined;
     if (this.waits) {
       // We hung up, or it did after it refused.
       return;
     }
     const now = this.#now();
-    if (this.#answeredAt !== undefined && this.#answeredAt - this.#openedAt >= GOOD) {
+    if (opened !== undefined && (this.#answeredAt ?? 0) >= opened && now - opened >= GOOD) {
       this.#misses = 0;
     }
-    this.#openedAt = now;
     this.#misses++;
     this.#silentSince ??= now;
     if (!this.known) {

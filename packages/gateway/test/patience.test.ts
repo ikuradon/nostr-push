@@ -73,23 +73,29 @@ it("a relay that is away: after a second, doubling to an hour, once a day after 
   expect(new Set(all.slice(daily))).toEqual(new Set([DAY]));
 });
 
-it("a connection that holds for a minute begins anew, one that is dropped at once does not", () => {
-  let now = 0;
+it("a connection that holds for a while begins anew, one that is dropped at once does not", () => {
+  let now = 1000;
   const p = new Patience(
     true,
     () => now,
     () => 0,
   );
-  const lasting = (seconds: number) => {
+  const lasting = (seconds: number, answers = true) => {
     p.opened();
+    if (answers) {
+      p.answered();
+    }
     now += seconds;
-    p.answered();
     p.missed();
     const wait = p.until - now;
     now = p.until;
     return wait;
   };
   expect([lasting(5), lasting(5), lasting(5), lasting(60), lasting(5)]).toEqual([1, 2, 4, 1, 2]);
+  // A relay that ends every connection after a minute.
+  expect([lasting(60), lasting(60), lasting(60)]).toEqual([1, 1, 1]);
+  // One that takes connections and says nothing.
+  expect([lasting(60, false), lasting(60, false)]).toEqual([2, 4]);
 });
 
 it("an address that never answers like a relay is tried three times, then once a day", () => {

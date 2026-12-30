@@ -230,6 +230,45 @@ describe("coming back", () => {
     expect(told(anna)).toEqual([missed.id]);
   });
 
+  it.each(["outside", "attached"])(
+    "what is older than the registration is no gap after a lost connection (%s relay)",
+    async (where) => {
+      const r = where === "outside" ? await relay() : h.relay;
+      const minutes = 60;
+      await h.start(where === "outside" ? on() : { privilegedPublicKinds: [] });
+      const anna = await person([r], where === "outside" ? {} : { relays: { attached: true } });
+      r.store(mention(anna, "before", unixNow() - 20 * minutes));
+      await covered(anna, r);
+      const before = r.connections;
+      r.dropConnections();
+      await waitFor(() => r.connections > before);
+      await covered(anna, r);
+      await sleep(300);
+      expect(await diagnostics(anna)).toMatchObject({ readiness: { public: "ok" }, gap: null });
+      expect(told(anna)).toEqual([]);
+    },
+  );
+
+  it("what is older than a source does not ring, at first or after a lost connection", async () => {
+    const r = await relay();
+    await h.start(on());
+    const anna = await person([r], { relays: { attached: true } });
+    // As if registered 50 minutes ago.
+    h.gateway.store.db.prepare("UPDATE subscriptions SET created_at = created_at - 3000").run();
+    r.store(mention(anna, "before the source", unixNow() - 100));
+    const relays = { nip65_read: true };
+    await h.nip98(anna.sk, "PATCH", `/subscriptions/${anna.id}`, { generation: 2, relays });
+    await covered(anna, r);
+    r.dropConnections();
+    await waitFor(() => r.connections === 2);
+    await covered(anna, r);
+    const fresh = mention(anna, "after it");
+    r.publish(fresh);
+    await waitFor(() => told(anna).includes(fresh.id));
+    expect(told(anna)).toEqual([fresh.id]);
+    expect((await diagnostics(anna)).gap).toBeNull();
+  });
+
   it("20 relays at once after a start, the operator's first, then the one most people want", async () => {
     const many = await Promise.all(Array.from({ length: 24 }, relay));
     const [common, popular] = [await relay(), await relay()];
@@ -460,10 +499,14 @@ describe("the gateway itself", () => {
     await h.start(on());
     const anna = await person([own]);
     await covered(anna, own);
-    await h.restart({});
+    let later = 0;
+    await h.restart({}, { now: () => unixNow() + later });
     const { body } = await h.nip98(anna.sk, "GET", `/subscriptions/${anna.id}`);
     expect(body).toMatchObject({ relays: { nip65_read: true }, unsupported: ["nip65_read"] });
     await sleep(300);
     expect(own.connections).toBe(1);
+    // Days later: what nobody reads any more is not behind.
+    later = 86400;
+    await waitFor(() => /^nostr_push_cursor_lag_seconds \d$/m.test(h.gateway.metricsText()));
   });
 });

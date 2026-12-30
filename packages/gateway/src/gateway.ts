@@ -645,8 +645,8 @@ export class Gateway {
       if (
         !active.has(c.sub_id) ||
         (c.grp === "dm" && !this.config.dm) ||
-        // An outside relay may stay away for good.
-        (this.config.watchExternal && !this.config.attachedRelays.includes(c.relay))
+        // An outside relay may stay away for good, and one that is not read any more stands still.
+        !this.config.attachedRelays.includes(c.relay)
       ) {
         continue;
       }

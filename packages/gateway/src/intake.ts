@@ -239,13 +239,13 @@ export class Intake {
     const T =
       ctx.phase === "catchup" && ctx.checkpoint !== undefined ? ctx.checkpoint : ctx.receivedAt;
     const isWrap = event.kind === KIND.sealedGiftWrap;
-    const stale = isWrap
-      ? event.created_at < T - TWO_DAYS - M
-      : event.created_at < T - M || event.created_at < sub.created_at;
+    // Nobody was promised what is older than the registration, so to drop it is no `gap`.
+    const before = !isWrap && event.created_at < sub.created_at;
+    const stale = before || event.created_at < T - M - (isWrap ? TWO_DAYS : 0);
     if (stale || event.created_at > ctx.receivedAt + M) {
       store.tx(() => {
         store.markSeen(sub.id, event.id, ctx.receivedAt);
-        if (ctx.phase === "catchup") {
+        if (ctx.phase === "catchup" && !before) {
           // Drops after a disconnection are reported as a gap.
           store.setGap(sub.id, Math.min(event.created_at, T - M), ctx.receivedAt);
         }

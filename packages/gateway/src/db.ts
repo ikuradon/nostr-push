@@ -121,7 +121,7 @@ export interface CheckpointRow {
  * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
  *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
  * - `anon-b`: since when the registration wants this outside relay (GUIDE §1.14); fixed. The first
- *   anonymous REQ there catches up from here.
+ *   anonymous REQ there catches up from here, and none goes further back.
  */
 export type ConnRole = "anon" | "anon-b" | "priv" | "priv-u" | "priv-b";
 

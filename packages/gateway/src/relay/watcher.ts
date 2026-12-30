@@ -1376,6 +1376,13 @@ export class RelayWatcher {
     } else {
       phase = "catchup";
       since = group === "dm" ? cp - TWO_DAYS - M : cp - M;
+      if (this.#outside && group === "public") {
+        // What is older than the wish to have this relay read is not to ring, now as at first.
+        since = Math.max(
+          since,
+          store.getCheckpoint(sub.id, this.url, group, "anon-b") ?? sub.created_at,
+        );
+      }
     }
     if (phase === "catchup") {
       const floor = now - R + M;

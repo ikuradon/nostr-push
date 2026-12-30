@@ -9,7 +9,7 @@ import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, loadConfig } from "../src/config.ts";
-import { blockedRelays } from "../src/relay/blocked.ts";
+import { blockedRelays, isBlocked } from "../src/relay/blocked.ts";
 import { watchedRelays } from "../src/relay/sources.ts";
 import { note } from "./support/harness.ts";
 
@@ -213,4 +213,33 @@ describe("the operator's settings", async () => {
     expect(outside({ MAX_READ_RELAYS: "0" })).toThrow("MAX_READ_RELAYS");
     expect(outside({ EXTERNAL_DM: "1", DM_NOTIFICATIONS: "0" })).toThrow("contradicts");
   });
+});
+
+it("a relay that its operator had left out is not read under another spelling", () => {
+  const blocked = blockedRelays([
+    "wss://relay.example.com/team",
+    "wss://query.example.com/?room=1",
+    "host.example.com",
+  ]);
+  for (const url of [
+    "wss://relay.example.com/team",
+    "wss://relay.example.com/team/",
+    "wss://relay.example.com//team",
+    "wss://relay.example.com/team?x=1",
+    "wss://relay.example.com/%74eam",
+    "wss://relay.example.com./team",
+    "wss://query.example.com/?room=1",
+    "wss://below.host.example.com/any",
+  ]) {
+    expect(isBlocked(url, blocked), url).toBe(true);
+  }
+  for (const url of [
+    "wss://relay.example.com/",
+    "wss://relay.example.com/teams",
+    "wss://relay.example.com/team/two",
+    "wss://relay.example.com/%",
+    "wss://query.example.com/?room=2",
+  ]) {
+    expect(isBlocked(url, blocked), url).toBe(false);
+  }
 });

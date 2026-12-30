@@ -30,6 +30,8 @@ export interface ListRoundsDeps {
   now: () => number;
   /** `created_at` of the oldest copy held of a person's list; `undefined` if one is missing. */
   held: (pubkey: string, kind: number) => number | undefined;
+  /** How much longer the relay may take, because it is still bringing something else (ms). */
+  answering: () => number;
   req: (id: string, filters: Record<string, unknown>[]) => boolean;
   close: (id: string) => void;
   /** An event of one of the kinds asked for this person; not verified. Whether it holds. */
@@ -115,7 +117,16 @@ export class ListRounds implements ListQuestions {
       return;
     }
     this.#open = { id, lists: question.filters.flatMap((f) => f.entries) };
-    this.#wait(this.#d.timeoutSeconds, () => this.#failed());
+    this.#wait(this.#d.timeoutSeconds, () => this.#overdue());
+  }
+
+  #overdue(): void {
+    const more = this.#d.answering();
+    if (more > 0) {
+      this.#wait(more / 1000, () => this.#overdue());
+    } else {
+      this.#failed();
+    }
   }
 
   pause(): void {

@@ -63,7 +63,7 @@ import { type ListQuestions, ListReader, neededLists } from "./lists.ts";
 import { type Answer, Lookups } from "./lookups.ts";
 import { fetchRelayInfo, type RelayInfo, RelayInfoRefused } from "./nip11.ts";
 import { count, further, isCut, MAX_PAGES, newTally, PAGE_BYTES, type Tally } from "./pages.ts";
-import { isRefusal, type Patience } from "./patience.ts";
+import { isRefusal, Patience } from "./patience.ts";
 import {
   budget,
   type EffectiveLimits,
@@ -230,6 +230,8 @@ interface Paging {
   asked: number;
   until: (number | undefined)[];
   tally: Tally;
+  /** Asking on leads no further, and what is left is to be split or told as a `gap`. */
+  spent: boolean;
   timer: NodeJS.Timeout | undefined;
 }
 
@@ -261,7 +263,8 @@ interface Planned {
 }
 
 interface Probe {
-  id: string;
+  /** `undefined`: no question but a ping, which the relay's program or a proxy answers. */
+  id: string | undefined;
   conn: Role;
   gen: number;
   sentAt: number;
@@ -343,6 +346,8 @@ export class RelayWatcher {
   readonly #outside: Outside | undefined;
   /** New questions were held back when it was last looked. */
   #held = false;
+  /** Outside: a relay that answers questions for posts may refuse those for messages. */
+  readonly #messages: Patience;
   /** In logs and metrics. Not the address of a relay that users name: few people may use it. */
   readonly #label: string;
   readonly #subs = new Map<string, SubscriptionRow>();
@@ -406,6 +411,8 @@ export class RelayWatcher {
   readonly liveAt: Record<Role, number> = { anon: 0, priv: 0 };
   /** Outside: the probe that moved checkpoints last. */
   #keptAt = 0;
+  /** Outside: when an event of an answer came last, by `performance.now()`. */
+  #answeredAt = Number.NEGATIVE_INFINITY;
   #stopped = false;
 
   /** Without `outside` it is an attached relay. */
@@ -413,6 +420,7 @@ export class RelayWatcher {
     this.url = url;
     this.#d = deps;
     this.#outside = outside;
+    this.#messages = new Patience(true, deps.now);
     const named = outside?.fallback === false;
     this.#label = named ? "external" : url;
     const signAuth = (t: Parameters<typeof finalizeEvent>[0]) =>
@@ -453,25 +461,61 @@ export class RelayWatcher {
       onList: (e: NostrEvent) => this.#onList(e),
     };
     this.#lists = this.#outside
-      ? new ListRounds({ ...lists, held: (pubkey, kind) => this.#heldSince(pubkey, kind) })
+      ? new ListRounds({
+          ...lists,
+          held: (pubkey, kind) => this.#heldSince(pubkey, kind),
+          answering: () => this.#answering(),
+        })
       : new ListReader({ ...lists, turnSeconds: timing.probeIntervalSeconds });
   }
 
   #guest(patience: Patience): Guest {
-    const { eventsPerSecond, bytesPerSecond, eventBytes, floodSeconds } = this.#d.config.guest;
+    const { guest } = this.#d.config;
     return {
       patience,
-      inflow: new Inflow({ events: eventsPerSecond, bytes: bytesPerSecond }),
-      maxEventBytes: eventBytes,
-      floodMs: floodSeconds * 1000,
-      onTooLong: () => this.#dropped("too_long"),
+      inflow: new Inflow({
+        events: guest.eventsPerSecond,
+        bytes: guest.bytesPerSecond,
+        answered: guest.answeredEvents,
+      }),
+      maxEventBytes: guest.eventBytes,
+      floodMs: guest.floodSeconds * 1000,
+      onDropped: (reason) => this.#dropped(reason),
       onRefused: (state, retryAfter) => this.#refused(state, retryAfter),
     };
   }
 
   /** An event of an outside relay that nobody will see. */
-  #dropped(reason: "too_long" | "unasked" | "invalid"): void {
+  #dropped(reason: "too_long" | "late" | "unasked" | "invalid"): void {
     this.#d.metrics.inc("nostr_push_outside_events_dropped_total", { reason });
+  }
+
+  /**
+   * How much longer (ms) no answer from an outside relay counts as missing, because it is still
+   * bringing another one, or because we do not read. It answers one question after the other, and
+   * thousands of posts take longer to check than a question may take. Asked anew, it would begin
+   * again with them.
+   */
+  #answering(): number {
+    const { reqTimeoutSeconds } = this.#d.config.timing;
+    const last = Math.max(this.#answeredAt, this.anon.pausedUntil);
+    return Math.max(0, last + reqTimeoutSeconds * 1000 - performance.now());
+  }
+
+  /** Runs `then` if a question has no answer in time. */
+  #limitTime(question: { timer: NodeJS.Timeout | undefined }, then: () => void): void {
+    const wait = (ms: number): void => {
+      question.timer = setTimeout(() => {
+        const more = this.#answering();
+        if (more > 0) {
+          wait(more);
+        } else {
+          then();
+        }
+      }, ms);
+      question.timer.unref();
+    };
+    wait(this.#d.config.timing.reqTimeoutSeconds * 1000);
   }
 
   /** The operator's exception is for their own relays; users name the outside ones. */
@@ -630,17 +674,25 @@ export class RelayWatcher {
       onEvent: (subId: string, event: unknown) => this.#onEvent(c, subId, event),
       onEose: (subId: string) => this.#onEose(c, subId),
       onClosed: (subId: string, message: string) => {
-        const group = this.#wires.get(subId)?.group;
+        const wire = this.#wires.get(subId);
+        if (wire || subId.startsWith("pg:")) {
+          // First of all, or what is done about it would ask the next question.
+          this.#heed(message, wire);
+        }
         this.#onClosed(c, subId, message);
         this.#checkRoomForLists(c, message);
-        if (group || subId.startsWith("pg:")) {
-          this.#heed(message, group === "public");
+      },
+      onPong: () => {
+        const ping = this.#probes.find((p) => p.id === undefined && p.conn === c);
+        this.#probes = this.#probes.filter((p) => p !== ping);
+        if (ping?.gen === this.#conn(c).generation) {
+          this.liveAt[c] = Math.max(this.liveAt[c], this.#d.now());
         }
       },
       onNotice: (message: string) => {
         this.#onNotice(c, message);
         this.#checkRoomForLists(c, message);
-        this.#heed(message, false);
+        this.#heed(message, undefined);
       },
       onDisconnect: () => {
         this.#d.logger.warn("relay disconnected", { relay: this.#label, conn: c });
@@ -690,18 +742,28 @@ export class RelayWatcher {
 
   /**
    * At an outside relay: whether it does not want to be asked, now or at all. What it answers
-   * already goes on; where there is nothing, we hang up. `posts`: a question for posts was refused.
+   * already goes on; where there is nothing, we hang up. `refused`: the question it did not take.
    */
-  #heed(message: string, posts: boolean): void {
+  #heed(message: string, refused: Wire | undefined): void {
     const patience = this.#outside?.patience;
     if (!patience || isSubscriptionLimitMessage(message)) {
       return;
     }
-    const signIn = posts && message.startsWith("auth-required:");
+    const signIn = refused?.group === "public" && message.startsWith("auth-required:");
     if (!signIn && !isRefusal(message)) {
       return;
     }
-    const idle = this.#openWires("anon").length === 0;
+    const open = this.#openWires("anon").filter((w) => w !== refused);
+    if (
+      refused?.group === "dm" &&
+      !message.startsWith("rate-limited:") &&
+      open.some((w) => w.group === "public")
+    ) {
+      // Messages are for their recipient, as many say. The posts of everybody here go on.
+      this.#messages.refused({ state: "rejected", message });
+      return;
+    }
+    const idle = open.length === 0;
     if (!signIn) {
       this.#refused({ state: "rejected", message });
     } else if (idle) {
@@ -1435,6 +1497,9 @@ export class RelayWatcher {
     const trust: ReqState["trust"] = conn === "anon" ? "auth" : this.#privTrust();
     const sends: Planned[] = [];
     for (const [key, it] of pend) {
+      if (this.#leftAlone(it)) {
+        continue;
+      }
       const sub = this.#subs.get(it.subId);
       const kinds = sub && this.#kindsFor(sub, it.group, conn);
       if (!sub || !kinds) {
@@ -1549,8 +1614,13 @@ export class RelayWatcher {
     this.#noteUnplaced(conn);
   }
 
+  /** Whether an outside relay is not to be asked this now, because it refused messages. */
+  #leftAlone(it: Intent): boolean {
+    return it.group === "dm" && this.#messages.waits;
+  }
+
   #noteUnplaced(conn: Role): void {
-    const n = this.#pending[conn].size;
+    const n = [...this.#pending[conn].values()].filter((it) => !this.#leftAlone(it)).length;
     // At an outside relay somebody may wait for weeks: said once, and again when it is over.
     const news = this.#outside
       ? n > 0 !== this.#unplaced[conn] > 0
@@ -1657,11 +1727,7 @@ export class RelayWatcher {
           }
         }
       }
-      wire.timer = setTimeout(
-        () => this.#onNoAnswer(wire),
-        this.#d.config.timing.reqTimeoutSeconds * 1000,
-      );
-      wire.timer.unref();
+      this.#limitTime(wire, () => this.#onNoAnswer(wire));
     }
   }
 
@@ -1799,7 +1865,11 @@ export class RelayWatcher {
       this.#d.metrics.inc("nostr_push_outside_events_received_total");
     }
     if (reqId.startsWith("ls:")) {
-      return conn === "anon" && this.#lists.onEvent(reqId, raw) === true;
+      const asked = conn === "anon" && this.#lists.onEvent(reqId, raw) === true;
+      if (asked) {
+        this.#answeredAt = performance.now();
+      }
+      return asked;
     }
     if (reqId.startsWith("lk:")) {
       // Anonymous-read lookups count only on the anonymous socket they were sent on.
@@ -1838,6 +1908,10 @@ export class RelayWatcher {
       count(page?.tally ?? w.tally, w.filters, event, tagged);
     }
     const receivedAt = this.#d.now();
+    if (this.#outside && replay && event.created_at <= w.sentAt) {
+      // Not for a new one: a relay that lost our question would never be asked again.
+      this.#answeredAt = performance.now();
+    }
     for (const m of live) {
       // The member's own filter: what its own REQ would have returned.
       if (
@@ -1973,6 +2047,9 @@ export class RelayWatcher {
     clearTimeout(w.timer);
     w.eose = true;
     w.settled = true;
+    if (w.group === "dm") {
+      this.#messages.answered();
+    }
     if (
       this.#nip11Fetching &&
       wireUnits(this.#unitFilters(w)) >= 2 &&
@@ -1993,6 +2070,7 @@ export class RelayWatcher {
         asked: 0,
         until: further([], w.tally) ?? [],
         tally: w.tally,
+        spent: false,
         timer: undefined,
       };
       this.#pages.push(w.paging);
@@ -2025,10 +2103,16 @@ export class RelayWatcher {
     return open === 0 && others < this.#limits(conn).maxSubscriptions;
   }
 
-  /** Asks for the next page of each cut answer, as far as there is room. */
+  /**
+   * Asks for the next page of each cut answer, as far as there is room, and splits what no further page
+   * would end: both are new questions, so neither is done while an outside relay is left alone.
+   */
   #askOn(): void {
     if (this.#outside?.patience.waits) {
       return;
+    }
+    for (const p of this.#pages.filter((o) => o.spent && o.wire.open)) {
+      this.#settlePages(p, false);
     }
     for (const p of this.#pages) {
       const { conn, filters, open } = p.wire;
@@ -2046,11 +2130,7 @@ export class RelayWatcher {
           return until === undefined ? f : { ...f, until };
         }),
       );
-      p.timer = setTimeout(
-        () => this.#pageFailed(p),
-        this.#d.config.timing.reqTimeoutSeconds * 1000,
-      );
-      p.timer.unref();
+      this.#limitTime(p, () => this.#pageFailed(p));
     }
   }
 
@@ -2061,11 +2141,11 @@ export class RelayWatcher {
     w.tally = p.tally;
     const cut = isCut(p.tally, this.#limits(w.conn).truncationCap);
     const next = further(p.until, p.tally);
-    if (cut && next && p.asked < MAX_PAGES) {
-      p.until = next;
+    p.until = next ?? p.until;
+    if (!cut) {
+      this.#settlePages(p, true);
     } else {
-      p.until = next ?? p.until;
-      this.#settlePages(p, !cut);
+      p.spent = !next || p.asked >= MAX_PAGES;
     }
     this.#askOn();
     this.#lookups.pump();
@@ -2358,7 +2438,9 @@ export class RelayWatcher {
     for (const c of ROLES) {
       const conn = this.#conn(c);
       const pending = this.#probes.filter((p) => p.conn === c);
-      const overdue = pending.find((p) => p.gen === conn.generation && now - p.sentAt >= deadline);
+      const overdue =
+        this.#answering() === 0 &&
+        pending.find((p) => p.gen === conn.generation && now - p.sentAt >= deadline);
       if (overdue) {
         // No EOSE in time: the socket is half-open or the relay stalled. Reconnect; the
         // REQs then catch up from their checkpoints.
@@ -2369,6 +2451,17 @@ export class RelayWatcher {
         continue;
       }
       if (!conn.ready) {
+        continue;
+      }
+      if (this.#outside?.patience.waits) {
+        for (const p of this.#pages) {
+          // It is not for want of a place that these wait.
+          p.since = now;
+        }
+        if (pending.length === 0) {
+          this.#probes.push({ id: undefined, conn: c, gen: conn.generation, sentAt: now });
+          conn.ping();
+        }
         continue;
       }
       this.#askOn();
@@ -2404,6 +2497,7 @@ export class RelayWatcher {
     const t = this.#d.config.timing;
     return (
       this.liveAt[c] > 0 &&
+      this.#answering() === 0 &&
       this.#d.now() - this.liveAt[c] > t.probeIntervalSeconds + t.reqTimeoutSeconds + 1
     );
   }
@@ -2439,6 +2533,9 @@ export class RelayWatcher {
 
   #state(r: ReqState | undefined, c: Role, group: FilterGroup, waits: boolean): GroupState {
     const conn = this.#conn(c);
+    if (!r && group === "dm" && this.#messages.waits) {
+      return this.#messages.state;
+    }
     if (conn.refused) {
       return { state: "rejected", message: conn.refused };
     }

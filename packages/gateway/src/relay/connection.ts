@@ -57,10 +57,11 @@ export interface ConnectionHandlers {
   /** The relay accepted the AUTH for the latest challenge: re-send the REQs. */
   onAuthenticated?(): void;
   onAuthFailed(message: string): void;
-  /** True: it answers an open question and its signature holds (it costs a guest nothing). */
+  /** True: it answers an open question and its signature holds (`Inflow` lets more of these in). */
   onEvent(subId: string, event: unknown): unknown;
   onEose(subId: string): void;
   onClosed(subId: string, message: string): void;
+  onPong?(): void;
   /** A `NOTICE` (relay text; withheld for a dialed relay). Never log it. */
   onNotice?(message: string): void;
   onDisconnect(): void;
@@ -74,8 +75,8 @@ export interface Guest {
   maxEventBytes: number;
   /** A relay that brings too much for so long is left. */
   floodMs: number;
-  /** An event that was too long. */
-  onTooLong: () => void;
+  /** An event that nobody looks at: too long, or for a question we closed while it was answered. */
+  onDropped: (reason: "too_long" | "late") => void;
   /** It does not want us, or we had to leave it. */
   onRefused: (state: GroupState, retryAfter?: number) => void;
 }
@@ -168,6 +169,8 @@ export const withheldReason = (message: string): string => {
 
 /** Challenge strings remembered per socket (repeats of these are not answered again). */
 const MAX_ANSWERED = 16;
+/** Questions remembered whose answer has not ended. */
+const MAX_UNFINISHED = 1000;
 /** How often a guest looks whether its wait is over (ms). */
 const LOOK_MS = 250;
 const RELAY_MESSAGES = new Set<unknown>(["EVENT", "EOSE", "CLOSED", "NOTICE", "AUTH", "OK"]);
@@ -200,6 +203,8 @@ export class RelayConnection {
   authPending = false;
   /** Characters the relay may still send before it is hung up on; no limit when absent. */
   allowance: number | undefined;
+  /** Until when a relay that brought too much is not read (`performance.now()`). */
+  pausedUntil = Number.NEGATIVE_INFINITY;
   /** Challenges answered on the current socket: a REQ sent before the latest is stale. */
   authEpoch = 0;
   #ws: WebSocket | undefined;
@@ -211,6 +216,11 @@ export class RelayConnection {
   #authEventId: string | undefined;
   /** Challenge strings answered on the current socket. */
   #answered = new Set<string>();
+  /**
+   * At an outside relay: questions whose answer has not ended, and whether we closed them. The rest of
+   * such an answer is on its way already, and is no flood.
+   */
+  readonly #unfinished = new Map<string, boolean>();
   #ready = false;
 
   constructor(opts: ConnectionOptions, handlers: ConnectionHandlers) {
@@ -263,11 +273,25 @@ export class RelayConnection {
   }
 
   req(subId: string, filters: Filter[]): boolean {
+    if (this.#opts.guest) {
+      this.#unfinished.set(subId, false);
+      if (this.#unfinished.size > MAX_UNFINISHED) {
+        this.#unfinished.delete(this.#unfinished.keys().next().value as string);
+      }
+    }
     return this.send(["REQ", subId, ...filters]);
   }
 
   close(subId: string): void {
+    if (this.#unfinished.has(subId)) {
+      this.#unfinished.set(subId, true);
+    }
     this.send(["CLOSE", subId]);
+  }
+
+  /** Asks the other end for a sign of life (`onPong`), without a question to the relay. */
+  ping(): void {
+    this.#ws?.ping();
   }
 
   /** Drops the socket (for example after a missed liveness probe) and reconnects. */
@@ -357,6 +381,7 @@ export class RelayConnection {
         }
         ws.terminate();
       });
+      ws.on("pong", () => this.#handlers.onPong?.());
     }
     ws.onopen = () => {
       guest?.patience.opened();
@@ -370,6 +395,7 @@ export class RelayConnection {
       this.authMessage = null;
       this.#authEventId = undefined;
       this.#answered.clear();
+      this.#unfinished.clear();
       this.#handlers.onOpen();
       // As in rx-nostr, REQs are not held back waiting for a challenge.
       this.#ready = true;
@@ -442,24 +468,25 @@ export class RelayConnection {
       return;
     }
     const bytes = Buffer.byteLength(data);
-    let free = false;
+    let asked = false;
     if (bytes <= guest.maxEventBytes + FRAME_BYTES) {
-      free = this.#onMessage(data);
+      asked = this.#onMessage(data);
     } else {
-      guest.onTooLong();
+      guest.onDropped("too_long");
     }
     const now = performance.now();
-    const pause = guest.inflow.add(free ? 0 : 1, bytes, now);
+    const pause = guest.inflow.add(asked, bytes, now);
     if (guest.inflow.over(now) >= guest.floodMs) {
       guest.onRefused({ state: "not-covered", message: FLOOD });
       ws.terminate();
     } else if (pause > 0 && !ws.isPaused) {
+      this.pausedUntil = now + pause;
       ws.pause();
       setTimeout(() => ws.resume(), pause).unref();
     }
   }
 
-  /** True for an event that costs a guest nothing (`ConnectionHandlers.onEvent`). */
+  /** True for an event of an answer (`ConnectionHandlers.onEvent`). */
   #onMessage(data: string): boolean {
     this.lastMessageAt = unixNow();
     let msg: unknown;
@@ -480,18 +507,24 @@ export class RelayConnection {
       case "EVENT":
         if (typeof a === "string") {
           this.lastEventAt = this.lastMessageAt;
+          if (this.#unfinished.get(a) === true) {
+            this.#opts.guest?.onDropped("late");
+            return true;
+          }
           return this.#handlers.onEvent(a, b) === true;
         }
         break;
       case "EOSE":
         if (typeof a === "string") {
           patience?.answered();
+          this.#unfinished.delete(a);
           this.#handlers.onEose(a);
         }
         break;
       case "CLOSED":
         if (typeof a === "string") {
           const reason = typeof b === "string" ? b : "";
+          this.#unfinished.delete(a);
           if (!isRefusal(reason)) {
             patience?.answered();
           }

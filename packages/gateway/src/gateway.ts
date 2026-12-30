@@ -221,7 +221,7 @@ export class Gateway {
     );
     this.metrics.describe(
       "nostr_push_outside_events_dropped_total",
-      "Of these dropped at once: too long, not asked for, or with a wrong signature",
+      "Dropped at once: too long, late (for a question that was closed meanwhile), not asked for, or with a wrong signature",
     );
     this.metrics.describe(
       "nostr_push_lists_read_total",

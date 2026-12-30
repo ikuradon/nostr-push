@@ -158,6 +158,8 @@ export interface GuestBounds {
   newRelaysPerHour: number;
   eventsPerSecond: number;
   bytesPerSecond: number;
+  /** Events in answers to questions that may come at once; then `eventsPerSecond` holds for them too. */
+  answeredEvents: number;
   /** Bytes of one event. */
   eventBytes: number;
   /** A relay that brings more than that for so long is left (seconds). */
@@ -169,6 +171,8 @@ export const DEFAULT_GUEST: GuestBounds = {
   newRelaysPerHour: 20,
   eventsPerSecond: 50,
   bytesPerSecond: 1_000_000,
+  // Ten minutes' worth. Five missed posts for each of 3,000 people are half of it.
+  answeredEvents: 30_000,
   eventBytes: 256 * 1024,
   floodSeconds: 60,
 };

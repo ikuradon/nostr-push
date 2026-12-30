@@ -37,7 +37,8 @@ Signatures (NIP-98 events of the bound signer, fetched events) are checked with 
 `(event) => boolean | Promise<boolean>`: anything but `true`, a throw or a rejection means
 invalid. `@nostr-push/sdk/manager` uses the built-in one (`verifyEvent` from
 `@nostr-push/sdk/verify`) unless you pass yours; `@nostr-push/sdk/manager/core` is the same API
-with `verifier` required and no curve code in its bundle. An app that already ships a verifier
+with `verifier` required, no curve code in its bundle and one more option
+([`relaySources`](#relays-that-do-not-know-the-push-server)). An app that already ships a verifier
 imports `/manager/core` so the built-in one is not bundled twice:
 
 ```ts
@@ -299,6 +300,37 @@ never stores them: only a salted digest is persisted, the list is kept in memory
   gateway key): the next call sends it, and `repair()` does too when this page holds the list.
   Upkeep never does (it does not use the signer).
 
+
+### Relays that do not know the push server
+
+A push server normally reads the relays it is attached to. One with `watches_external` in its metadata
+also reads relays that do not know it: those the user reads (their `kind:10002`), and public ones its
+operator chose. Nothing of that is on unless your site asks for it:
+
+```ts
+import { createNostrPush } from "@nostr-push/sdk/manager/core";
+import { verifyEvent } from "@nostr-push/sdk/verify";
+
+const push = createNostrPush({
+  gateway: "https://push.example.com",
+  verifier: verifyEvent,
+  relaySources: { nip65Read: true, fallback: true },
+});
+```
+
+- **What is sent.** The next create, or the next change the user makes, carries `relays.nip65_read` and
+  `relays.fallback`. The SDK does not ask the signer for that alone, so whoever has push on already gets
+  the sources with their next change. A source left out stays as the server holds it; `false`
+  turns it off. A server that does not offer a source is not asked for it.
+- **The relay list.** Pass the user's `kind:10002` to `updateLists`, as the other lists. It goes along
+  after the create, and again when it changed. Until the server has one, `state.lists.missing` holds
+  `10002`.
+- **Say it to the user**: the relays on their list, and the operator's, then learn that this server
+  watches their key. Which relays are read, and what one answers, is in the diagnostics
+  (`client.diagnostics(id)` in `withClient`).
+- **Clicks.** An event that only a relay of the operator's list has is not found after a click: the SDK
+  opens the user's own read relays, not those. If you want them, name them in `relays`.
+- It is an option of `/manager/core` and `/nip9a`; `/manager` does not know it.
 
 ### Relays that call the push server (`@nostr-push/sdk/nip9a`)
 

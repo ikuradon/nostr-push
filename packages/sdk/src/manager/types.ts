@@ -377,8 +377,26 @@ export interface NostrPushOptions {
   platform?: Partial<PlatformSeams>;
 }
 
+/**
+ * Relays the gateway reads for the user although they do not know it. Each is sent only to a
+ * gateway that offers it; one that is absent stays as the gateway holds it, `false` turns it off.
+ */
+export interface RelaySources {
+  /**
+   * The relays the user reads (their `kind:10002`: pass it to `updateLists`). The gateway then
+   * asks these relays for events that name the user, so they learn that it watches the user.
+   */
+  nip65Read?: boolean;
+  /** The public relays the operator chose (`fallback_relays` in the gateway's metadata). */
+  fallback?: boolean;
+}
+
 /** Options of `@nostr-push/sdk/manager/core`'s `createNostrPush`: the verifier is required. */
-export type NostrPushCoreOptions = NostrPushOptions & { verifier: Verifier };
+export type NostrPushCoreOptions = NostrPushOptions & {
+  verifier: Verifier;
+  /** Relay sources to turn on, for a gateway with `watches_external`. Default: none is touched. */
+  relaySources?: RelaySources;
+};
 
 export interface NostrPush {
   /** The current snapshot (same as `getSnapshot()`). */

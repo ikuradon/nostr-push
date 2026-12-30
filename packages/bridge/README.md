@@ -190,8 +190,8 @@ App Attest would add that only the real app can ask; the place for it is `issueH
 | --- | --- | --- | --- |
 | anyone | `GET /.well-known/nostr-push-bridge.json` | none (CORS `*`) | `{"pubkeys": [...]}` |
 | app | `POST /v1/handles` `{environment?, device_token, vapid_public_key}` | none | `201 {handle, handle_secret, endpoint, vapid_public_key, verification: "pending"}`; a challenge push goes to `device_token` |
-| app | `POST /v1/handles/<handle>/verify` `{code, recipient?, p256dh?}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof?}`; `403 challenge` for a wrong, used or expired code; `429 limit` if the device token has its ten handles: revoke one and send the same code again |
-| app | `POST /v1/handles/<handle>/proof` `{recipient, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}`; `409 unverified` before `verify`, and when the phone was called gone |
+| app | `POST /v1/handles/<handle>/verify` `{code, recipient_hash?, p256dh?}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof?}`; `403 challenge` for a wrong, used or expired code; `429 limit` if the device token has its ten handles: revoke one and send the same code again |
+| app | `POST /v1/handles/<handle>/proof` `{recipient_hash, p256dh}` | `Bearer handle_secret` | `200 {endpoint, bridge_proof}`; `409 unverified` before `verify`, and when the phone was called gone |
 | app, at each start | `PUT /v1/handles/<handle>/token` `{device_token}` | `Bearer handle_secret` | `200 {verification: "verified"}` if it is the one the handle has; else `202 {verification: "pending"}`, and a challenge push goes to the new token. `401` or `410`: the handle is no more, ask for a new one |
 | app | `DELETE /v1/handles/<handle>` | `Bearer handle_secret` | `204` (handle revoked) |
 | gateway | `POST /v1/apns/<production\|sandbox>/<handle>` (RFC 8030) | VAPID | see below |
@@ -206,10 +206,16 @@ App Attest would add that only the real app can ask; the place for it is `issueH
   one. **The code may not come**: iOS delays or drops background pushes. Then ask again at the
   next start, with a new handle or the `PUT …/token`. A device token that Apple refuses gets
   `400 device_token`, and no handle is kept.
-- `bridge_proof` signs `["nostr-push-bridge-proof",1,endpoint,vapid_public_key,recipient,p256dh,expires_at]`
-  with BIP-340 (`PROOF_TTL_SECONDS`, default 10 minutes). The app passes `endpoint` and
-  `bridge_proof` to the gateway's create or `PUT /endpoint`. Several accounts on one device
-  share the handle and get one proof each.
+- **The proof does not need to say who it is for.** `bridge_proof` signs
+  `["nostr-push-bridge-proof",2,endpoint,vapid_public_key,recipient_hash,p256dh,expires_at]` with
+  BIP-340 (`PROOF_TTL_SECONDS`, default 10 minutes). For each proof the app draws 32 new random
+  bytes, `blind`, and sends the bridge
+  `recipient_hash`, the lowercase hex SHA-256 of `blind` and the account's pubkey (64 bytes). To the
+  gateway's create or `PUT /endpoint` it passes `endpoint` and `bridge_proof`, to which it adds
+  `"blind": "<hex>"`. **It never sends `blind` or the pubkey here.** A gateway takes such a proof if
+  its `features` name `blinded_proof`. For any other the app sends `recipient`, the pubkey itself, in
+  place of `recipient_hash`: version 1, which tells the bridge whose phone it is. Several accounts
+  on one device share the handle and get one proof each.
 
 ## Delivery
 
@@ -298,7 +304,7 @@ bridge mapping is fixed. Updating the token at the bridge is therefore not enoug
 foreground, after the token change is verified, the app does this **for each account** that
 used the handle:
 
-1. Get a fresh proof: `verify` with `recipient` and `p256dh` (right after the token change),
+1. Get a fresh proof: `verify` with `recipient_hash` and `p256dh` (right after the token change),
    or `POST /v1/handles/<handle>/proof`.
 2. `PUT /subscriptions/<id>/endpoint` at the gateway with the same `endpoint`, the account's
    `keys`, `vapid_public_key` and the fresh `bridge_proof` (bearer token; same origin). The

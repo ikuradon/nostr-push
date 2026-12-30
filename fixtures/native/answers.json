@@ -242,7 +242,7 @@
         "bridge_proof": {
           "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
           "expires_at": 1764720600,
-          "sig": "f368a24b410c631749e0bfb3ae3581ff6d9c6ce0cc246f527602791ad2dd565c6264942b38ce6c3c0668402ac7d11aa69f4441707e7095a0de7dfc6ed7ffbc2c"
+          "sig": "02e5af4fcb78c5e7f06b16e16dba2802962bd221ee0d4bd5273fa905da5aad23aab52727cde4337590ebd2cff1ae0b8a8fbbb87c0c0fc588a9715cfac6ccee48"
         }
       }
     },
@@ -255,7 +255,20 @@
         "bridge_proof": {
           "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
           "expires_at": 1764720600,
-          "sig": "df2d6ef97fe5938a4a36c88494dc4ee45669924e78a5cc94d37146ad8826fd583c052d88c730307f231f26f71e72bef57c3eb85fa8d023bd7dd6bd5a616b321e"
+          "sig": "fa76df06be83fe839ccdc21f872307975c25ed79b2d59de1663242d40d0b91e955eed8aabcb780cdd55af33bdb545fd0ec930cd490b75a1b6d17a8b9b65288b9"
+        }
+      }
+    },
+    {
+      "when": "a proof that names the person, for a gateway without blinded_proof",
+      "request": "POST /v1/handles/h-test-0001/proof",
+      "status": 200,
+      "body": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "bridge_proof": {
+          "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+          "expires_at": 1764720600,
+          "sig": "f368a24b410c631749e0bfb3ae3581ff6d9c6ce0cc246f527602791ad2dd565c6264942b38ce6c3c0668402ac7d11aa69f4441707e7095a0de7dfc6ed7ffbc2c"
         }
       }
     },

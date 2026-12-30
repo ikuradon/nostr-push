@@ -342,8 +342,11 @@ const bridgeAnswers = async (ctx: Ctx): Promise<{ answers: Answer[]; errors: Ans
     }
     const { bridge_proof: proof } = (r.body ?? {}) as Partial<Issued>;
     if (proof) {
-      const { recipient } = body as { recipient: string };
-      random.set(proof.sig, sign({ recipient, expiresAt: proof.expires_at }).sig);
+      const { recipient, recipient_hash: hash } = body as Record<string, string>;
+      const signed = hash
+        ? { version: 2 as const, recipient: hash }
+        : { recipient: recipient ?? "" };
+      random.set(proof.sig, sign({ ...signed, expiresAt: proof.expires_at }).sig);
     }
     const answer = settled({
       when,
@@ -360,7 +363,7 @@ const bridgeAnswers = async (ctx: Ctx): Promise<{ answers: Answer[]; errors: Ans
     device_token: DEVICE_TOKEN,
     vapid_public_key: V.vapidPublicKey,
   };
-  const about = { recipient: V.recipient, p256dh: V.p256dh };
+  const about = { recipient_hash: BLINDED_PROOF_VECTOR.recipientHash, p256dh: V.p256dh };
   const register = (when: string, over: Partial<Record<keyof typeof wish, string>> = {}) =>
     ask(when, "POST", "/v1/handles", { ...wish, ...over });
   const own = (when: string, method: string, path: string, body?: unknown, secret?: string) =>
@@ -373,8 +376,17 @@ const bridgeAnswers = async (ctx: Ctx): Promise<{ answers: Answer[]; errors: Ans
   await own("the code came back", "POST", "/verify", { code, ...about });
   await own("a proof for another account", "POST", "/proof", {
     ...about,
-    recipient: TEST_PUBKEYS.alice,
+    recipient_hash: blindedRecipient(BLINDED_PROOF_VECTOR.blind, TEST_PUBKEYS.alice),
   });
+  await own(
+    "a proof that names the person, for a gateway without blinded_proof",
+    "POST",
+    "/proof",
+    {
+      recipient: V.recipient,
+      p256dh: V.p256dh,
+    },
+  );
   await own("a proof without a person and a key", "POST", "/proof", {});
   await own("at each start: the same device token", "PUT", "/token", {
     device_token: DEVICE_TOKEN,

@@ -6,6 +6,7 @@
 import { timingSafeEqual } from "node:crypto";
 import {
   type BridgeProof,
+  type BridgeProofInput,
   base64urlDecode,
   canonicalBase64url,
   getPublicKey,
@@ -72,6 +73,26 @@ const isP256Point = (s: unknown): s is string => {
   } catch {
     return false;
   }
+};
+
+/** What the app wants a proof for. */
+type ProofInput = Pick<BridgeProofInput, "recipient" | "version" | "p256dh">;
+
+/**
+ * Version 2 when the app gives only a hash of the account (`recipient_hash`), else version 1. With
+ * both it would name the account the hash is there to hide, so that is a mistake of the app.
+ */
+const proofInput = (b: Record<string, unknown>): ProofInput | undefined => {
+  const { recipient, recipient_hash: hash, p256dh } = b;
+  if (!isP256Point(p256dh)) {
+    return undefined;
+  }
+  if (hash === undefined) {
+    return isLowerHex(recipient, 32) ? { recipient, version: 1, p256dh } : undefined;
+  }
+  return recipient === undefined && isLowerHex(hash, 32)
+    ? { recipient: hash, version: 2, p256dh }
+    : undefined;
 };
 
 export const safeEqual = (a: string, b: string): boolean => {
@@ -147,13 +168,12 @@ export class Bridge {
     return `${this.#c.origin}/v1/apns/${row.environment}/${row.handle}`;
   }
 
-  #proof(row: HandleRow, recipient: string, p256dh: string): BridgeProof {
+  #proof(row: HandleRow, wanted: ProofInput): BridgeProof {
     return signBridgeProof(
       {
+        ...wanted,
         endpoint: this.endpointOf(row),
         vapidPublicKey: row.vapid_key,
-        recipient,
-        p256dh,
         expiresAt: this.#now() + this.#c.proofTtlSeconds,
       },
       this.#c.secretKey,
@@ -368,8 +388,9 @@ export class Bridge {
 
   /**
    * App → bridge: the code from the challenge push. Verifies a new handle, or switches a
-   * handle to its pending device token. With `recipient` and `p256dh` the answer carries a
-   * `bridge_proof` (the app uses it for a create, or a re-create after a gateway saw `410`).
+   * handle to its pending device token. With `recipient_hash` (or `recipient`) and `p256dh` the
+   * answer carries a `bridge_proof` (the app uses it for a create, or a re-create after a gateway
+   * saw `410`).
    */
   verify(handle: string, authorization: string | undefined, body: unknown): BridgeResult {
     const row = this.#owned(handle, authorization);
@@ -377,8 +398,9 @@ export class Bridge {
       return row;
     }
     const b = (body ?? {}) as Record<string, unknown>;
-    const wantsProof = b.recipient !== undefined || b.p256dh !== undefined;
-    if (wantsProof && (!isLowerHex(b.recipient, 32) || !isP256Point(b.p256dh))) {
+    const wantsProof = [b.recipient, b.recipient_hash, b.p256dh].some((v) => v !== undefined);
+    const wanted = proofInput(b);
+    if (wantsProof && !wanted) {
       return error(400, "proof_input");
     }
     if (
@@ -408,14 +430,15 @@ export class Bridge {
       status: 200,
       body: {
         endpoint: this.endpointOf(fresh),
-        ...(wantsProof
-          ? { bridge_proof: this.#proof(fresh, b.recipient as string, b.p256dh as string) }
-          : {}),
+        ...(wanted ? { bridge_proof: this.#proof(fresh, wanted) } : {}),
       },
     };
   }
 
-  /** App → bridge: a fresh proof for one recipient account (the VAPID key stays bound). */
+  /**
+   * App → bridge: a fresh proof for one account (the VAPID key stays bound), which the app names by
+   * a hash or, for a gateway that knows only version 1, by its pubkey.
+   */
   issueProof(handle: string, authorization: string | undefined, body: unknown): BridgeResult {
     const row = this.#owned(handle, authorization);
     if (!("handle" in row)) {
@@ -424,15 +447,15 @@ export class Bridge {
     if (!row.verified || row.over_at !== null) {
       return error(409, "unverified");
     }
-    const b = (body ?? {}) as Record<string, unknown>;
-    if (!isLowerHex(b.recipient, 32) || !isP256Point(b.p256dh)) {
+    const wanted = proofInput((body ?? {}) as Record<string, unknown>);
+    if (!wanted) {
       return error(400, "proof_input");
     }
     return {
       status: 200,
       body: {
         endpoint: this.endpointOf(row),
-        bridge_proof: this.#proof(row, b.recipient, b.p256dh),
+        bridge_proof: this.#proof(row, wanted),
       },
     };
   }

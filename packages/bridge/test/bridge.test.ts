@@ -1,4 +1,10 @@
-import { getPublicKey, utf8Decode, verifyBridgeProof } from "@nostr-push/protocol";
+import {
+  type BridgeProof,
+  blindedRecipient,
+  getPublicKey,
+  utf8Decode,
+  verifyBridgeProof,
+} from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { decryptAes128gcm, generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -103,6 +109,38 @@ describe("key document and issuance", () => {
       false,
     );
     expect(verifyBridgeProof(proof, req, { now: NOW + 600 }).ok).toBe(false);
+  });
+
+  it("signs over a hash in place of the person, and takes one or the other", async () => {
+    const device = await newDevice();
+    const blind = "5a".repeat(32);
+    const h = await issue(ctx, {
+      recipient_hash: blindedRecipient(blind, TEST_PUBKEYS.recipient),
+      p256dh: device.p256dh,
+    });
+    const req = {
+      endpoint: h.endpoint,
+      vapidPublicKey: ctx.vapid.publicKey,
+      recipient: TEST_PUBKEYS.recipient,
+      p256dh: device.p256dh,
+    };
+    const proof = h.bridge_proof as BridgeProof;
+    expect(Object.keys(proof).sort()).toEqual(["expires_at", "pubkey", "sig"]);
+    expect(verifyBridgeProof({ ...proof, blind }, req, { now: NOW }).ok).toBe(true);
+    expect(verifyBridgeProof(proof, req, { now: NOW }).ok).toBe(false);
+
+    const { p256dh } = device;
+    const hash = "ab".repeat(32);
+    for (const body of [
+      { recipient: TEST_PUBKEYS.recipient, recipient_hash: hash, p256dh },
+      { recipient_hash: hash.toUpperCase(), p256dh },
+      { recipient_hash: hash },
+    ]) {
+      const r = await call(ctx, "POST", `/v1/handles/${h.handle}/proof`, body, {
+        authorization: `Bearer ${h.handle_secret}`,
+      });
+      expect(r).toMatchObject({ status: 400, body: { error: "proof_input" } });
+    }
   });
 
   it("re-issues proofs for another account with the handle secret only", async () => {

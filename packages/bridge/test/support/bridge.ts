@@ -131,9 +131,10 @@ export const issue = async (ctx: Ctx, extra: Record<string, unknown> = {}): Prom
     throw new Error(`issue failed: ${r.status} ${JSON.stringify(r.body)}`);
   }
   const issued = r.body as Issued;
-  const { recipient, p256dh } = extra;
+  const { recipient, recipient_hash, p256dh } = extra;
   const v = await verify(ctx, issued, {
     ...(recipient !== undefined ? { recipient } : {}),
+    ...(recipient_hash !== undefined ? { recipient_hash } : {}),
     ...(p256dh !== undefined ? { p256dh } : {}),
   });
   if (v.status !== 200) {

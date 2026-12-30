@@ -8,6 +8,7 @@ import {
   type FilterGroup,
   type GatewayMetadata,
   KIND,
+  MUTE_TYPES,
   type Readiness,
   WIRE_VERSION,
 } from "@nostr-push/protocol";
@@ -236,7 +237,7 @@ export class Gateway {
         // `400 preference`.
         categories: [...(c.dm ? (["dm"] as const) : []), "reply", "mention", "repost", "reaction"],
         from: ["all", "follows"],
-        mutes: ["pubkeys"],
+        mutes: [...MUTE_TYPES],
         private_mutes: c.privateMutes,
       },
       features: [],

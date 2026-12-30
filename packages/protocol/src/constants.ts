@@ -42,7 +42,7 @@ export type FromValue = (typeof FROM_VALUES)[number] | "followers";
  */
 export const LEGACY_FROM_OFF = "none";
 
-export const MUTE_TYPES = ["pubkeys", "words", "threads"] as const;
+export const MUTE_TYPES = ["pubkeys", "words", "threads", "hashtags"] as const;
 export type MuteType = (typeof MUTE_TYPES)[number];
 
 export const SOURCES = [

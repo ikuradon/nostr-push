@@ -209,7 +209,7 @@ describe("registration", () => {
     const cases: [Record<string, unknown>, number, string][] = [
       [{ ...base, vapid_public_key: dev.keys.p256dh }, 400, "vapid_key"],
       [{ ...base, preferences: { categories: ["zap"] } }, 400, "preference"],
-      [{ ...base, preferences: { mutes: { words: ["x"] } } }, 400, "preference"],
+      [{ ...base, preferences: { mutes: { kinds: ["7"] } } }, 400, "preference"],
       [
         { ...base, preferences: { mutes: { pubkeys: Array(2001).fill("a".repeat(64)) } } },
         400,

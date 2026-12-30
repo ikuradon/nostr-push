@@ -226,8 +226,9 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 
 ### Lists
 
-**Private mutes.** By default the gateway applies only the public `p` tags of the user's
-`kind:10000`: accounts muted privately (in its encrypted `content`) still trigger
+**Private mutes.** By default the gateway applies only the public tags of the user's
+`kind:10000` (accounts, and the words, hashtags and conversations its `preferences.mutes`
+lists): accounts muted privately (in its encrypted `content`) still trigger
 notifications, and `state.lists.encryptedMutes` is `true` then ("Your mute list has private
 entries the push server does not apply"). Where the gateway offers it
 (`state.gateway.privateMutes`), the user can opt in: see [Private mutes](#private-mutes). The

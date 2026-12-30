@@ -44,8 +44,9 @@ node --env-file=.env packages/gateway/dist/main.js
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
   timeouts deny without marking the event seen (a later copy is evaluated again).
-- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, pubkey
-  mutes (explicit, public `kind:10000` and private mutes, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
+- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, mutes
+  (people, words, hashtags and conversations, from the registration and the public `kind:10000`:
+  `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). Checkpoints are per connection role;
   privileged ones are verified (authenticated), unverified (a relay that never challenged)
@@ -220,7 +221,8 @@ available in CI.
   decrypts it to check it (a JSON array of tags; `400 bad_request` with a fixed message, or `400
   too_many` over `max_mute_entries` `p` tags) and stores the ciphertext only. At match time the
   `p` tags mute their senders, in addition to explicit mutes and the public list, decrypted
-  lazily into a bounded in-memory cache. Other tags are ignored. Nothing of a payload or its
+  lazily into a bounded in-memory cache. Other tags (words, hashtags, conversations) are ignored,
+  although `preferences.mutes` lists them for the public list. Nothing of a payload or its
   plaintext is logged, echoed, counted per user or shown in diagnostics or `admin list`.
   Operators can read these lists, so say so in the terms. Needs `METRICS_TOKEN` (see Metrics
   access).
@@ -259,7 +261,7 @@ available in CI.
 
 ## Not in stage 1
 
-NIP-9A callbacks, external relays, zaps, word/thread mutes (also in private mutes), `/suppress`
+NIP-9A callbacks, external relays, zaps, words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

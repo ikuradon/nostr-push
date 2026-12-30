@@ -236,7 +236,8 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     a wire change); the payload is checked when it is set (v2 only, at most 87,472 characters, a
     JSON array of string arrays), else `400 bad_request` with a fixed message; more `p` tags
     with a valid pubkey than `max_mute_entries` (repeats counted) is `400 too_many`; `p` tags
-    apply while only `pubkeys` is advertised, other tags (and invalid `p`) are ignored. Private
+    apply, other tags (and invalid `p`) are ignored, also when `preferences.mutes` lists more than
+    `pubkeys` (42). Private
     mutes apply whether or not `public_mute_list` is set. A re-create ignores the field like the
     other settings (13): only whether the gateway offers private mutes is checked there (`400
     preference`), not the payload. When the gateway key changes, stored payloads no longer
@@ -288,3 +289,16 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     recognised by form, without their checksum, and only with the `nostr:` prefix; a post that
     names a bare `npub` keeps it. Nothing shows that a preview was cut, as before. The worker
     makes the same line of what it gets, for gateways that send the raw text.
+42. **Muted words, hashtags and conversations.** The NIP's vocabulary had `words` and `threads`;
+    `hashtags` is new, because `kind:10000` has `t` tags and no name covered them. The gateway
+    lists all four in `preferences.mutes`. A client that knows only `pubkeys` loses nothing: the
+    SDK asks whether a type it has is listed, and whether any is. Existing registrations with
+    `public_mute_list` get the effect at once, as the user's public list says. Readings (GUIDE
+    §1.3): a word matches anywhere in the text, NFKC and without regard to case (upper then lower
+    case, so `ß` is `ss`), in the text as a preview shows it but whole; a word that is empty or
+    longer than 100 characters never matches in a list and is `400 bad_request` in
+    `mutes.words`. A thread is muted by its root, by the post answered and by the event itself
+    (the NIP had root and own id: somebody who mutes a post in the middle means the answers to it),
+    by the post a reaction or repost names, not by an `e` tag marked `mention`. People of a public
+    list count whole, as before; of the rest the first `max_mute_entries`. None of the three
+    applies to `dm`, whose text is closed, nor to private mutes.

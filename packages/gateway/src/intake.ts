@@ -22,6 +22,7 @@ import type { GatewayConfig } from "./config.ts";
 import type { ConnRole, Store, StormClass, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
+import { mutesPost } from "./mutes.ts";
 import type { PrivateMuteCache } from "./private-mutes.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
 
@@ -263,7 +264,7 @@ export class Intake {
     if (category === "dm") {
       // `dm` takes no sender filter. A gift wrap hides its sender; a kind:4 DM shows it, so
       // pubkey mutes (direct and public list) still apply there.
-      return event.kind === KIND.dm && this.#muted(sub, event) ? "muted" : undefined;
+      return event.kind === KIND.dm && this.#muted(sub, category, event) ? "muted" : undefined;
     }
     // `all` or `follows`: anything else (`followers`, and a legacy `none` that predates the
     // database upgrade) lets nothing through.
@@ -276,26 +277,28 @@ export class Intake {
     } else if (from !== "all") {
       return "filtered";
     }
-    if (this.#muted(sub, event)) {
+    if (this.#muted(sub, category, event)) {
       return "muted";
     }
     return undefined;
   }
 
-  #muted(sub: SubscriptionRow, event: NostrEvent): boolean {
-    // Only the advertised mute type (`pubkeys`) applies: `p` tags of every list.
-    if (sub.preferences.mutes.pubkeys?.includes(event.pubkey)) {
+  #muted(sub: SubscriptionRow, category: Category, event: NostrEvent): boolean {
+    const { store, config, privateMutes } = this.#d;
+    const { mutes, public_mute_list } = sub.preferences;
+    if (mutes.pubkeys?.includes(event.pubkey)) {
       return true;
     }
-    if (sub.preferences.public_mute_list) {
-      const list = this.#d.store.getList(sub.id, KIND.muteList);
-      if (list && tagValues(list, "p").includes(event.pubkey)) {
-        return true;
-      }
+    const list = public_mute_list ? store.getList(sub.id, KIND.muteList) : undefined;
+    if (list && tagValues(list, "p").includes(event.pubkey)) {
+      return true;
     }
-    // Private mutes add to both, whatever `public_mute_list` says. The payload is read live:
+    // Not for a `kind:4` DM: nobody can search its closed text.
+    if (category !== "dm" && mutesPost(event, mutes, list, config.limits.max_mute_entries)) {
+      return true;
+    }
+    // Private mutes, of people only, add to both, whatever `public_mute_list` says. Read live:
     // the watcher's row snapshot is not refreshed by a PATCH of `private_mutes` alone.
-    const { privateMutes, config, store } = this.#d;
     return (
       config.privateMutes &&
       privateMutes?.has(sub.id, sub.pubkey, store.getPrivateMutes(sub.id), event.pubkey) === true

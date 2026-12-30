@@ -201,7 +201,8 @@ export const createServer = (opts: ServerOptions): http.Server => {
           },
         };
       }
-      const handler = m.route.methods.get(method);
+      // HEAD is GET without the body, which `node:http` leaves out by itself.
+      const handler = m.route.methods.get(method === "HEAD" ? "GET" : method);
       if (!handler) {
         return {
           status: 405,

@@ -505,14 +505,29 @@ describe("operations", () => {
     expect(metrics).toContain("nostr_push_relay_caught_up");
   });
 
-  it("fails /healthz when the relay is gone", async () => {
+  it("fails /healthz when the relay is gone; the public description still answers", async () => {
     const h3 = await createHarness();
     await h3.start();
     try {
       await h3.ready();
+      // Monitors often ask with HEAD: the same status, no body.
+      const ask = async (path: string, method: string) => {
+        const res = await fetch(`http://127.0.0.1:${h3.gateway.port}${path}`, { method });
+        return [res.status, res.headers.get("content-type"), (await res.text()).length > 0];
+      };
+      const description = "/.well-known/nostr-push.json";
+      for (const [path, status] of [
+        ["/healthz", 200],
+        [description, 200],
+      ] as const) {
+        expect(await ask(path, "GET")).toEqual([status, "application/json", true]);
+        expect(await ask(path, "HEAD")).toEqual([status, "application/json", false]);
+      }
+      expect((await ask("/v1/subscriptions/x/renew", "HEAD"))[0]).toBe(405);
       await h3.relay.stop();
-      const res = await fetch(`http://127.0.0.1:${h3.gateway.port}/healthz`);
-      expect(res.status).toBe(503);
+      expect((await ask("/healthz", "GET"))[0]).toBe(503);
+      expect((await ask("/healthz", "HEAD"))[0]).toBe(503);
+      expect((await ask(description, "HEAD"))[0]).toBe(200);
     } finally {
       await h3.close();
     }

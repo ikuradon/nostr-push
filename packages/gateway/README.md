@@ -210,6 +210,19 @@ available in CI.
   preflights, unknown routes and wrong methods are not counted);
   over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
   every client shares the proxy's address.
+- **Health, metrics, and what a monitor outside asks.** Three addresses answer without a
+  signature, each for somebody else. Behind a reverse proxy pass on only the first and the API
+  (`/v1/`, or `GATEWAY_API_PATH`); a proxy that refuses the other two from outside is set up as meant.
+
+  | Address | For whom | What it says |
+  | --- | --- | --- |
+  | `/.well-known/nostr-push.json` | everybody: clients read it first, and so can a monitor outside | `200` with the public description: name, certificate, proxy and process work. It stays `200` when a relay is away |
+  | `/healthz` | the machine itself: the image's health check, an orchestrator, a monitor in the same network | `200`, or `503` while posts from an attached relay do not arrive. Restarting the gateway does not bring a relay back |
+  | `/metrics` | a Prometheus in the same network, with `METRICS_TOKEN` if anybody else reaches the port | counters and gauges. On a small gateway they show when somebody got a notification |
+
+  `HEAD` works where `GET` does. To see from outside whether posts arrive, register a device of
+  your own and ask for its diagnostics with its token (`GET /v1/subscriptions/<id>/relays`):
+  `readiness.public` is `ok`.
 - **Metrics access.** `GET /metrics` is open unless `METRICS_TOKEN` is set (at least 16
   characters): then it needs `Authorization: Bearer <token>` (compared in constant time, `401`
   otherwise). `PRIVATE_MUTES=1` refuses to start without it, because on a quiet gateway the

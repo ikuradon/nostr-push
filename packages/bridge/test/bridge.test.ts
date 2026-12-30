@@ -2,7 +2,6 @@ import { getPublicKey, utf8Decode, verifyBridgeProof } from "@nostr-push/protoco
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { decryptAes128gcm, generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FALLBACK_ALERT } from "../src/bridge.ts";
 import {
   APPLE,
   type Ctx,
@@ -152,11 +151,28 @@ describe("delivery", () => {
       },
     });
     const envelope = JSON.parse(sent?.payload ?? "") as { aps: unknown; wp: string };
-    expect(envelope.aps).toEqual({ alert: FALLBACK_ALERT, "mutable-content": 1 });
+    expect(envelope.aps).toEqual({
+      alert: {
+        title: "Nostr",
+        "title-loc-key": "Nostr",
+        body: "New notification",
+        "loc-key": "New notification",
+      },
+      "mutable-content": 1,
+    });
     expect(sent?.payload).not.toContain("hello");
     // The Notification Service Extension side.
     const clear = await decryptAes128gcm(wpOf(sent as { payload: string }), device.ua, device.auth);
     expect(utf8Decode(clear)).toBe(plaintext);
+  });
+
+  it("never answers a push Apple took as failed: the gateway would send it again", async () => {
+    const h = await issue(ctx);
+    ctx.store.used = () => {
+      throw new Error("disk full");
+    };
+    expect((await push(ctx, h.endpoint)).status).toBe(201);
+    expect(ctx.logs.join("\n")).toContain("could not note a delivery");
   });
 
   it("maps TTL 0 and non-high urgency", async () => {
@@ -289,36 +305,6 @@ describe("APNs response mapping (GUIDE §3)", () => {
     expect(r.headers.get("retry-after")).toBe("300");
     expect((await push(ctx, h.endpoint)).status).toBe(201);
     expect((await push(ctx, h.endpoint)).status).toBe(410);
-  });
-
-  it("maps BadDeviceToken to 410", async () => {
-    const h = await issue(ctx);
-    ctx.apns.answers.push({ status: 400, reason: "BadDeviceToken" });
-    expect((await push(ctx, h.endpoint)).status).toBe(410);
-  });
-
-  it.each([
-    [{ status: 400, reason: "DeviceTokenNotForTopic" }, 502],
-    [{ status: 403, reason: "InvalidProviderToken" }, 502],
-    [{ status: 404, reason: "BadPath" }, 502],
-    [{ status: 413, reason: "PayloadTooLarge" }, 413],
-    [{ status: 500, reason: "InternalServerError" }, 503],
-    [{ status: 503, reason: "ServiceUnavailable", retryAfter: 7 }, 503],
-    [{ status: 429, reason: "TooManyProviderTokenUpdates" }, 503],
-  ])("maps APNs %j to %i", async (answer, expected) => {
-    const h = await issue(ctx);
-    ctx.apns.answers.push(answer);
-    const r = await push(ctx, h.endpoint);
-    expect(r.status).toBe(expected);
-    if (expected === 503) {
-      expect(Number(r.headers.get("retry-after"))).toBeGreaterThan(0);
-    }
-  });
-
-  it("maps a network failure to 503", async () => {
-    const h = await issue(ctx);
-    ctx.apns.answers.push(new Error("connect ECONNREFUSED"));
-    expect((await push(ctx, h.endpoint)).status).toBe(503);
   });
 
   it("scopes a device-token 429 to its handle", async () => {

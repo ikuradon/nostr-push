@@ -6,7 +6,6 @@
 import { timingSafeEqual } from "node:crypto";
 import {
   type BridgeProof,
-  base64Encode,
   base64urlDecode,
   canonicalBase64url,
   getPublicKey,
@@ -18,6 +17,7 @@ import {
 import { verifyVapidAuthorization } from "@nostr-push/protocol/webpush";
 import type { ApnsResponse, ApnsSender } from "./apns.ts";
 import type { BridgeConfig } from "./config.ts";
+import { envelope } from "./envelope.ts";
 import { Allowance, clientKey } from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { type ApnsEnvironment, type HandleRow, type HandleStore, hashSecret } from "./store.ts";
@@ -53,8 +53,10 @@ const NOT_THE_KEY: BridgeResult = {
 export const CHALLENGE_TTL_SECONDS = 600;
 export const CHALLENGE_MAX_ATTEMPTS = 5;
 
-/** The generic alert shown when the Notification Service Extension cannot rewrite it. */
-export const FALLBACK_ALERT = { title: "Nostr", body: "New notification" };
+/** The longest APNs keeps a push for a phone that is off. */
+const APNS_KEEPS_SECONDS = 30 * 86400;
+
+const errorName = (e: unknown): string => (e instanceof Error ? e.name : "unknown");
 
 const ENVIRONMENTS: readonly ApnsEnvironment[] = ["production", "sandbox"];
 const URGENCIES = ["very-low", "low", "normal", "high"];
@@ -206,6 +208,12 @@ export class Bridge {
     deviceToken: string,
     admitted: "send" | "quiet",
   ): Promise<BridgeResult | undefined> {
+    if (admitted === "quiet") {
+      // An answer that comes sooner than the others would tell what it keeps back. A code that
+      // is on its way for this handle stays good.
+      await new Promise((done) => setTimeout(done, this.#codeMs));
+      return undefined;
+    }
     const code = randomId(128);
     this.#store.setChallenge(
       row.handle,
@@ -213,11 +221,6 @@ export class Bridge {
       hashSecret(code),
       this.#now() + CHALLENGE_TTL_SECONDS,
     );
-    if (admitted === "quiet") {
-      // An answer that comes sooner than the others would tell what it keeps back.
-      await new Promise((done) => setTimeout(done, this.#codeMs));
-      return undefined;
-    }
     const started = performance.now();
     let res: ApnsResponse;
     try {
@@ -232,21 +235,59 @@ export class Bridge {
         },
         payload: JSON.stringify({ aps: { "content-available": 1 }, np_challenge: code }),
       });
-    } catch {
+    } catch (e) {
       this.#byDevice.giveBack(deviceToken);
+      this.#unreachable("code", row, e);
       return error(503, "vendor_unavailable", { "retry-after": "30" });
     }
+    const ms = performance.now() - started;
     if (res.status === 200) {
-      this.#codeMs = performance.now() - started;
+      this.#codeMs = ms;
       return undefined;
     }
     this.#byDevice.giveBack(deviceToken);
-    if (res.status === 410 || (res.status === 400 && res.reason === "BadDeviceToken")) {
-      return error(400, "device_token");
-    }
-    return res.status >= 500 || res.status === 429
-      ? error(503, "vendor_unavailable", { "retry-after": String(res.retryAfter ?? 30) })
-      : error(502, "vendor_rejected");
+    const out =
+      res.status === 410 || (res.status === 400 && res.reason === "BadDeviceToken")
+        ? error(400, "device_token")
+        : res.status >= 500 || res.status === 429
+          ? error(503, "vendor_unavailable", { "retry-after": String(res.retryAfter ?? 30) })
+          : error(502, "vendor_rejected");
+    this.#answered("code", row, res, out.status, ms);
+    return out;
+  }
+
+  /** A line for what Apple answered to a push (`delivery`) or a code. */
+  #answered(
+    what: "delivery" | "code",
+    row: Pick<HandleRow, "handle" | "environment">,
+    res: ApnsResponse,
+    status: number,
+    ms: number,
+  ): void {
+    // 502: Apple refuses the bridge itself, and nothing gets through until somebody looks.
+    this.#log[status === 502 ? "error" : "info"](what, {
+      handle: this.#log.handle(row.handle),
+      env: row.environment,
+      status,
+      code: res.status,
+      ...(res.reason ? { reason: res.reason } : {}),
+      ms: Math.round(ms),
+    });
+  }
+
+  #unreachable(
+    what: "delivery" | "code",
+    row: Pick<HandleRow, "handle" | "environment">,
+    e: unknown,
+  ): void {
+    // The stream only says that it was cancelled; its cause is what happened to the connection.
+    const code = (((e as Error).cause ?? e) as { code?: unknown }).code;
+    this.#log.warn(what, {
+      handle: this.#log.handle(row.handle),
+      env: row.environment,
+      status: 503,
+      reason: typeof code === "string" ? code : "no answer",
+    });
   }
 
   /**
@@ -479,7 +520,6 @@ export class Bridge {
     if (!row) {
       return NOT_THE_KEY;
     }
-    const h = this.#log.handle(handle);
     if (row.over_at !== null) {
       return error(410, "gone");
     }
@@ -506,14 +546,11 @@ export class Bridge {
       }
       this.#backoff.delete(handle);
     }
-    const payload = JSON.stringify({
-      aps: { alert: FALLBACK_ALERT, "mutable-content": 1 },
-      wp: base64Encode(body),
-    });
+    const payload = envelope(this.#c.alert, body);
     if (Buffer.byteLength(payload) > this.#c.maxEnvelopeBytes) {
       return error(413, "too_large");
     }
-    const started = Date.now();
+    const started = performance.now();
     let res: ApnsResponse;
     try {
       res = await this.#apns.send({
@@ -522,31 +559,29 @@ export class Bridge {
         headers: {
           "apns-push-type": "alert",
           "apns-topic": this.#c.apns?.topic ?? "",
-          "apns-expiration": ttl === 0 ? "0" : String(now + ttl),
+          "apns-expiration": ttl === 0 ? "0" : String(now + Math.min(ttl, APNS_KEEPS_SECONDS)),
           "apns-priority": urgency === "high" ? "10" : "5",
         },
         payload,
       });
-    } catch {
-      this.#log.warn("apns unreachable", { handle: h });
+    } catch (e) {
+      this.#unreachable("delivery", row, e);
       return error(503, "vendor_unavailable", { "retry-after": "30" });
     }
     const out = this.#map(row, res, now);
-    this.#log.info("delivery", {
-      handle: h,
-      env: row.environment,
-      status: out.status,
-      code: res.status,
-      ...(res.reason ? { reason: res.reason } : {}),
-      ms: Date.now() - started,
-    });
+    this.#answered("delivery", row, res, out.status, performance.now() - started);
     return out;
   }
 
   /** GUIDE §3 response mapping. */
   #map(row: HandleRow, res: ApnsResponse, now: number): BridgeResult {
     if (res.status === 200) {
-      this.#store.used(row.handle, now);
+      try {
+        this.#store.used(row.handle, now);
+      } catch (e) {
+        // A full disk, for one. Apple has the push: any other answer would bring it again.
+        this.#log.error("could not note a delivery", { error: errorName(e) });
+      }
       const id = res.apnsId ?? randomId(96);
       return {
         status: 201,
@@ -574,10 +609,10 @@ export class Bridge {
       this.#backoff.set(row.handle, now + wait);
       return error(429, "throttled", { "retry-after": String(wait) });
     }
-    if (res.status >= 500) {
+    if (res.status >= 500 || res.reason === "IdleTimeout") {
       return error(503, "vendor_unavailable", { "retry-after": String(res.retryAfter ?? 30) });
     }
-    // Other 400s (DeviceTokenNotForTopic, …) and configuration failures (403, 404) are the
+    // Other 400s (DeviceTokenNotForTopic, …) and configuration failures (403, 404, 405) are the
     // bridge's problem, not a VAPID key mismatch: 502 so the gateway does not read them as one.
     return error(502, "vendor_rejected");
   }
@@ -592,7 +627,7 @@ export class Bridge {
         }
       }
     } catch (e) {
-      this.#log.error("sweep failed", { error: e instanceof Error ? e.name : "unknown" });
+      this.#log.error("sweep failed", { error: errorName(e) });
     }
     for (const [handle, until] of this.#backoff) {
       if (until <= now) {

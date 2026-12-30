@@ -21,9 +21,12 @@ docker run -d --env-file bridge.env -v nostr-push-bridge:/data -v ./keys:/keys:r
   -p 8081:8081 nostr-push-bridge
 ```
 
+`.env.example` lists every setting. An env file made from it must leave `DB_PATH` out for the image.
+
 - **Apple's keys.** The newer ones work for the sandbox or for production, not for both: set
-  `APNS_SANDBOX_KEY_ID`/`_PATH` and `APNS_PRODUCTION_KEY_ID`/`_PATH`, or `APNS_KEY_ID` and
-  `APNS_PRIVATE_KEY_PATH` for an older one that does both. Without a key for an environment, a
+  `APNS_SANDBOX_KEY_ID` and `APNS_SANDBOX_KEY_PATH`, `APNS_PRODUCTION_KEY_ID` and
+  `APNS_PRODUCTION_KEY_PATH`; or `APNS_KEY_ID` and `APNS_PRIVATE_KEY_PATH` for an older one that
+  does both. Without a key for an environment, a
   registration there gets `400 environment_unavailable`. The files are read once at the start;
   one that every user of the machine can read is refused.
 - **Behind a reverse proxy** set `TRUST_PROXY=1`, or all phones share one address and its limit (the
@@ -47,7 +50,9 @@ Anybody can ask for a handle. There is no password in the app, because every cop
   | the whole bridge | 60 codes a minute |
 
   They are kept in memory, but for the handles. Mobile networks put many phones behind one IPv4
-  address: raise the first one when the log often says `registration refused` with `address`.
+  address: raise the first one when the log often says `registration refused` with `address`. Three
+  codes an hour also mean that a phone at a fourth gateway waits for its handle there; iOS would
+  drop more background pushes anyway.
 - **Strangers learn nothing.** A delivery without the right key gets the same `401` whether or not the
   handle exists. Whoever asks for a code to a device token that others have used up is told the
   usual, and no push goes out.
@@ -98,25 +103,31 @@ applies to the delivery:
 5. Envelope over the APNs limit (4096 bytes) → `413` without forwarding.
 6. Forward to APNs: `apns-push-type: alert`, `apns-topic`, `apns-expiration` = now + TTL (`0`
    for TTL 0), `apns-priority` 10 for `Urgency: high` else 5, and the envelope
-   `{"aps":{"alert":{"title":"Nostr","body":"New notification"},"mutable-content":1},"wp":"<base64 body>"}`.
+   `{"aps":{"alert":{…},"mutable-content":1},"wp":"<base64 body>"}`.
 
-Response mapping (GUIDE §3):
+There is no queue here: what Apple did not take, the gateway sends again.
 
 | APNs | Bridge answers |
 | --- | --- |
 | `200` | `201` with `Location` |
-| `410`, `400 BadDeviceToken` | `410` if the handle still maps to the token that was used, else `503` |
-| other `400` (`DeviceTokenNotForTopic`, …), `403`, `404` | `502` (never read as a key mismatch) |
+| `410`, `400 BadDeviceToken` | `410`; but `503` if the handle has another device token meanwhile, or if the app gave this one after the time Apple names |
+| other `400` (`DeviceTokenNotForTopic`, …), `403`, `404`, `405` | `502`: something is set up wrong here. The log has an `error` line with Apple's reason |
 | `413` | `413` |
-| `429` for the device token | `429` with `Retry-After`, remembered for that handle only |
-| `429 TooManyProviderTokenUpdates`, `5xx`, unreachable | `503` with `Retry-After` |
+| `429 TooManyRequests` (one device token) | `429` with `Retry-After`, remembered for that handle only |
+| `429 TooManyProviderTokenUpdates`, `400 IdleTimeout`, `5xx`, unreachable, no answer in 10 seconds | `503` with `Retry-After` |
 
-Logs carry no bodies, device tokens, secrets, pubkeys or raw handles (handles are salted
-hashes).
+Logs carry no bodies, device tokens, secrets, pubkeys, client addresses or raw handles (handles are
+hashes with `LOG_SALT`; without one, the salt is new at each start).
+
+**The words iOS shows when the NSE does not get to run** come from `ALERT_TITLE` and `ALERT_BODY`
+("Nostr", "New notification"). They are sent as text and as keys (`title-loc-key`, `loc-key`), so the
+app translates them by having these words in its strings; `ALERT_TITLE_KEY` and `ALERT_BODY_KEY`
+set other keys. There is no category, name or sender in the envelope: the bridge knows none. Sound
+and grouping are the NSE's to add.
 
 ## Notification Service Extension notes
 
-The app must show something for every push: iOS shows the fallback alert if the NSE fails or
+The app must show something for every push: iOS shows the words above if the NSE fails or
 times out (about 30 seconds).
 
 - **Keys.** Generate the P-256 key pair and the 16-byte auth secret on the device

@@ -1,7 +1,8 @@
 /** Bridge configuration from the environment (see `.env.example`). */
 import { createPrivateKey, type KeyObject } from "node:crypto";
 import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
-import { getPublicKey, hexToBytes, isLowerHex } from "@nostr-push/protocol";
+import { getPublicKey, hexToBytes, isLowerHex, randomId } from "@nostr-push/protocol";
+import { type Alert, DEFAULT_ALERT, envelope } from "./envelope.ts";
 import type { ApnsEnvironment } from "./store.ts";
 
 /** An APNs auth key (`.p8`). A `KeyObject` does not show the key when it is printed. */
@@ -53,6 +54,8 @@ export interface BridgeConfig {
   trustProxy: boolean;
   apns: ApnsCredentials | undefined;
   apnsUrls: { production: string; sandbox: string };
+  /** What iOS shows when the app's extension does not get to run. */
+  alert: Alert;
   dbPath: string;
   proofTtlSeconds: number;
   /** APNs payload limit (4096 for alert pushes). */
@@ -88,6 +91,7 @@ export const makeConfig = (
   trustProxy: false,
   apns: undefined,
   apnsUrls: DEFAULT_APNS_URLS,
+  alert: DEFAULT_ALERT,
   dbPath: ":memory:",
   proofTtlSeconds: 600,
   maxEnvelopeBytes: 4096,
@@ -151,6 +155,24 @@ const loadApns = (
   };
 };
 
+/** A Web Push body with the 2400 bytes of padded text a gateway should keep to (GUIDE §1.6). */
+const USUAL_BODY_BYTES = 2503;
+
+const loadAlert = (env: NodeJS.ProcessEnv, maxEnvelopeBytes: number): Alert => {
+  const title = env.ALERT_TITLE || DEFAULT_ALERT.title;
+  const body = env.ALERT_BODY || DEFAULT_ALERT.body;
+  const alert = {
+    title,
+    titleKey: env.ALERT_TITLE_KEY || title,
+    body,
+    bodyKey: env.ALERT_BODY_KEY || body,
+  };
+  if (Buffer.byteLength(envelope(alert, new Uint8Array(USUAL_BODY_BYTES))) > maxEnvelopeBytes) {
+    throw new Error("ALERT_TITLE and ALERT_BODY are too long: pushes would not fit any more");
+  }
+  return alert;
+};
+
 export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig => {
   const req = (k: string): string => {
     const v = env[k];
@@ -190,6 +212,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
   if (!["debug", "info", "warn", "error"].includes(level)) {
     throw new Error("LOG_LEVEL must be debug, info, warn or error");
   }
+  const maxEnvelopeBytes = int(env.MAX_ENVELOPE_BYTES, 4096);
   return {
     origin,
     listenHost: env.LISTEN_HOST ?? "0.0.0.0",
@@ -209,11 +232,13 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): BridgeConfig =
       production: env.APNS_PRODUCTION_URL || DEFAULT_APNS_URLS.production,
       sandbox: env.APNS_SANDBOX_URL || DEFAULT_APNS_URLS.sandbox,
     },
+    alert: loadAlert(env, maxEnvelopeBytes),
     dbPath: env.DB_PATH ?? "./bridge.sqlite",
     proofTtlSeconds,
-    maxEnvelopeBytes: int(env.MAX_ENVELOPE_BYTES, 4096),
+    maxEnvelopeBytes,
     maxBodyBytes: int(env.MAX_BODY_BYTES, 4096),
-    logSalt: env.LOG_SALT ?? "",
+    // Without a salt anybody with a list of handles could find them in the log.
+    logSalt: env.LOG_SALT || randomId(128),
     logLevel: level as BridgeConfig["logLevel"],
   };
 };

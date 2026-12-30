@@ -54,6 +54,30 @@ it("starts with the published limits, without a password, and refuses a limit of
   );
 });
 
+describe("the words iOS shows when the extension does not run", () => {
+  it("come from the settings; each is its own key unless it is given one", () => {
+    expect(loadConfig(base).alert).toEqual({
+      title: "Nostr",
+      titleKey: "Nostr",
+      body: "New notification",
+      bodyKey: "New notification",
+    });
+    const alert = { ALERT_TITLE: "Example", ALERT_BODY: "Something came", ALERT_BODY_KEY: "push" };
+    expect(loadConfig({ ...base, ...alert }).alert).toEqual({
+      title: "Example",
+      titleKey: "Example",
+      body: "Something came",
+      bodyKey: "push",
+    });
+  });
+
+  it("leave room for a push of the usual size", () => {
+    const load = (n: number) => () => loadConfig({ ...base, ALERT_BODY: "x".repeat(n) });
+    expect(load(250)).not.toThrow();
+    expect(load(350)).toThrow(/too long/);
+  });
+});
+
 describe("Apple's keys", () => {
   it("takes one for each environment, one for both, or one that fills in for the other", () => {
     const own = {

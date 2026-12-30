@@ -97,7 +97,7 @@ export const setup = async (over: Partial<BridgeConfig> = {}, port = 0): Promise
 };
 
 export const call = async (
-  ctx: Ctx,
+  ctx: Pick<Ctx, "base">,
   method: string,
   path: string,
   body?: unknown,
@@ -173,7 +173,7 @@ export const verify = (
 
 /** A gateway-style RFC 8030 delivery to the bridge endpoint (rewritten to the test port). */
 export const push = async (
-  ctx: Ctx,
+  ctx: Pick<Ctx, "base"> & Partial<Pick<Ctx, "vapid" | "now">>,
   endpoint: string,
   opts: {
     device?: Device;
@@ -206,9 +206,9 @@ export const push = async (
   } else if (opts.vapid !== null) {
     headers.authorization = await vapidAuthorization(
       endpoint,
-      opts.vapid ?? ctx.vapid,
+      opts.vapid ?? (ctx.vapid as VapidKeys),
       "mailto:admin@example.com",
-      { now: ctx.now.t },
+      ctx.now ? { now: ctx.now.t } : {},
     );
   }
   const url = new URL(endpoint);

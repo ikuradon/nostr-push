@@ -1,140 +1,160 @@
 /**
- * End to end with the reference gateway: delivery through the bridge, a vendor `410`, the
- * token change with its possession check, and the documented recovery (fresh proof +
- * PUT /endpoint), after which delivery resumes on the new device token.
+ * The whole way: a relay, the reference gateway, the bridge as an operator runs it, a made-up
+ * Apple over HTTP/2, and the phone that opens the push. And back: a phone that is gone or gives
+ * its handle up ends its subscription at the gateway.
  */
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
-import { createHarness, type Harness, note, sleep, waitFor } from "@nostr-push/gateway/testing";
+import { createHarness, type Harness, note, waitFor } from "@nostr-push/gateway/testing";
 import { base64urlEncode, getPublicKey, utf8Decode } from "@nostr-push/protocol";
 import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { decryptAes128gcm } from "@nostr-push/protocol/webpush";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Ctx, call, DEVICE_TOKEN, newDevice, setup, verify, wpOf } from "./support/bridge.ts";
+import { type Device, newDevice, push, wpOf } from "./support/bridge.ts";
+import { createWorld, Phone, type World } from "./support/world.ts";
 
-const freePort = async (): Promise<number> => {
-  const s = createServer();
-  await new Promise<void>((r) => s.listen(0, "127.0.0.1", () => r()));
-  const port = (s.address() as AddressInfo).port;
-  await new Promise<void>((r) => s.close(() => r()));
-  return port;
+const { alice, bob } = TEST_SECRET_KEYS;
+const recipient = getPublicKey(alice);
+
+let world: World;
+let h: Harness;
+let phone: Phone;
+let device: Device;
+let keys: { p256dh: string; auth: string };
+let id: string;
+let token: string;
+
+/** What the phone's extension reads. */
+const opened = () =>
+  Promise.all(
+    phone.alerts().map(async (r) => {
+      const plain = await decryptAes128gcm(wpOf(r), device.ua, device.auth);
+      return JSON.parse(utf8Decode(plain)) as Record<string, unknown>;
+    }),
+  );
+
+const status = () => h.gateway.store.getSubscription(id)?.status;
+
+/** Publishes a reply to alice and waits until her phone has it. */
+const arrives = async (text: string) => {
+  const event = note(bob, [["p", recipient]], text);
+  h.relay.publish(event);
+  await waitFor(
+    async () => (await opened()).some((p) => p.id === event.id && p.preview === text),
+    8000,
+    text,
+  );
 };
 
-const alice = TEST_SECRET_KEYS.alice;
-const bob = TEST_SECRET_KEYS.bob;
-
-let ctx: Ctx;
-let h: Harness;
 beforeEach(async () => {
-  const port = await freePort();
-  ctx = await setup({ origin: `http://127.0.0.1:${port}` }, port);
-  // The gateway signs VAPID and checks proofs on the real clock.
-  ctx.now.t = Math.floor(Date.now() / 1000);
+  world = await createWorld();
   h = await createHarness();
-  await h.start({ pushOrigins: [{ origin: ctx.base, proof: true }] });
+  await h.start({ pushOrigins: [{ origin: world.base, proof: true }] });
+  phone = new Phone(world);
+  device = await newDevice();
+  keys = { p256dh: device.p256dh, auth: base64urlEncode(device.auth) };
+  const proof = await phone.register(h.vapid.publicKey, { recipient, p256dh: device.p256dh });
+  const created = await h.nip98(alice, "POST", "/subscriptions", {
+    endpoint: phone.issued.endpoint,
+    keys,
+    vapid_public_key: h.vapid.publicKey,
+    bridge_proof: proof,
+  });
+  expect(created).toMatchObject({ status: 201, body: { status: "active" } });
+  id = created.body?.id as string;
+  token = created.body?.token as string;
+  await h.ready();
 });
 afterEach(async () => {
   await h.close();
-  await ctx.close();
+  await world.close();
 });
 
-describe("bridge behind the reference gateway", () => {
-  it("recovers from a vendor 410 with a verified token change, a fresh proof and PUT /endpoint", async () => {
-    const device = await newDevice();
-    const keys = { p256dh: device.p256dh, auth: base64urlEncode(device.auth) };
-    const recipient = getPublicKey(alice);
-    const issued = await call(ctx, "POST", "/v1/handles", {
-      device_token: DEVICE_TOKEN,
-      vapid_public_key: h.vapid.publicKey,
-    });
-    const handle = issued.body as { handle: string; handle_secret: string; endpoint: string };
-    const v = await verify(ctx, handle, { recipient, p256dh: device.p256dh });
-    const created = await h.nip98(alice, "POST", "/subscriptions", {
-      endpoint: handle.endpoint,
+describe("through a gateway to Apple and back", () => {
+  it("brings a reply to the phone, unopened on its way, also when Apple was away", async () => {
+    await arrives("the words of a reply");
+    expect(JSON.stringify(world.apple.production.received)).not.toContain("words of a reply");
+    // The bridge keeps nothing: the gateway sends it again.
+    const away = { status: 503, reason: "ServiceUnavailable", retryAfter: 1 };
+    world.apple.production.answers.push(away, away);
+    await arrives("the words of a second one");
+  });
+
+  it("ends the subscription when the app gives its handle up", async () => {
+    await arrives("before");
+    expect((await phone.request("DELETE", "")).status).toBe(204);
+    h.relay.publish(note(bob, [["p", recipient]], "after"));
+    await waitFor(() => status() === "gone", 8000, "gone");
+    expect(phone.alerts()).toHaveLength(1);
+  });
+
+  it("recovers from a phone Apple called gone: new device token, fresh proof, PUT /endpoint", async () => {
+    await arrives("one");
+    const timestamp = Date.now() + 60_000;
+    world.apple.production.answers.push({ status: 410, reason: "Unregistered", timestamp });
+    h.relay.publish(note(bob, [["p", recipient]], "two"));
+    await waitFor(() => status() === "gone", 8000, "gone");
+
+    // The app starts, gives its new device token, and sends back the code that came to it.
+    phone.deviceToken = Phone.newDeviceToken();
+    const given = await phone.request("PUT", "/token", { device_token: phone.deviceToken });
+    expect(given.status).toBe(202);
+    const proof = await phone.confirm({ recipient, p256dh: device.p256dh });
+    // The handle works again; the gateway learns it from the app (same endpoint: its token is
+    // enough).
+    const revived = await h.bearer(token, "PUT", `/subscriptions/${id}/endpoint`, {
+      endpoint: phone.issued.endpoint,
       keys,
       vapid_public_key: h.vapid.publicKey,
-      bridge_proof: (v.body as { bridge_proof: unknown }).bridge_proof,
+      bridge_proof: proof,
     });
-    expect(created.status).toBe(201);
-    expect(created.body?.status).toBe("active");
-    const id = created.body?.id as string;
-    await h.ready();
-
-    const alerts = () => ctx.apns.sent.filter((r) => r.headers["apns-push-type"] === "alert");
-    h.relay.publish(note(bob, [["p", recipient]], "one"));
-    await waitFor(() => alerts().length === 1, 8000, "first alert");
-
-    // APNs reports the token unregistered: the bridge answers 410, the gateway marks gone.
-    ctx.apns.answers.push({ status: 410, reason: "Unregistered" });
-    h.relay.publish(note(bob, [["p", recipient]], "two"));
-    await waitFor(() => h.gateway.store.getSubscription(id)?.status === "gone", 8000, "gone");
-
-    // The app registers a new token and answers the challenge sent to it.
-    const newToken = "cd".repeat(32);
-    const bearer = { authorization: `Bearer ${handle.handle_secret}` };
-    expect(
-      (
-        await call(
-          ctx,
-          "PUT",
-          `/v1/handles/${handle.handle}/token`,
-          { device_token: newToken },
-          bearer,
-        )
-      ).status,
-    ).toBe(202);
-    const fresh = await verify(ctx, handle, { recipient, p256dh: device.p256dh });
-    expect(fresh.status).toBe(200);
-
-    // The bridge mapping is fixed, but the gateway still holds the subscription gone.
-    h.relay.publish(note(bob, [["p", recipient]], "three"));
-    await sleep(300);
-    expect(alerts()).toHaveLength(2);
-
-    // Recovery: PUT /endpoint (same endpoint, bearer: same origin) with the fresh proof.
-    const revived = await h.bearer(
-      created.body?.token as string,
-      "PUT",
-      `/subscriptions/${id}/endpoint`,
-      {
-        endpoint: handle.endpoint,
-        keys,
-        vapid_public_key: h.vapid.publicKey,
-        bridge_proof: (fresh.body as { bridge_proof: unknown }).bridge_proof,
-      },
-    );
-    expect(revived.status).toBe(200);
-    expect(revived.body?.status).toBe("active");
+    expect(revived).toMatchObject({ status: 200, body: { status: "active" } });
     // A revived subscription starts from a fresh baseline; wait until its REQ is caught up.
     await waitFor(
       async () => {
-        const d = await h.bearer(
-          created.body?.token as string,
-          "GET",
-          `/subscriptions/${id}/relays`,
-        );
+        const d = await h.bearer(token, "GET", `/subscriptions/${id}/relays`);
         const relays = d.body?.relays as { state: Record<string, string> }[] | undefined;
         return relays?.[0]?.state.public === "caught-up";
       },
       8000,
       "revived subscription caught up",
     );
-    const four = note(bob, [["p", recipient]], "four");
-    h.relay.publish(four);
-    // Events missed while gone but inside the catch-up window may arrive too ("three").
-    const ids = async () => {
-      const out: string[] = [];
-      for (const r of alerts().slice(2)) {
-        const plain = await decryptAes128gcm(wpOf(r), device.ua, device.auth);
-        out.push((JSON.parse(utf8Decode(plain)) as { id?: string }).id ?? "");
-      }
-      return out;
-    };
-    await waitFor(async () => (await ids()).includes(four.id), 8000, "resumed alert");
-    expect(
-      alerts()
-        .slice(2)
-        .every((r) => r.deviceToken === newToken),
-    ).toBe(true);
+    await arrives("four");
+  });
+
+  it("leaves no secret, person or place in the bridge's log of all that", async () => {
+    await arrives("private words");
+    const first = phone.deviceToken;
+    phone.deviceToken = Phone.newDeviceToken();
+    await phone.request("PUT", "/token", { device_token: phone.deviceToken });
+    await phone.confirm({ recipient, p256dh: device.p256dh });
+    world.apple.production.answers.push(
+      { status: 403, reason: "InvalidProviderToken" },
+      { status: 410, reason: "Unregistered" },
+    );
+    const { endpoint, handle, handle_secret } = phone.issued;
+    const vapid = { ...h.vapid };
+    for (const expected of [502, 410]) {
+      expect((await push(world, endpoint, { vapid })).status).toBe(expected);
+    }
+    expect((await push(world, endpoint, { vapid: null })).status).toBe(401);
+    await phone.request("DELETE", "");
+    expect(world.logs.length).toBeGreaterThan(5);
+    const { received } = world.apple.production;
+    const log = world.logs.join("\n");
+    for (const needle of [
+      handle,
+      handle_secret,
+      first,
+      phone.deviceToken,
+      recipient,
+      device.p256dh,
+      h.vapid.publicKey,
+      "127.0.0.1",
+      ...received.flatMap((r) =>
+        Object.values(JSON.parse(r.payload)).filter((v) => typeof v === "string"),
+      ),
+      ...received.map((r) => String(r.headers.authorization)),
+    ]) {
+      expect(log).not.toContain(needle);
+    }
   });
 });

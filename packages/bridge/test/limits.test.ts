@@ -90,6 +90,17 @@ describe("limits", () => {
     expect(ctx.apns.sent).toHaveLength(4);
   });
 
+  it("leaves a code on its way good when the phone asks again from another network", async () => {
+    const h = (await ask("192.0.2.1", DEVICE_TOKEN)).body as Issued;
+    for (let i = 0; i < 2; i++) {
+      await giveToken(h, DEVICE_TOKEN);
+    }
+    const code = lastChallenge(ctx);
+    expect((await giveToken(h, DEVICE_TOKEN, "198.51.100.1")).status).toBe(202);
+    expect(ctx.apns.sent).toHaveLength(3);
+    expect((await verify(ctx, h, {}, code)).status).toBe(200);
+  });
+
   it("does not count codes Apple never took", async () => {
     ctx.apns.answers.push(new Error("away"), { status: 503 }, { status: 503 });
     for (let i = 0; i < 3; i++) {

@@ -6,6 +6,7 @@
  */
 import type { NostrEvent } from "@nostr-push/protocol";
 import { RelayConnection } from "./connection.ts";
+import type { Doors } from "./doors.ts";
 import { type Answer, Lookups } from "./lookups.ts";
 
 /** Connections open at once. */
@@ -23,6 +24,10 @@ export interface AskerOptions {
   concurrency: number;
   /** Development and tests only: `ws:` and private addresses. */
   allowPrivate: boolean;
+  /** Relays that are never asked. */
+  blocked?: (relay: string) => boolean;
+  userAgent?: string | undefined;
+  doors?: Doors | undefined;
 }
 
 /** A relay asked lately. */
@@ -56,6 +61,9 @@ export class Asker {
   }
 
   async event(relay: string, id: string): Promise<Answer> {
+    if (this.#o.blocked?.(relay)) {
+      return null;
+    }
     const contact = this.#contacts.get(relay) ?? this.#open(relay);
     if (!contact) {
       return undefined;
@@ -108,8 +116,9 @@ export class Asker {
       }
       this.#end(idle[0]);
     }
+    const { allowPrivate, userAgent, doors } = this.#o;
     const conn = new RelayConnection(
-      { url: relay, label: "anon", allowPrivate: this.#o.allowPrivate },
+      { url: relay, label: "anon", allowPrivate, userAgent, doors },
       {
         onOpen: () => {},
         onReady: () => contact.lookups.pump(),

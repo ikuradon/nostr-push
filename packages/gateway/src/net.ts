@@ -128,21 +128,32 @@ export const isInternalAddress = (address: string): boolean => {
   return family === 6 && internal.check(address, "ipv6");
 };
 
+/** Whether a socket may go to an address. */
+export type Accept = (address: string) => boolean;
+
+/** Every address the name leads to is taken already (see `checkedLookup`). */
+export class AddressTaken extends EndpointRefused {}
+
 /**
  * A `lookup` for sockets that resolves, keeps the addresses `accept` allows and makes the
- * socket connect to the first of them (the address that was checked).
+ * socket connect to the first of them (the address that was checked). Of those it takes the first
+ * that is `free`.
  */
 const filteredLookup =
-  (accept: (address: string) => boolean, refusal: string): LookupFn =>
+  (accept: Accept, refusal: string, free: Accept = () => true): LookupFn =>
   (hostname, options, cb) => {
     dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
       if (err) {
         cb(err, "");
         return;
       }
-      const first = (addresses as LookupAddress[]).find((a) => accept(a.address));
+      const allowed = (addresses as LookupAddress[]).filter((a) => accept(a.address));
+      const first = allowed.find((a) => free(a.address));
       if (!first) {
-        cb(new EndpointRefused(refusal), "");
+        cb(
+          allowed.length > 0 ? new AddressTaken("address taken") : new EndpointRefused(refusal),
+          "",
+        );
         return;
       }
       if ((options as { all?: boolean }).all) {
@@ -153,11 +164,11 @@ const filteredLookup =
     });
   };
 
-/** A `lookup` that refuses private addresses (unless allowed). */
-export const checkedLookup = (allowPrivate: boolean): LookupFn =>
+/** A `lookup` that refuses private addresses (unless allowed), and those that are not `free`. */
+export const checkedLookup = (allowPrivate: boolean, free?: Accept): LookupFn =>
   allowPrivate
-    ? filteredLookup(() => true, "no address")
-    : filteredLookup((a) => !isPrivateAddress(a), "no public address");
+    ? filteredLookup(() => true, "no address", free)
+    : filteredLookup((a) => !isPrivateAddress(a), "no public address", free);
 
 /**
  * A `lookup` for an operator's relay dial URL (trusted configuration, never user input): any

@@ -10,7 +10,6 @@ import {
   sameRelay,
   tagValues,
   tryNormalizeRelayUrl,
-  verifyEvent,
 } from "@nostr-push/protocol";
 import type { CallbackBodyRow, CallbackFault, CallbackRow, Store, SubscriptionRow } from "./db.ts";
 import { ApiError, badRequest } from "./http/errors.ts";
@@ -18,6 +17,7 @@ import type { Intake, IntakeContext } from "./intake.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
 import type { Answer } from "./relay/lookups.ts";
+import type { Verifier } from "./verified.ts";
 
 /** A body holds one event; what relays accept is far below this. */
 export const MAX_CALLBACK_BODY = 256 * 1024;
@@ -41,6 +41,7 @@ export interface InboxDeps {
   ask: (relay: string, id: string) => Promise<Answer>;
   /** May be asked without the user's consent (NIP-WP `refetch`). */
   isAttached: (relay: string) => boolean;
+  verifier: Verifier;
   metrics: Metrics;
   logger: Logger;
   now: () => number;
@@ -232,7 +233,7 @@ export class Inbox {
     if (!sub) {
       return this.#untold(row);
     }
-    if ((event as Partial<NostrEvent>).id !== id || !verifyEvent(event)) {
+    if ((event as Partial<NostrEvent>).id !== id || !this.#d.verifier.holds(event)) {
       this.#faulty(row, "invalid");
       return true;
     }

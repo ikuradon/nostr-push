@@ -120,11 +120,16 @@ export interface CheckpointRow {
  *   never used once the relay asks for AUTH.
  * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
  *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
+ * - `anon-b`: since when the registration wants this outside relay (GUIDE §1.14); fixed. The first
+ *   anonymous REQ there catches up from here, and none goes further back.
  */
-export type ConnRole = "anon" | "priv" | "priv-u" | "priv-b";
+export type ConnRole = "anon" | "anon-b" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
 export const SCHEMA_VERSION = 7;
+
+/** How long a statement waits for a lock that another connection holds. */
+const BUSY_MS = 5000;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -241,9 +246,10 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     // busy_timeout first: another connection (the admin CLI, a backup) may hold a lock briefly.
-    // secure_delete: the private events that relays post are gone once they are worked off.
+    // secure_delete: the private events that relays post are gone once they are worked off, from
+    // the file itself; `emptyLog` is for the log beside it.
     this.db.exec(
-      "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
+      `PRAGMA busy_timeout = ${BUSY_MS}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;`,
     );
     this.db.exec(SCHEMA);
     this.#migrate();
@@ -507,6 +513,21 @@ export class Store {
     return out;
   }
 
+  /**
+   * Empties the log beside the database. It keeps every page as it was written, private events
+   * and deleted registrations included, until it begins anew by itself: with one user after weeks.
+   */
+  emptyLog(): void {
+    // Without waiting: whoever makes a backup may read for minutes, and nobody is held up for it.
+    this.db.exec("PRAGMA busy_timeout = 0");
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // The change itself is stored. The next clean-up empties the log.
+    }
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
+  }
+
   /** Removes everything held for a subscription. */
   deleteSubscription(id: string): void {
     this.tx(() => {
@@ -525,6 +546,7 @@ export class Store {
       }
       this.db.prepare("DELETE FROM subscriptions WHERE id = ?").run(id);
     });
+    this.emptyLog();
   }
 
   // --- private mutes ---------------------------------------------------------------------
@@ -649,14 +671,32 @@ export class Store {
    * longer exists (a deletion removes every checkpoint for good).
    */
   advanceCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
-    this.db
-      .prepare(
-        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
-         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
-         ON CONFLICT(sub_id, relay, grp, conn)
-         DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
-      )
-      .run(subId, relay, grp, conn, ts, subId);
+    this.#advance([{ subId, grp, conn, ts }], relay);
+  }
+
+  /** The same for many at one relay, in one transaction. */
+  advanceCheckpoints(
+    relay: string,
+    rows: readonly { subId: string; grp: string; conn: ConnRole; ts: number }[],
+  ): void {
+    if (rows.length > 0) {
+      this.tx(() => this.#advance(rows, relay));
+    }
+  }
+
+  #advance(
+    rows: readonly { subId: string; grp: string; conn: ConnRole; ts: number }[],
+    relay: string,
+  ): void {
+    const put = this.db.prepare(
+      `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+       SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
+       ON CONFLICT(sub_id, relay, grp, conn)
+       DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
+    );
+    for (const { subId, grp, conn, ts } of rows) {
+      put.run(subId, relay, grp, conn, ts, subId);
+    }
   }
 
   /** Records a checkpoint only if none exists (the first baseline boundary); same guard. */
@@ -668,6 +708,23 @@ export class Store {
          ON CONFLICT(sub_id, relay, grp, conn) DO NOTHING`,
       )
       .run(subId, relay, grp, conn, ts, subId);
+  }
+
+  /** Forgets how far a subscription was read on all but these relays. */
+  keepCheckpoints(subId: string, relays: readonly string[]): void {
+    this.db
+      .prepare(
+        "DELETE FROM checkpoints WHERE sub_id = ? AND relay NOT IN (SELECT value FROM json_each(?))",
+      )
+      .run(subId, JSON.stringify(relays));
+  }
+
+  /** Relays that have answered a question for a registration's posts or messages. */
+  answeredRelays(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn = 'anon'")
+      .all() as { relay: string }[];
+    return rows.map((r) => r.relay);
   }
 
   allCheckpoints(): CheckpointRow[] {

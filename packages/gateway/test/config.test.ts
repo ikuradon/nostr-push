@@ -1,10 +1,11 @@
 /** Issue #12: VAPID key normalisation and the example push origins. */
 import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import { matchPushOrigin, type PushOrigin } from "@nostr-push/protocol";
 import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { describe, expect, it } from "vitest";
-import { makeConfig } from "../src/config.ts";
+import { loadConfig, makeConfig } from "../src/config.ts";
 import { Gateway } from "../src/gateway.ts";
 
 const vapid = await generateVapidKeys();
@@ -74,5 +75,21 @@ describe(".env.example", () => {
     const origins = JSON.parse(line?.slice("PUSH_ORIGINS=".length) ?? "") as PushOrigin[];
     expect(matchPushOrigin("https://jmt17.google.com/fcm/send/x", origins)).toBeDefined();
     expect(matchPushOrigin("https://fcm.googleapis.com/fcm/send/x", origins)).toBeDefined();
+  });
+});
+
+describe("examples/general", () => {
+  it("the settings start a gateway that watches public relays once the keys are filled in", () => {
+    const url = new URL("../examples/general/gateway.env.example", import.meta.url);
+    const env = parseEnv(readFileSync(url, "utf8"));
+    const c = loadConfig({
+      ...env,
+      GATEWAY_SECRET_KEY: "11".repeat(32),
+      LOG_SALT: "a salt for this test only",
+      VAPID_PUBLIC_KEY: vapid.publicKey,
+      VAPID_PRIVATE_KEY: vapid.privateKey,
+    });
+    expect(c).toMatchObject({ attachedRelays: [], watchExternal: true, trustProxy: true });
+    expect(c.capacity.maxSubscriptions).toBe(2000);
   });
 });

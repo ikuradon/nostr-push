@@ -1,7 +1,8 @@
 /** A manager wired to the fakes (one "tab"); share parts between calls to model several tabs. */
 import { MemoryRecordStore, type RecordStore } from "@nostr-push/sw/store";
 import { facade, Manager } from "../manager/core.ts";
-import type { NostrPush, NostrPushOptions } from "../manager/types.ts";
+import { withSources } from "../manager/sources.ts";
+import type { NostrPush, NostrPushCoreOptions } from "../manager/types.ts";
 import { type Nip9aHooks, type Nip9aPush, type SignatureAsk, withNip9a } from "../nip9a/index.ts";
 import { verifyEvent } from "../verify.ts";
 import {
@@ -43,7 +44,7 @@ export interface TestPush {
 export interface TestPushOverrides
   extends Partial<Omit<TestPush, "push" | "serviceWorker" | "location">> {
   /** Manager options; `platform` entries override the fakes. */
-  options?: NostrPushOptions;
+  options?: Partial<NostrPushCoreOptions>;
   /** The configured `gateway` option (default: the fake gateway's origin; `null`: none). */
   configuredGateway?: string | null;
   location?: { href: string };
@@ -73,7 +74,7 @@ export const createTestPushWithManager = (
   relays.reach = gateway.fetch;
   const options = over.options ?? {};
   const configured = over.configuredGateway === undefined ? gateway.origin : over.configuredGateway;
-  const manager = new Manager({
+  const plain = new Manager({
     ...(configured !== null ? { gateway: configured } : {}),
     signer,
     store,
@@ -101,6 +102,7 @@ export const createTestPushWithManager = (
       ...options.platform,
     },
   });
+  const manager = withSources(plain, options.relaySources);
   return {
     push: facade(manager),
     manager,

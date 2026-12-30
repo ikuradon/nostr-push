@@ -109,6 +109,8 @@ export class TestRelay {
   /** REQs whose answer (stored events and EOSE) is held until `releaseHeld()`. */
   holdReqs: ((subId: string) => boolean) | undefined;
   readonly held: { subId: string; send: () => void }[] = [];
+  /** The `CLOSED` text for a REQ this relay does not take, if it is one. */
+  refuseReq: ((subId: string, filters: Filter[]) => string | undefined) | undefined;
   /** Connections accepted so far. */
   connections = 0;
   /** The relay's public service URL: when set, AUTH must carry it as the `relay` tag. */
@@ -122,8 +124,14 @@ export class TestRelay {
   nip11: Record<string, unknown> = { name: "test relay" };
   /** Answer NIP-11 requests only after this many ms (-1: never). */
   nip11DelayMs = 0;
-  /** NIP-11 requests received: `Host` header and request target. */
-  readonly nip11Requests: { host: string; path: string }[] = [];
+  /** NIP-11 requests received: `Host` header, request target and `User-Agent`. */
+  readonly nip11Requests: { host: string; path: string; agent: string | undefined }[] = [];
+  /** Answer upgrade requests with this HTTP status, and `Retry-After` if set. */
+  refuse: { status: number; retryAfter?: string } | undefined;
+  /** Close each connection at once with this code. */
+  closeWith: number | undefined;
+  /** `User-Agent` of every upgrade request, refused ones included. */
+  readonly agents: (string | undefined)[] = [];
   /** Open subscriptions allowed per socket (probes and lookups count); undefined: no limit. */
   maxSubs: number | undefined;
   /** How a REQ over `maxSubs` is refused: `CLOSED` with the text, or a `NOTICE` (strfry). */
@@ -136,6 +144,8 @@ export class TestRelay {
   maxLimit: number | undefined;
   /** Results per REQ in all (some relays cap a REQ, not each filter); undefined: none. */
   reqLimit: number | undefined;
+  /** Answer a filter with `until` as if it had none. */
+  ignoreUntil = false;
   /** Most subscriptions open at once on any one socket, and of those anonymous lookups. */
   peakSubs = 0;
   peakLookups = 0;
@@ -150,7 +160,8 @@ export class TestRelay {
 
   async start(port = 0): Promise<void> {
     const server = createServer((req, res) => {
-      this.nip11Requests.push({ host: req.headers.host ?? "", path: req.url ?? "" });
+      const { host = "", "user-agent": agent } = req.headers;
+      this.nip11Requests.push({ host, path: req.url ?? "", agent });
       const answer = () => {
         if (req.headers.accept !== "application/nostr+json") {
           res.statusCode = 404;
@@ -172,10 +183,26 @@ export class TestRelay {
       }
     });
     this.#http = server;
-    this.#wss = new WebSocketServer({ server });
+    this.#wss = new WebSocketServer({
+      server,
+      verifyClient: ({ req }, done) => {
+        this.agents.push(req.headers["user-agent"]);
+        const { status, retryAfter } = this.refuse ?? {};
+        done(
+          status === undefined,
+          status,
+          "",
+          retryAfter === undefined ? {} : { "Retry-After": retryAfter },
+        );
+      },
+    });
     await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", () => resolve()));
     this.port = (server.address() as AddressInfo).port;
     this.#wss.on("connection", (ws, req) => {
+      if (this.closeWith !== undefined) {
+        ws.close(this.closeWith, "not you");
+        return;
+      }
       this.hosts.push(req.headers.host ?? "");
       this.paths.push(req.url ?? "");
       this.#onConnection(ws);
@@ -249,6 +276,13 @@ export class TestRelay {
     }));
   }
 
+  /** Sends a `NOTICE` to everybody. */
+  notice(text: string): void {
+    for (const c of this.#clients) {
+      c.ws.send(JSON.stringify(["NOTICE", text]));
+    }
+  }
+
   /** Sends a fresh AUTH challenge on every open connection (an earlier AUTH still stands). */
   rechallenge(): void {
     for (const c of this.#clients) {
@@ -312,6 +346,11 @@ export class TestRelay {
         const subId = rest[0] as string;
         const filters = rest.slice(1) as Filter[];
         this.reqs.push({ authed: c.authed, subId, filters });
+        const no = this.refuseReq?.(subId, filters);
+        if (no !== undefined) {
+          ws.send(JSON.stringify(["CLOSED", subId, no]));
+          return;
+        }
         if (this.authRequiredForAll && c.authed === undefined) {
           ws.send(
             JSON.stringify(["CLOSED", subId, "auth-required: this relay serves members only"]),
@@ -352,13 +391,15 @@ export class TestRelay {
         // Per filter, newest first, up to its limit (NIP-01), capped by the relay.
         const seen = new Set<string>();
         const out: NostrEvent[] = [];
+        const asked = (f: Filter): Filter =>
+          this.ignoreUntil ? { ...f, until: Number.MAX_SAFE_INTEGER } : f;
         for (const f of filters) {
           const cap = Math.min(
             f.limit ?? this.defaultLimit ?? Number.POSITIVE_INFINITY,
             this.maxLimit ?? Number.POSITIVE_INFINITY,
           );
           const hits = this.events
-            .filter((e) => matches(f, e) && this.#mayRead(c, e))
+            .filter((e) => matches(asked(f), e) && this.#mayRead(c, e))
             .sort((a, b) => b.created_at - a.created_at)
             .slice(0, cap);
           for (const e of hits) {
@@ -430,6 +471,17 @@ export class TestRelay {
     for (const c of this.#clients) {
       for (const [subId, filters] of c.subs) {
         if (filters.some((f) => matches(f, e)) && this.#mayRead(c, e)) {
+          c.ws.send(JSON.stringify(["EVENT", subId, e]));
+        }
+      }
+    }
+  }
+
+  /** Sends an event as it is to every open subscription but probes: a relay that lies. */
+  force(e: NostrEvent, to: (subId: string) => boolean = () => true): void {
+    for (const c of this.#clients) {
+      for (const subId of c.subs.keys()) {
+        if (!subId.startsWith("probe:") && to(subId)) {
           c.ws.send(JSON.stringify(["EVENT", subId, e]));
         }
       }

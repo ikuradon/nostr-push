@@ -8,7 +8,7 @@ import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig, makeConfig } from "../src/config.ts";
-import { fetchRelayLimits } from "../src/relay/nip11.ts";
+import { fetchRelayInfo } from "../src/relay/nip11.ts";
 import {
   BUILTIN_LIMITS,
   budget,
@@ -398,7 +398,7 @@ describe("NIP-11 fetch (C1c)", () => {
       res.setHeader("Content-Type", "application/nostr+json");
       res.end(JSON.stringify({ limitation: { max_subscriptions: 5, max_filters: 2 } }));
     });
-    const limits = await fetchRelayLimits({
+    const { limits } = await fetchRelayInfo({
       url: `ws://127.0.0.1:${port}/path?x=1`,
       allowPrivate: true,
       timeoutMs: 2000,
@@ -415,7 +415,7 @@ describe("NIP-11 fetch (C1c)", () => {
       seen.push({ url: req.url, host: req.headers.host });
       res.end(JSON.stringify({ limitation: { max_subscriptions: 9 } }));
     });
-    const limits = await fetchRelayLimits({
+    const { limits } = await fetchRelayInfo({
       url: "wss://relay.example.com/service?mode=public",
       allowPrivate: false,
       dialUrl: `ws://127.0.0.1:${port}`,
@@ -440,17 +440,17 @@ describe("NIP-11 fetch (C1c)", () => {
       // "hang": never answers
     });
     const url = `ws://127.0.0.1:${port}/`;
-    await expect(fetchRelayLimits({ url, allowPrivate: false, timeoutMs: 2000 })).rejects.toThrow();
-    await expect(fetchRelayLimits({ url, allowPrivate: true, timeoutMs: 2000 })).rejects.toThrow(
+    await expect(fetchRelayInfo({ url, allowPrivate: false, timeoutMs: 2000 })).rejects.toThrow();
+    await expect(fetchRelayInfo({ url, allowPrivate: true, timeoutMs: 2000 })).rejects.toThrow(
       /status 301/,
     );
     mode = "large";
-    await expect(fetchRelayLimits({ url, allowPrivate: true, timeoutMs: 2000 })).rejects.toThrow();
+    await expect(fetchRelayInfo({ url, allowPrivate: true, timeoutMs: 2000 })).rejects.toThrow();
     mode = "junk";
-    await expect(fetchRelayLimits({ url, allowPrivate: true, timeoutMs: 2000 })).rejects.toThrow();
+    await expect(fetchRelayInfo({ url, allowPrivate: true, timeoutMs: 2000 })).rejects.toThrow();
     mode = "hang";
     const t = Date.now();
-    await expect(fetchRelayLimits({ url, allowPrivate: true, timeoutMs: 300 })).rejects.toThrow();
+    await expect(fetchRelayInfo({ url, allowPrivate: true, timeoutMs: 300 })).rejects.toThrow();
     expect(Date.now() - t).toBeLessThan(2000);
     server?.closeAllConnections();
   });

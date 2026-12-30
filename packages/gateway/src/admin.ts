@@ -102,7 +102,9 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
       return 0;
     }
     if (command === "clear-private-mutes") {
-      io.out(JSON.stringify({ cleared: store.clearPrivateMutes() }));
+      const cleared = store.clearPrivateMutes();
+      store.emptyLog();
+      io.out(JSON.stringify({ cleared }));
       return 0;
     }
     if (command === "list") {

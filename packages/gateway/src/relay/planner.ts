@@ -157,6 +157,8 @@ export interface PackOptions {
    * set: what one subscription's own REQ asked for, so a wire of units apart can be split.
    */
   maxUnitsPerWire?: number | undefined;
+  /** Bytes to leave free for each filter, for what a later question adds to it. */
+  spareBytesPerFilter?: number;
   /** The wire id the i-th packed wire will be sent with (its length counts). */
   idFor: (i: number) => string;
 }
@@ -209,6 +211,7 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
     return wire;
   };
   const perWire = o.maxUnitsPerWire ?? Number.POSITIVE_INFINITY;
+  const spare = o.spareBytesPerFilter ?? 0;
   for (const key of [...groups.keys()].sort()) {
     const group = (groups.get(key) as PlanEntry<T>[]).sort(
       (a, b) => a.since - b.since || (a.pubkey < b.pubkey ? -1 : a.pubkey > b.pubkey ? 1 : 0),
@@ -238,7 +241,7 @@ export const pack = <T>(entries: readonly PlanEntry<T>[], o: PackOptions): Packe
         }
       }
       // A new filter, in the current wire if it fits there.
-      const fb = filterBytes(e.kinds, [e.pubkey], e.since) + 1;
+      const fb = filterBytes(e.kinds, [e.pubkey], e.since) + 1 + spare;
       let target = wire;
       if (
         !target ||

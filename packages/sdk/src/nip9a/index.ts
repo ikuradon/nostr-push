@@ -5,6 +5,7 @@
  * state.
  */
 import { facade, Manager } from "../manager/core.ts";
+import { withSources } from "../manager/sources.ts";
 import type { NostrPush, NostrPushCoreOptions } from "../manager/types.ts";
 import type { Outcome } from "../outcome.ts";
 import { Nip9aManager } from "./managed.ts";
@@ -76,6 +77,6 @@ export function createNostrPush(opts: NostrPushCoreOptions & { nip9a?: false }):
 export function createNostrPush(
   opts: Nip9aPushOptions | (NostrPushCoreOptions & { nip9a?: false }),
 ): NostrPush {
-  const m = new Manager(opts);
+  const m = withSources(new Manager(opts), opts.relaySources);
   return opts.nip9a === true ? withNip9a(m, opts) : facade(m);
 }

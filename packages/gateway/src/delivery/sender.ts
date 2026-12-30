@@ -11,7 +11,7 @@
 import { base64urlDecode, matchPushOrigin, utf8Encode, wakePayload } from "@nostr-push/protocol";
 import { encryptAes128gcm, paddedLength, vapidAuthorization } from "@nostr-push/protocol/webpush";
 import { isUnlisted } from "../bridge.ts";
-import type { GatewayConfig } from "../config.ts";
+import { type GatewayConfig, offersDm } from "../config.ts";
 import type { DueRow, QueueRow, Store, SubscriptionRow } from "../db.ts";
 import { endpointHost, type Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
@@ -193,7 +193,7 @@ export class Sender {
         store.deleteQueue(q.id);
         return;
       }
-      if (q.category === "dm" && !config.dm) {
+      if (q.category === "dm" && !offersDm(config)) {
         // Queued while DM notifications were on (before a restart with them off): not sent,
         // not even as a wake. A coalesced wake has no category and carries only a count, so
         // it is still sent.

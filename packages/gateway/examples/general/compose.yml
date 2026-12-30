@@ -1,0 +1,34 @@
+# A gateway that watches public relays: one container, one volume, TLS in front of it (Caddyfile).
+# README, "Running a general gateway".
+#
+#   cp gateway.env.example gateway.env     fill it in, and never commit it
+#   docker compose up -d --build
+services:
+  gateway:
+    build:
+      context: ../../../..
+      dockerfile: packages/gateway/Dockerfile
+    env_file: gateway.env
+    # Only the proxy on this machine reaches it.
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # Enough for the 2,000 registrations it takes unless told otherwise (README: what it costs).
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  data:

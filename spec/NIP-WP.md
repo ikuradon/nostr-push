@@ -48,7 +48,7 @@ The gateway serves `GET <origin>/.well-known/nostr-push.json` (`application/json
 - `version`: clients MUST NOT register with a gateway whose `version` they do not implement.
 - `api`: base URL for the paths below. `pubkey`: NIP-44 recipient for private mutes.
 - `vapid_public_key`: the `applicationServerKey` (65-byte uncompressed P-256 point) for new subscriptions. `retiring_vapid_keys`: keys still used for existing subscriptions until `cutoff`, not accepted for new ones.
-- `watches_external`: the gateway opens REQs on relays chosen per user (the question that `refetch` allows is none of them). `accepts_nip9a`: it accepts NIP-9A callbacks, from at most `limits.max_nip9a_relays` relays for each subscription. `attached_relays`: relays it reads with the read grant. At least one event source MUST be offered. `fallback_relays`: extra relays watched when a subscription enables `fallback`.
+- `watches_external`: the gateway opens REQs on relays chosen per user (the question that `refetch` allows is none of them). `accepts_nip9a`: it accepts NIP-9A callbacks, from at most `limits.max_nip9a_relays` relays for each subscription. `attached_relays`: relays it reads with the read grant. At least one event source MUST be offered. `fallback_relays`: extra relays watched when a subscription enables `fallback`. Of each relay list that a subscription enables (`nip65_read`, `dm_relays`) a gateway MAY watch only the first `limits.max_read_relays` relays, in the order of the list event; it reports the others as `not-covered`.
 - `push_origins`: endpoint origins the gateway accepts; `https://*.<suffix>` matches any host ending in `.<suffix>` on the default port only. An exact entry wins over a wildcard, a longer suffix over a shorter. Absent means any origin the gateway's own checks allow. `"proof": true` marks a bridge whose endpoints require a `bridge_proof` (see Bridges). With the feature `bridges` the gateway also accepts bridges that no entry matches.
 - `access`: `open`, `closed` (operator-approved pubkeys, else `403`) or `paid` (else `402`, see `payment_url`).
 - `limits`, `preferences`, `features`: the implemented subset. Clients MUST NOT rely on anything unlisted. `features` values: `activation`, `suppress_all`, `blinded_proof` (takes version 2 of `bridge_proof`), `bridges` (accepts a bridge that is not in `push_origins`); for both see Bridges. `max_body_bytes` SHOULD be at least 524288 (512 KiB).
@@ -232,7 +232,7 @@ Data reaches a gateway in one hop: from the relay, or from the relay's own NIP-9
   {"url": "wss://dm.example.org/", "sources": ["dm_relays"], "state": {"dm": "auth-required"}, "message": "auth-required: sign in"}]}
 ```
 
-Each relay entry has a `state` object with one value per filter group the relay serves for this subscription: `public` (non-DM REQ), `dm` (DM REQ), `callback` (NIP-9A). `sources` values: `attached`, `nip65_read`, `dm_relays`, `extra`, `fallback`, `nip9a`. `message` is the relay's own text, or with `callback-degraded` the gateway's, which says what was wrong. `missing_lists` names list kinds the gateway needs but has not seen. `gap` is the latest window the gateway could not cover, or `null`. While a gateway does not accept callbacks, it lists no relay for them; their addresses stay valid.
+Each relay entry has a `state` object with one value per filter group the relay serves for this subscription: `public` (non-DM REQ), `dm` (DM REQ), `callback` (NIP-9A). `sources` values: `attached`, `nip65_read`, `dm_relays`, `extra`, `fallback`, `nip9a`. `message` says why a state is what it is: the relay's own text if it gave one, otherwise the gateway's, and always the gateway's with `callback-degraded` and `not-covered`. The two look alike, so clients SHOULD NOT show it as the relay's words. `missing_lists` names list kinds the gateway needs but has not seen. `gap` is the latest window the gateway could not cover, or `null`. While a gateway does not accept callbacks, it lists no relay for them; their addresses stay valid.
 
 | State | Groups | Meaning |
 | --- | --- | --- |
@@ -240,8 +240,9 @@ Each relay entry has a `state` object with one value per filter group the relay 
 | `caught-up` | public, dm | `EOSE` received, live; for `dm` only once a DM event was delivered on this connection |
 | `quiet` | dm | Connection authenticated with the read grant, `EOSE` received, no DM yet; covered |
 | `unverified` | dm | Unauthenticated, no `AUTH` challenge, `EOSE` but no DM yet; coverage unknown |
-| `auth-required` | public, dm | The relay answered the REQ with `CLOSED` prefixed `auth-required:`, or sent an `AUTH` challenge that the gateway left unanswered or that failed, and has delivered no event of the group since |
-| `not-covered` | public, dm | In the user's lists but covered by no source of this gateway |
+| `auth-required` | public, dm | The relay answered the REQ with `CLOSED` prefixed `auth-required:`, or sent an `AUTH` challenge that the gateway left unanswered or that failed, and has delivered no event of the group since. A public REQ that reached `EOSE` was answered without a sign-in: a challenge alone does not make it `auth-required`. Also a relay outside the gateway's own whose NIP-11 `limitation` has `auth_required` or `payment_required`, which the gateway therefore did not ask |
+| `rejected` | public, dm | The relay refused the connection or the REQ for another reason than a missing sign-in, or its address may not be opened; not covered |
+| `not-covered` | public, dm | In the user's lists but covered by no source of this gateway, beyond what it can watch, or left alone by it for the time being; `message` then says why |
 | `callback-pending` | callback | Callback issued, challenge not yet fetched |
 | `callback-verified` | callback | Relay fetched the challenge |
 | `callback-degraded` | callback | Callbacks arrive but events are missing, invalid or unverifiable; ends with the next event that is in order |

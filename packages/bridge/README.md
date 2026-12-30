@@ -1,4 +1,4 @@
-# Example APNs bridge
+# @nostr-push/bridge
 
 A blind Web Push → APNs bridge for native iOS apps, as described in
 [NIP-WP "Bridges"](../../spec/NIP-WP.md) and [GUIDE §3](../../spec/GUIDE.md). It forwards the
@@ -15,8 +15,8 @@ real Apple credentials in this repository.
 
 ```sh
 cp .env.example .env   # fill in keys; never commit them
-pnpm --filter @nostr-push/example-apns-bridge build
-node --env-file=.env examples/apns-bridge/dist/main.js
+pnpm --filter @nostr-push/bridge build
+node --env-file=.env packages/bridge/dist/main.js
 ```
 
 ## API

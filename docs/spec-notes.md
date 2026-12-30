@@ -142,7 +142,7 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 22. **kind:4 and mutes.** `dm` takes no sender filter, but a pubkey mute (public mute list or
     `mutes.pubkeys`) still drops a legacy kind:4 DM, whose author is visible. Gift wraps
     (kind:1059) cannot be muted by sender because the sender is hidden.
-## APNs bridge (`examples/apns-bridge`)
+## APNs bridge (`packages/bridge`)
 
 23. **Unknown handle.** The NIP fixes `401`/`403` before forwarding and `410` for a revoked
     handle after authentication, but not the answer for a handle the bridge never issued. It was
@@ -150,7 +150,7 @@ reading the code uses so it can be confirmed or corrected in the NIP.
     See 61.
 24. **Per-handle `429`.** GUIDE §3 asks bridges to "scope `Retry-After` to that handle so
     host-wide backoff does not stall unrelated phones", but RFC 8030 `429` carries no scope and
-    the NIP tells gateways to back off per push host. The example answers `429` with
+    the NIP tells gateways to back off per push host. The bridge answers `429` with
     `Retry-After` and remembers the backoff for that handle; a gateway still backs off the
     whole bridge origin. A distinct signal (for example `503` with `Retry-After` for
     per-subscription throttling) would need to be specified.

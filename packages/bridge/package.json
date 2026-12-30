@@ -1,13 +1,16 @@
 {
-  "name": "@nostr-push/example-apns-bridge",
+  "name": "@nostr-push/bridge",
   "version": "0.1.0",
-  "description": "Example Web Push to APNs blind bridge for NIP-WP (handles, bridge_proof, response mapping)",
+  "description": "Blind Web Push to APNs bridge for the publisher of an app (NIP-WP \"Bridges\")",
   "license": "MIT",
   "type": "module",
   "private": true,
   "bin": {
-    "nostr-push-apns-bridge": "./dist/main.js"
+    "nostr-push-bridge": "./dist/main.js"
   },
+  "files": [
+    "dist"
+  ],
   "exports": {
     ".": {
       "@nostr-push/source": "./src/index.ts",

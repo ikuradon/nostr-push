@@ -58,3 +58,9 @@ jobs:
           docker run --rm --entrypoint id nostr-push-gateway -u | grep -qvx 0
           docker run --rm --entrypoint node nostr-push-gateway -e 'import("/app/dist/index.js").then(() => console.log("ok"))'
           (docker run --rm --entrypoint node nostr-push-gateway dist/admin-main.js 2>&1 || true) | grep -q '^usage: nostr-push-admin'
+      - name: Build the bridge image
+        run: docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
+      - name: Non-root, and the deployed protocol package loads
+        run: |
+          docker run --rm --entrypoint id nostr-push-bridge -u | grep -qvx 0
+          docker run --rm --entrypoint node nostr-push-bridge -e 'import("/app/dist/index.js").then(() => console.log("ok"))'

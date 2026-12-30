@@ -281,11 +281,14 @@ describe("integration", () => {
       h.relay.publish(e);
     }
     await waitFor(() => got("id").length === 6, 8000, "three replies next to the full taps");
-    expect(
-      got("id")
-        .slice(3)
-        .map((p) => p.id),
-    ).toEqual(replies.slice(0, 3).map((e) => e.id));
+    // Sent side by side, so they arrive in any order.
+    const arrived = got("id").slice(3);
+    expect(arrived.map((p) => p.id).sort()).toEqual(
+      replies
+        .slice(0, 3)
+        .map((e) => e.id)
+        .sort(),
+    );
     expect(got("wake")).toEqual([]);
 
     clock += 61;

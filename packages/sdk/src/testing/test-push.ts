@@ -2,6 +2,7 @@
 import { MemoryRecordStore, type RecordStore } from "@nostr-push/sw/store";
 import { facade, Manager } from "../manager/core.ts";
 import type { NostrPush, NostrPushOptions } from "../manager/types.ts";
+import { type Nip9aHooks, type Nip9aPush, type SignatureAsk, withNip9a } from "../nip9a/index.ts";
 import { verifyEvent } from "../verify.ts";
 import {
   FakeBroadcastHub,
@@ -69,6 +70,7 @@ export const createTestPushWithManager = (
   if (gateway.elsewhere === nowhere) {
     gateway.elsewhere = relays.fetch;
   }
+  relays.reach = gateway.fetch;
   const options = over.options ?? {};
   const configured = over.configuredGateway === undefined ? gateway.origin : over.configuredGateway;
   const manager = new Manager({
@@ -129,6 +131,48 @@ export const createTestPushWithManager = (
 export const createTestPush = (over: TestPushOverrides = {}): TestPush => {
   const { manager: _, ...test } = createTestPushWithManager(over);
   return test;
+};
+
+/** `createTestPush` with `nip9a: true`. */
+export interface TestNip9aPush extends TestPush {
+  push: Nip9aPush;
+  /** What the user was asked to agree to, in order. */
+  asks: SignatureAsk[];
+  /** What the user answers (default: yes). */
+  agree: boolean;
+}
+
+/**
+ * `createTestPush` for `createNostrPush` of `@nostr-push/sdk/nip9a`: the gateway takes calls from
+ * relays, `relays.publish` is the `publish` hook, and `agree` answers `confirmSignatures`.
+ * `hooks` replaces hooks.
+ */
+export const createTestNip9aPush = (
+  over: TestPushOverrides & { hooks?: Partial<Nip9aHooks> } = {},
+): TestNip9aPush => {
+  const { hooks, ...rest } = over;
+  const { manager, ...test } = createTestPushWithManager({
+    ...rest,
+    gateway: over.gateway ?? new FakeGateway(undefined, { accepts_nip9a: true }),
+  });
+  const asks: SignatureAsk[] = [];
+  const all: TestNip9aPush = {
+    ...test,
+    asks,
+    agree: true,
+    push: withNip9a(manager, {
+      ...over.options,
+      verifier: verifyEvent,
+      nip9a: true,
+      publish: test.relays.publish,
+      confirmSignatures: (ask) => {
+        asks.push(ask);
+        return all.agree;
+      },
+      ...hooks,
+    }),
+  };
+  return all;
 };
 
 /** Resolves once nothing runs in this manager's tab (`state.busy === null`). */

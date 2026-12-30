@@ -2,7 +2,8 @@
 # Bridge image. Build from the repository root:
 #   docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
 # No configuration or secret is baked in: pass the environment at run time (see .env.example
-# and the README) and mount Apple's keys. The database lives in the /data volume.
+# and the README) and mount Apple's keys. The database lives in the /data volume, the only place
+# it writes to: the root can be read-only.
 
 ARG NODE_VERSION=24
 
@@ -36,6 +37,7 @@ RUN mkdir /data && chown node:node /data
 USER node
 VOLUME ["/data"]
 EXPOSE 8081
+# /healthz is 503 while the database cannot be written, and without any of Apple's keys.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT}/healthz`).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 ENTRYPOINT ["node", "dist/main.js"]

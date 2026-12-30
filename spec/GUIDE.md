@@ -258,7 +258,7 @@ Native apps cannot receive Web Push. A blind bridge accepts RFC 8030 requests an
   | `413` | too large | `413` |
   | `429 TooManyRequests` | rate limit | `429`; when one device token is throttled, scope `Retry-After` to that handle, so that host-wide backoff does not stall unrelated phones |
   | `429 TooManyProviderTokenUpdates`, `400 IdleTimeout`, `5xx`, no answer, connection closed | `5xx`, no answer | `503` with `Retry-After` |
-- Log no bodies, device tokens or client addresses; log handles only hashed. A reverse proxy in front logs the handle (it stands in the path) and the phone's address: turn its access log off.
+- Log no bodies, device tokens or client addresses; log handles only hashed, and count by route and reason, never by handle. A reverse proxy in front logs the handle (it stands in the path) and the phone's address: turn its access log off.
 
 ## 4. iOS notes
 

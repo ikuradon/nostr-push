@@ -8,20 +8,13 @@ It belongs to **whoever publishes the app**, never to a gateway: only the publis
 One instance serves one app, and every gateway its users choose.
 
 ```sh
-cp .env.example .env   # fill in keys; never commit them
+cp packages/bridge/.env.example .env   # fill in keys; never commit them
 pnpm --filter @nostr-push/bridge... build
 node --env-file=.env packages/bridge/dist/main.js
 ```
 
-As an image, built from the repository root (it runs as the image's `node` user, uid 1000):
-
-```sh
-docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
-docker run -d --env-file bridge.env -v nostr-push-bridge:/data -v ./keys:/keys:ro \
-  -p 8081:8081 nostr-push-bridge
-```
-
-`.env.example` lists every setting. An env file made from it must leave `DB_PATH` out for the image.
+`.env.example` lists every setting. **What Apple needs from you** says where the keys come from,
+**Running it** how to run the image, and **Trying it without a key of Apple's** how to do without.
 
 - **Apple's keys.** The newer ones work for the sandbox or for production, not for both: set
   `APNS_SANDBOX_KEY_ID` and `APNS_SANDBOX_KEY_PATH`, `APNS_PRODUCTION_KEY_ID` and
@@ -30,8 +23,115 @@ docker run -d --env-file bridge.env -v nostr-push-bridge:/data -v ./keys:/keys:r
   registration there gets `400 environment_unavailable`. The files are read once at the start;
   one that every user of the machine can read is refused.
 - **Behind a reverse proxy** set `TRUST_PROXY=1`, or all phones share one address and its limit (the
-  log says so once). The path of a request holds the handle, and the client address is the phone's:
-  turn the proxy's access log off for the bridge.
+  log says so once), and turn the proxy's access log off (see **Running it**).
+
+## What Apple needs from you
+
+1. **A paid membership** in the Apple Developer Program. A free team cannot sign an app that
+   receives pushes.
+2. **The app's bundle id**, with the capability Push Notifications (Xcode: Signing & Capabilities).
+   It is `APNS_TOPIC`. Xcode sets the entitlement `aps-environment` from the profile the app is
+   signed with: `development` for what you run from Xcode, whose device tokens belong to the
+   sandbox, `production` for TestFlight and the App Store. The app has to name the right one when it
+   registers (`environment`), so let it look at the entitlement, not at Debug or Release.
+3. **Two keys.** In Certificates, Identifiers & Profiles, under Keys, add one, tick Apple Push
+   Notifications service, and choose its environment under Configure: one key for the sandbox, one
+   for production. Topic Specific with your bundle id is the narrower kind; it cannot send to
+   another app of the team. This takes the Account Holder or an Admin. **A key is downloaded once**:
+   keep the `.p8` files where you keep passwords. The ten characters of the Key ID are
+   `APNS_SANDBOX_KEY_ID` and `APNS_PRODUCTION_KEY_ID`, those of the team `APNS_TEAM_ID`.
+
+### The first push on a phone
+
+A simulator will not do: it starts no extension.
+
+1. Start the bridge with the sandbox key. `/healthz` says `"sandbox":true`.
+2. The gateway has to take the bridge: its operator adds
+   `{"origin":"https://bridge.example.org","proof":true}` to its `PUSH_ORIGINS`.
+3. Run the app from Xcode on the phone, allow notifications, and register. The bridge logs
+   `handle issued`, and `handle verified` once the code came back.
+   - `code` with `status` 502 instead: Apple refuses the bridge, and `reason` says why.
+     `InvalidProviderToken`: key id, key file and team do not belong together.
+     `BadEnvironmentKeyIdInToken`: the key is for the other environment. `TopicDisallowed`,
+     `DeviceTokenNotForTopic`: `APNS_TOPIC` or the key is for another app.
+   - `code` with `BadDeviceToken`: the device token is of the other environment.
+   - Nothing after `handle issued`: iOS holds the background push back. Low Power Mode and
+     background refresh turned off do that. Leave the app open and ask again; three an hour go out.
+4. Ask the gateway for a test push (`POST /subscriptions/<id>/test`). The bridge logs `delivery` with
+   `status` 201: Apple has it.
+5. The phone shows what the extension wrote. "New notification" means that the push arrived and the
+   extension did not get to change it: it crashed, took too long, or has no key that opens it.
+6. Do the same with a TestFlight build and the production key before you publish.
+
+## Running it
+
+The image is built from the repository root. It runs as the user `node` (uid 1000) without any
+rights, and writes to `/data` only:
+
+```sh
+docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
+docker run -d --name bridge --restart unless-stopped \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --env-file bridge.env -v nostr-push-bridge:/data -v ./keys:/keys:ro \
+  -p 127.0.0.1:8081:8081 nostr-push-bridge
+```
+
+An env file made from `.env.example` must leave `DB_PATH` out here. The key files are mounted, never
+built in: they belong to uid 1000 and to nobody else (`chown 1000`, `chmod 400`). As a secret of
+Swarm give it `uid: "1000"` and `mode: 0400`; in Kubernetes `defaultMode: 0440` with `fsGroup: 1000`.
+
+- **The proxy in front** passes on `/.well-known/nostr-push-bridge.json` and `/v1/`, and nothing
+  else. **Turn its access log off**: the path holds the handle, and the client is the phone, or the
+  gateway that serves it. nginx writes one unless it is told otherwise, and names address and path in
+  its error log as well when the bridge is away:
+
+  ```nginx
+  location /v1/ {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    access_log off;
+    error_log /var/log/nginx/bridge.log crit;
+  }
+  ```
+
+- **`/healthz`** is `200` while the bridge can do its work, else `503`:
+  `{"ok":true,"database":true,"keys":{"production":true,"sandbox":false}}`. `database`: the table
+  can be written. `keys`: the environments with a key; one is enough. It does not ask Apple. The
+  image's health check calls it.
+- **`/metrics`** (Prometheus) counts, and names no handle, device token, key or address. On a small
+  bridge it still shows when a push came: keep it inside, or set `METRICS_TOKEN`.
+
+  | Metric | Look at |
+  | --- | --- |
+  | `nostr_push_bridge_apns_answers_total{env,push,status,reason}` | `status="403"`: Apple refuses the bridge, and nothing arrives until you mend it. `status="none"`: Apple did not answer. `push` is `alert` for what gateways send, `background` for codes |
+  | `nostr_push_bridge_http_requests_total{route,method,status}` | `429` at `/v1/handles`: a limit is too tight, or somebody tries |
+  | `nostr_push_bridge_handles{env,state}` | `confirmed`, `unconfirmed`, and `over` (answers `410` until it goes) |
+
+- **The log** is a line of JSON for each thing worth knowing, with a status, Apple's reason and the
+  milliseconds. An `error` is for you. It carries no bodies, device tokens, secrets, pubkeys, client
+  addresses or handles; a handle stands there as a hash with `LOG_SALT`, and without one the salt is
+  new at each start.
+- **An update**: build the new image, copy the database (below), stop the old container and start
+  the new one. Nothing is lost meanwhile: gateways that get no answer send again. The limits begin
+  anew. A new version may change the table when it opens it, and an older one then refuses the file:
+  the copy is the way back.
+- **Backup.** Three things: the database, Apple's keys, and `BRIDGE_SECRET_KEY`. Copy the database
+  while the bridge runs, to a file that does not exist yet:
+
+  ```sh
+  docker exec bridge node -e 'process.umask(0o077); new (require("node:sqlite").DatabaseSync)("/data/bridge.sqlite").exec("VACUUM INTO \x27/data/backup.sqlite\x27")'
+  ```
+
+  A copy keeps the device tokens the bridge has long removed. So keep few, encrypted, and not beside
+  Apple's keys. To restore one, stop the bridge, put it in the place of `bridge.sqlite`, remove
+  `-wal` and `-shm`, and let the file belong to uid 1000.
+- **When the table is lost**, no push arrives until the user starts the app again: there it gives
+  its device token, gets `401`, and registers anew. No gateway ends a subscription because of it. With
+  an old copy the same holds for the phones that came after it.
+- **When a key is lost or gets out.** One of Apple's: revoke it there, make another, restart.
+  `BRIDGE_SECRET_KEY`: set a new one. Proofs last ten minutes, so nothing that exists hangs on the old
+  one. `BRIDGE_PREVIOUS_PUBKEYS` is for a change without haste: list the new pubkey there five
+  minutes before the change and the old one after it, never one whose key got out.
 
 ## Trying it without a key of Apple's
 
@@ -50,12 +150,12 @@ code for `verify` stands in `np_challenge`. Type an answer to get it for the nex
 `410 Unregistered`, `429 TooManyRequests 40`, `silence`, or `cut` for a connection that ends in the
 middle.
 
+No phone gets anything this way. `xcrun simctl push` can show such a payload in a simulator, but only
+the words for when the extension does not run: the simulator starts no extensions.
+
 To test an app or its extension without any server, use the files in
 [`fixtures/native`](../../fixtures/native/README.md): one push of each type with the keys that open
 it, and every document, answer and error the app meets.
-
-No phone gets anything this way. `xcrun simctl push` can show such a payload in a simulator, but only
-the words for when the extension does not run: the simulator starts no extensions.
 
 ## What protects it
 
@@ -139,9 +239,6 @@ There is no queue here: what Apple did not take, the gateway sends again.
 | `413` | `413` |
 | `429 TooManyRequests` (one device token) | `429` with `Retry-After`, remembered for that handle only |
 | `429 TooManyProviderTokenUpdates`, `400 IdleTimeout`, `5xx`, unreachable, no answer in 10 seconds | `503` with `Retry-After` |
-
-Logs carry no bodies, device tokens, secrets, pubkeys, client addresses or raw handles (handles are
-hashes with `LOG_SALT`; without one, the salt is new at each start).
 
 **The words iOS shows when the NSE does not get to run** come from `ALERT_TITLE` and `ALERT_BODY`
 ("Nostr", "New notification"). They are sent as text and as keys (`title-loc-key`, `loc-key`), so the

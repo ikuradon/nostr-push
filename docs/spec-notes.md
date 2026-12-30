@@ -314,3 +314,11 @@ NIP-WP or the reference code goes beyond, or reads into, that revision.
     changes since an hour before the break. A list signed long ago and published to the relay
     during such a break is therefore found at the next restart. More than one question's worth of
     users (about 970 with a `max_message_length` of 65536) take turns of one probe interval.
+44. **Unknown bridge keys.** The NIP says that the gateway fetches the bridge's key document and
+    answers `422 bridge_proof` for a key it does not list, not how old the document may be. A
+    proof with an unlisted key makes the gateway look again at most once in five minutes for each
+    bridge, and everybody who asks meanwhile shares that look. Until the next one the copy answers:
+    a bridge that signs with a new key before it has listed it for five minutes can get a `422`,
+    which a native app takes for a refusal for good, so GUIDE §3 asks bridges to list keys ahead.
+    Where the look failed, nobody knows whether the key is new: `503` with the rest of the five
+    minutes, while proofs with listed keys go on from the copy.

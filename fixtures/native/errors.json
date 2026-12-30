@@ -1,0 +1,311 @@
+{
+  "gateway": [
+    {
+      "status": 400,
+      "body": {
+        "error": "bad_request",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "error": "preference",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "error": "too_many",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "error": "vapid_key",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 401,
+      "body": {
+        "error": "auth",
+        "message": "for people: a client goes by the code",
+        "time": 1764720000
+      }
+    },
+    {
+      "status": 401,
+      "body": {
+        "error": "invalid_token",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 401,
+      "body": {
+        "error": "origin_change_requires_nip98",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 402,
+      "body": {
+        "error": "payment",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "error": "closed",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 404,
+      "body": {
+        "error": "not_found",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "error": "generation",
+        "message": "for people: a client goes by the code",
+        "generation": 3
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "error": "gone",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 409,
+      "body": {
+        "error": "endpoint_exists",
+        "message": "for people: a client goes by the code",
+        "id": "qUS44bT6u8X896rRbqz6Xw"
+      }
+    },
+    {
+      "status": 413,
+      "body": {
+        "error": "too_large",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 422,
+      "body": {
+        "error": "endpoint",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 422,
+      "body": {
+        "error": "relay",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 422,
+      "body": {
+        "error": "bridge_proof",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 429,
+      "body": {
+        "error": "limit",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "retry-after": "60"
+      },
+      "body": {
+        "error": "rate",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 503,
+      "headers": {
+        "retry-after": "30"
+      },
+      "body": {
+        "error": "bridge_unavailable",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 503,
+      "headers": {
+        "retry-after": "3600"
+      },
+      "body": {
+        "error": "capacity",
+        "message": "for people: a client goes by the code"
+      }
+    },
+    {
+      "status": 500,
+      "body": {
+        "error": "internal",
+        "message": "for people: a client goes by the code"
+      }
+    }
+  ],
+  "bridge": [
+    {
+      "when": "a proof before the code came back",
+      "request": "POST /v1/handles/h-test-0001/proof",
+      "status": 409,
+      "body": {
+        "error": "unverified"
+      }
+    },
+    {
+      "when": "a wrong code, or one that is over",
+      "request": "POST /v1/handles/h-test-0001/verify",
+      "status": 403,
+      "body": {
+        "error": "challenge"
+      }
+    },
+    {
+      "when": "a proof without a person and a key",
+      "request": "POST /v1/handles/h-test-0001/proof",
+      "status": 400,
+      "body": {
+        "error": "proof_input"
+      }
+    },
+    {
+      "when": "a wrong secret, or a handle that is no more",
+      "request": "PUT /v1/handles/h-test-0001/token",
+      "status": 401,
+      "body": {
+        "error": "auth"
+      }
+    },
+    {
+      "when": "a handle that was given up",
+      "request": "PUT /v1/handles/h-test-0001/token",
+      "status": 410,
+      "body": {
+        "error": "revoked"
+      }
+    },
+    {
+      "when": "no device token",
+      "request": "POST /v1/handles",
+      "status": 400,
+      "body": {
+        "error": "device_token"
+      }
+    },
+    {
+      "when": "no key of a gateway",
+      "request": "POST /v1/handles",
+      "status": 400,
+      "body": {
+        "error": "vapid_public_key"
+      }
+    },
+    {
+      "when": "an environment there is not",
+      "request": "POST /v1/handles",
+      "status": 400,
+      "body": {
+        "error": "environment"
+      }
+    },
+    {
+      "when": "an environment this bridge has no key for",
+      "request": "POST /v1/handles",
+      "status": 400,
+      "body": {
+        "error": "environment_unavailable",
+        "message": "this bridge has no APNs key for the sandbox environment"
+      }
+    },
+    {
+      "when": "a device token Apple refuses, often of the other environment",
+      "request": "POST /v1/handles",
+      "status": 400,
+      "body": {
+        "error": "device_token"
+      }
+    },
+    {
+      "when": "Apple is away",
+      "request": "POST /v1/handles",
+      "status": 503,
+      "headers": {
+        "retry-after": "30"
+      },
+      "body": {
+        "error": "vendor_unavailable"
+      }
+    },
+    {
+      "when": "Apple refuses the bridge: only its operator can mend it",
+      "request": "POST /v1/handles",
+      "status": 502,
+      "body": {
+        "error": "vendor_rejected"
+      }
+    },
+    {
+      "when": "no such address",
+      "request": "GET /v1/nothing",
+      "status": 404,
+      "body": {
+        "error": "not_found"
+      }
+    },
+    {
+      "when": "more than a request needs",
+      "request": "POST /v1/handles",
+      "status": 413,
+      "body": {
+        "error": "too_large"
+      }
+    },
+    {
+      "when": "the phone has as many handles as it may",
+      "request": "POST /v1/handles/h-test-0001/verify",
+      "status": 429,
+      "headers": {
+        "retry-after": "3600"
+      },
+      "body": {
+        "error": "limit",
+        "message": "this phone has 10 handles: revoke one it no longer needs"
+      }
+    },
+    {
+      "when": "too often in an hour",
+      "request": "POST /v1/handles",
+      "status": 429,
+      "headers": {
+        "retry-after": "3600"
+      },
+      "body": {
+        "error": "rate"
+      }
+    }
+  ]
+}

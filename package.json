@@ -15,6 +15,7 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "size": "node scripts/size.mjs",
+    "fixtures": "pnpm --filter @nostr-push/bridge fixtures",
     "smoke": "pnpm --filter @nostr-push/sw build && pnpm --filter @nostr-push/smoke smoke"
   },
   "devDependencies": {

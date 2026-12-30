@@ -1,0 +1,84 @@
+{
+  "relay": {
+    "url": "wss://relay.example.com/",
+    "body": {
+      "name": "relay.example.com",
+      "supported_nips": [
+        1,
+        11,
+        42,
+        65,
+        "9a"
+      ],
+      "push_gateway": "https://push.example.com"
+    }
+  },
+  "gateway": {
+    "url": "https://push.example.com/.well-known/nostr-push.json",
+    "body": {
+      "version": "1",
+      "name": "Example Push Gateway",
+      "api": "https://push.example.com/v1",
+      "pubkey": "fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556",
+      "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+      "retiring_vapid_keys": [],
+      "watches_external": false,
+      "accepts_nip9a": true,
+      "attached_relays": [
+        "wss://relay.example.com/"
+      ],
+      "fallback_relays": [],
+      "push_origins": [
+        {
+          "origin": "https://*.push.apple.com"
+        },
+        {
+          "origin": "https://bridge.example.org",
+          "proof": true
+        }
+      ],
+      "access": "open",
+      "payment_url": null,
+      "limits": {
+        "max_subscriptions_per_pubkey": 10,
+        "max_expiry_seconds": 2592000,
+        "max_extra_relays": 0,
+        "max_payload_bytes": 2400,
+        "max_mute_entries": 2000,
+        "max_suppress_ids": 50,
+        "max_body_bytes": 524288,
+        "max_nip9a_relays": 10
+      },
+      "preferences": {
+        "categories": [
+          "dm",
+          "reply",
+          "mention",
+          "repost",
+          "reaction"
+        ],
+        "from": [
+          "all",
+          "follows"
+        ],
+        "mutes": [
+          "pubkeys",
+          "words",
+          "threads",
+          "hashtags"
+        ],
+        "private_mutes": false
+      },
+      "features": [],
+      "contact": "mailto:admin@example.com"
+    }
+  },
+  "bridge": {
+    "url": "https://bridge.example.org/.well-known/nostr-push-bridge.json",
+    "body": {
+      "pubkeys": [
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+      ]
+    }
+  }
+}

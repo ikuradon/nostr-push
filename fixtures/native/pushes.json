@@ -1,0 +1,236 @@
+[
+  {
+    "name": "code of the bridge",
+    "apns": {
+      "aps": {
+        "content-available": 1
+      },
+      "np_challenge": "VpTQii5T_8rgwxA-Wtb2Bw"
+    }
+  },
+  {
+    "name": "activation",
+    "gateway": "https://push.example.com",
+    "type": "activation",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "activation": "Zm9vYmFyYmF6"
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "xdrq9GpNr+XqVQkOE0Qz7gAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaQSXQm+7a6T/m14VWSG4A2iLqh8kOcwnh1MVB+pf9lmCtFNd/BaMQFUH2PjrSVQf4kzYXpg+vF+pQfj/DEadPnX5b3XKe0+tlwB/0getPnJU9n0/4GyrVE1ScYAynUHnECj0v2H0ggjitUBczP522tP30XDhe2Jy3f9tfKGRtlmjAzbKZUKxaC7et3anVJrGK2gaRLpX/jhX2Mmx5nRwAaFawCaHKlqJyx/F+KMRE1WRa1rYURjQweCsBQGoBZ0T2xKhP4wybyzfz1HLw1HK94NSyDJi8tiiuzV3LAqirDbdKVkFYVuKuy/W4ZCKv+oBe2fWmGQMS9m96edG7nG/JoDytVG7U4EtrwaDzMJ3cEVtw=="
+    }
+  },
+  {
+    "name": "expiring",
+    "gateway": "https://push.example.com",
+    "type": "expiring",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "expiring": 1767312000
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "40Eshh9MpSkAP+bFYS8EWgAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaTvadSyYm33BIA23Cwfta1eA6pvPsPBwzideQPF+TZby2GKGSMIjLvi7ljbQSatEuu0YUCV9g8Oc7W+TgFtnpwz0H26DE8YunlG3W3PWKmqRWXMSnPk27M/Ygx8EqqBsfGVem+pCH+vu5iRfp9TICcndPxSMiBThqKkU8RIOS9GYlj1NNU1A7DG7H9cLrzlyMVH+2jlFK6ex/WkMkEo9qDG7rTWqmY+JfmgiMuPK3oxY0o1mNT3GfkhIAWnO03ZHp6Mdp0qJrPrTtHdQT0jL85IkTcOa8hnnKhGgQCvS1x32ThBwS2rkNcgWueJ+VXeTGLSZUCGo1GFH9FsY2q3bszh1HRMkoUOytUHSpNYDHglAA=="
+    }
+  },
+  {
+    "name": "wake with a number",
+    "gateway": "https://push.example.com",
+    "type": "wake",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "wake": true,
+      "count": 4
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "MAXYkPgTFpikdzOITWErnwAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaTXx4znOP4+5LLwYYdH0RN2Xgc7Paa+8i0vRqTpBqZ2lmCEwKwDDhTi11TC5xh4QU9c/0+uBGIjNRxq3fn+T6ICJxy0FtUP8M0vLik0mvbvW4SZSnOB2vfuM1+qtWKNwWoBdKUXl1BkqaCgATmuXUZaiKK+/WZjhiVqEzKEUrVPXKAIl1RMz539yvqs8Vdh/O+AnsBEeMFanyXzYduT6nONiNBNkrmG/+EVFW1eNqvm6PjJWZSTUWq+4kRvReZhV9dkyECiTtQ2mTGdWyHesqrjBuyXmpItffpy4ommAv3Yzf/3gK0eeh4UJDhtBOuMcQKBzU+M5zCjAnwa3l55ly7w8lFckMzSXIHEu2EikX93vw=="
+    }
+  },
+  {
+    "name": "test",
+    "gateway": "https://push.example.com",
+    "type": "test",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "category": "test"
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "ynin/OAKpIbIh9NOKSodFAAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaTMaxpmo84Rwa4C37UZwzj03RiY+yxVqE3V1f0Py691Ebiuw42rHZ8+5IMRYRT2U6i0TKP2VihNdc7yAqhYRN96CTLxfP0p0Xy3KWu++YiaAizfGr3z1Ezo01NONBL44wIbr394ubHne5HDVPpBBCtD3eBfxVFVA8dxLCIyyB9qnqqPBMZjayYWXWcFY9MZ65CMuy+sl3IkjmxICIKKFMCQLx7pS3AaJ/+o9/Iz0m3H5M/dulzmRx7eYh/UvyJWLl7BEvXgTy74CwbkqGwcIn9DwTznYos2YznQmDx9KlI5fyqk5kiV73iiAU+H96FrTRR/2rkrb0XlfTBGT8vfsR5zX03RCN6FRfLz0i1UUauEIA=="
+    }
+  },
+  {
+    "name": "reply with name and text",
+    "gateway": "https://push.example.com",
+    "type": "event",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "relay": "wss://relay.example.com/",
+      "kind": 1,
+      "category": "reply",
+      "created_at": 1764719990,
+      "from": "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+      "preview": "Thanks, that fixed it!"
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "bpwRKpqYqPUq3y7Aj6vEdgAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaTxNMm7G9KSb+81Bz6LeHIKZaVDboKPVWZnjfyTS7mj/8pPIAtN1AxU8Ju18TVrdLvuO5lOzBpsu3ynWKnO4Z2U5fyWpZqp7Gi3FspX48Hp99iV5sqNvYjRCwXj9VEIkbzdUwiSe6ZR7+9yNCfuBlBSV/Ci3l3OVbUpV/xFQwadbxs8FQBnEmFJ1KO4LWXrgh84ftYMV+2c79MDLJuNOjNq0tBQiMeEGljfleyJC2lNEKI/S6FE8pd0CyCiefl5IA3J+GXwkNVKPPRLNXqIOzGDMJINVs4mf+h65BZqgo1J/jHL5ThcezHkZ3ZGCCTRC4T6JeoolgFYAM7EJYJap9UwgZVd6TRfeFD6V+p7XUcY6qIeSrZaHdkvMmgSmEPT7oAI4OOmI5ZYtawS/6iz4ZqMYKStNgw21KECqAzj5StNAX4q9+UdlyzPI5wckvM2A0kQd7abZ+AUa1UaYWrJUPfFENNBSRE4beTTxyn39oUEFGvwPpoMw8EdUjnPrP2cFFDNDYVODO1wzThg5iCiEqYigql8qmlaCJncbqwcYpL+nCUYM1x+OWtLj7cgOVgCxLK0g2MVY5czEpzh0dlbol097RyRoKzHPdgIvMQOUejfhfO+FtDluj0xD8B52f6F0I19gWB6GL+TYGHJuzSqJI+c/AOKHLnUUCGdUqc74yMM9k7IR5CQkhwENaatHmDtcS8="
+    }
+  },
+  {
+    "name": "reply without name and text",
+    "gateway": "https://push.example.com",
+    "type": "event",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "relay": "wss://relay.example.com/",
+      "kind": 1,
+      "category": "reply",
+      "created_at": 1764719990
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "5VWvRDhnNxC7J08k7t3sGwAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaRbr1ZOu+QylfpRQ9J5cWi6HQmw8FObwLuiwX/0QbXoJx3/4cOvvo5H8SJBrO35c2HhSUhubRHVpr0nWorejkvKH3Nsqg1b++EPB/DnqTNqZWL5yq0w9mp1xlJVrT3EQrm82hC+en+IKdhkpEylZRNdmuvdUEzIx54GUZPgiLO4Suts5NwTMwEp0rMQAB8Gyt6mASJaj9nYZab49mCHAuui41LjUr/VfbxH8BlCx16JShFCxhZi1iUgqE4myvS4ynwfO+otZIGrclInFXKkI+WR/u3JXgRke4ewWPyof247go6RcirAwDGKdb+D9ervrjJ43nlVVesArfl3Z8VW4lD2bLgsI7itzLBHpvF5GyxlBqfiJUq/oCqUFLWIart59xHP4N30EjkRS5rJva8IYLkUG2AMGGuQQVnHU9PWuzCMVNUbt99PWvjPdlUsYuGBBQbBxSNU/r1Hu61v57OKuCurSpEtR+xG6iVa5cubnF0+pVlRHPOue3JjvamEjIuOHzGNWzG7Mf8/KyGHl6spwPyS708GxnEYEeTA/Q+UlqkiGWGFdwZfgK/TJED0eebA5ZC1XvjIvLVThwPOaLWg2GI8kqnqrcrjyV4F9VCWhMDqkFhg+iQha0PViDqJuQ4Dk/wi49W14Y0GOBVCD5DMVSrL0xYsYVO34qK+cySUyy/xpOpZ0h02X0Kwy3KbKIjXIDQ="
+    }
+  },
+  {
+    "name": "message",
+    "gateway": "https://push.example.com",
+    "type": "event",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "relay": "wss://relay.example.com/",
+      "kind": 1059,
+      "category": "dm"
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "Y/EYfyaZtKe5XAc+Mn2d/wAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaTT7WOO9YNm6ddPLShx/ISvljP6o5/SwEy43EijQI2SxuxcRPpmo95Xrb0Bppz//7VFT9+PO4WfKA+cba7SuqhQtbyYnccFqL+9nZABYWCzjBrjjfYpCDm9c0OeFjlVEKMtWlZYmIZKz89GDWR+Ju5iCfMQW2qqgowwfUtC/bOWkkaH+dqx24eLXFqiQSZ/b1yZu+nbTfReObAUIElEVI+mSwtehsfWB9lEkcZimwTnfJGdkHAk+XoSoUapXvKhUM3/BclETR5aCXrcM+XaY0cDCyU13i0VS01lq4aeDyefuGncKIUKgjNrf+bxjGHKMUdNm7+1DwBQqA4tSpDLOvdOILyNZxgEjBFDdoDHeKjCeA=="
+    }
+  },
+  {
+    "name": "test from another gateway",
+    "gateway": "https://push.example.net",
+    "type": "test",
+    "payload": {
+      "v": 1,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "qUS44bT6u8X896rRbqz6Xw",
+      "category": "test"
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "K5CxEAeLiSnci8G+ILi7tgAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaQkKbR6wI3F21y0/APi6NT46mLge+ycBWnvRgmuhLo9nAf/yMkYVTD53/2TQxKe5LzHgkIZUIKAGlG6aGJDGXUYZ+tFxi6ScBJ+nUGooQkWpb9czHKwebLRpljHwN2kvW7WDM/ZF5YSUBDxWkEcrQZS1Qz5UznAIJxDHjwM1DnrMMc8ySV0VcPp0pr8JTO74dJfKNTei4ygt4LN3Z0aU4HWeFz6hhB5D9ZwG6z3f3LimKHP3cVXDA1Mu7TE1YTjouYtE4mQyfE/OjVKhcZpB+s0R2G/NfXYHaCG08mi8sgJZWmkK0tDOPqOvoYMr7Gcm7wJsAj3zUPd37H4zANLjxdh9jcWGYKrAt8cCjph8CcXdA=="
+    }
+  },
+  {
+    "name": "a version this app does not know",
+    "gateway": "https://push.example.com",
+    "type": "generic",
+    "payload": {
+      "v": 2,
+      "to": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sub": "IHpnQwxL8iTR63g8K_wqxg",
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "relay": "wss://relay.example.com/",
+      "kind": 1,
+      "category": "reply",
+      "created_at": 1764719990
+    },
+    "apns": {
+      "aps": {
+        "alert": {
+          "title": "Nostr",
+          "title-loc-key": "Nostr",
+          "body": "New notification",
+          "loc-key": "New notification"
+        },
+        "mutable-content": 1
+      },
+      "wp": "VUhwIqYYzrre14JCz/BElgAAEABBBFFZC3pRUUDS14TIVghmj9/vjIL9H1vlJCFVSg3D0DPt4MF9qJBKcn2K4b82v4p5Jg0BLwDU2AiI0dC7RP2hbaSZhcu+I0mrnM6CTPmP83d7huOSr74oLefGfkCBvkSO7SHhXEBCa8UfEKGQgQZO0jUkyIhp7jDeHM2Zm7oHVTyhVCb3o87hxiktL+HOubX1IfkVdyc4FKEn4Qjy8tHQYz8jWoTySKASi0uni8xptVZFISJSNZxf0344OdcN1eiw9eHsRHA8g4/0mAsc+1jNqABIWzKUOxrPupXi2W/5vkFdttutHGlq+yMnl1kZPHycnQN7Xksd9KfzHLFdph0My/9S1g7jMcJ0DfuaZXM8GCSu2Mte3JcS1il33WfEFXYxIxtx03MhmnbUd3w9Z5TK1o4By5LUukb0bBfma6ILl7LPpw5Mcr/B7GJIJZPGntjvyymvaMVA14Neiqnms6bRN8F1nen5LDlrdbWRKzg45ohB/LzWpl6Wo44hSdPfMUJtfCg6mYWlx99o0NM1oaiSPfjy1B8949sij1+vQ9ZR1Q6fWaJy9+1WZgFw62GnEW4Uvf9rqyPyIZXLeaouUcGiFXq87AJG3EWnUoWi5vJyfgnWh8xmbGGbwmRLq8HaxxnG8S5EUzzPnScaPTnhRjAMNa+B3RgQugEabKBqLkS4i3tWR6I9vJBtrIuzbIwSzKfxDviL5ob0+Fnle4MHCdlGStKjNjfMHvDrGHQsz97Te2vFX15PUQFeoWVfJW2sR6jIX4ptVkNNX8FfZJCvvzqlqks="
+    }
+  }
+]

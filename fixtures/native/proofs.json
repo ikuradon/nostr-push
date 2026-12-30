@@ -1,0 +1,167 @@
+{
+  "pubkeys": [
+    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+  ],
+  "cases": [
+    {
+      "name": "as published in GUIDE §3",
+      "valid": true,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d"
+      }
+    },
+    {
+      "name": "uppercase hex signature",
+      "valid": false,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "61766090DCEE83DF35E41E306CE937F7421BCF6BC7E34E096118ADF0D6AA49793847A087D0B01AE0A950EC037C07C65EA8D8B62CEC8C46CD5C8A9F9B6201912D"
+      }
+    },
+    {
+      "name": "uppercase hex pubkey",
+      "valid": false,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798",
+        "expires_at": 1764806400,
+        "sig": "61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d"
+      }
+    },
+    {
+      "name": "padded base64url p256dh canonicalises and verifies",
+      "valid": true,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E="
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d"
+      }
+    },
+    {
+      "name": "padded base64url vapid key canonicalises and verifies",
+      "valid": true,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU=",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d"
+      }
+    },
+    {
+      "name": "one flipped byte in endpoint",
+      "valid": false,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0002",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d"
+      }
+    },
+    {
+      "name": "expires_at in the past",
+      "valid": false,
+      "now": 1764806401,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "61766090dcee83df35e41e306ce937f7421bcf6bc7e34e096118adf0d6aa49793847a087d0b01ae0a950ec037c07c65ea8d8b62cec8c46cd5c8a9f9b6201912d"
+      }
+    },
+    {
+      "name": "made for another person",
+      "valid": false,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "b1f0710ad579caa4770b79cb2bf7d97d11cfb52cbb81f0c48d65b4138d9977a6da0f1a1c16b22fad7b71a233c68a39caadc315c0711525c4b08845dcacdfa3fc"
+      }
+    },
+    {
+      "name": "made for another gateway",
+      "valid": false,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "expires_at": 1764806400,
+        "sig": "1969724ae3ecc76fb0ab9baa624a4bc4cdd364e00dacc932fb66cb2e64c5795d30a9175aaa097054679eff8103fd57d514f23809bab3fcb6369482b732965545"
+      }
+    },
+    {
+      "name": "signed with a key the bridge does not list",
+      "valid": false,
+      "now": 1764802800,
+      "request": {
+        "endpoint": "https://bridge.example.org/v1/apns/production/h-test-0001",
+        "vapid_public_key": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU",
+        "recipient": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "p256dh": "BHzyexiNA09-ilI4AwS1GsPAiWnid_IbNaYLSPxHZpl4B3dVENuO0EApPZrGn3Qw27p9reY86YIpngS3nSJ4c9E"
+      },
+      "bridge_proof": {
+        "pubkey": "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc",
+        "expires_at": 1764806400,
+        "sig": "a83cba5e8baa4852d7433a172e7553101180464556a2eccf7cd70e3cc8979e1eb7c86877699740ef0417cdb7420db54b15442c95b89d48f019aa19392ffaa038"
+      }
+    }
+  ]
+}

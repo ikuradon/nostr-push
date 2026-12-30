@@ -246,6 +246,7 @@ Native apps cannot receive Web Push. A blind bridge accepts RFC 8030 requests an
 - Body: base64 (RFC 4648 §4, padded) in field `wp`.
 - APNs: `apns-push-type: alert`, `apns-topic` bundle id, `apns-expiration` = now + TTL (`0` if TTL is 0), `apns-priority` 10 for `Urgency: high` else 5. Envelope `{"aps":{"alert":{"title":"Nostr","title-loc-key":"Nostr","body":"New notification","loc-key":"New notification"},"mutable-content":1},"wp":"<base64>"}`. The NSE decrypts, applies the client rules and rewrites the alert. If it does not get to run, iOS shows this alert: the publisher sets the words, and the app translates them under these keys. By default the words are their own keys, so that they show whether iOS falls back to the text or to the key when the app has no translation. The bridge adds no category, name or sender, for it knows none.
 - FCM HTTP v1 data message `{"data":{"wp":"<base64>"}}`, `android.ttl` = TTL, `android.priority` `HIGH` for high urgency else `NORMAL`.
+- **For whoever builds the app**, `fixtures/native` in this repository has one push of each type as APNs hands it to the extension, with the throwaway keys that open it, the documents, answers and errors of a gateway and of the reference bridge, and good and bad proofs.
 - Envelope over the vendor limit: answer `413` without forwarding.
 - Response mapping. A bridge keeps no queue: what the vendor did not take, the gateway repeats.
 

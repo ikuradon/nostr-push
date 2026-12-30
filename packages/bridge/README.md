@@ -50,6 +50,10 @@ code for `verify` stands in `np_challenge`. Type an answer to get it for the nex
 `410 Unregistered`, `429 TooManyRequests 40`, `silence`, or `cut` for a connection that ends in the
 middle.
 
+To test an app or its extension without any server, use the files in
+[`fixtures/native`](../../fixtures/native/README.md): one push of each type with the keys that open
+it, and every document, answer and error the app meets.
+
 No phone gets anything this way. `xcrun simctl push` can show such a payload in a simulator, but only
 the words for when the extension does not run: the simulator starts no extensions.
 

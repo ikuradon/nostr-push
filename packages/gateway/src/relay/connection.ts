@@ -315,6 +315,9 @@ export class RelayConnection {
         entry = doors?.enter(hostname);
         ws = new WebSocket(this.url, {
           ...common,
+          // Up to 2 MB are read in one turn, and to check the thousands of posts in them takes
+          // seconds. So everybody else gets a turn after each message.
+          ...(guest ? { allowSynchronousEvents: false } : {}),
           headers: agent,
           lookup: (entry?.lookup(allowPrivate) ?? checkedLookup(allowPrivate)) as never,
         });

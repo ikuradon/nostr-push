@@ -212,6 +212,7 @@ Non-normative; how the reference gateway does `watches_external`. One instance r
 - **Lists**: `kind:3`, `kind:10000` and the relay lists as far as the settings need them (§1.2), once a day, on the relays the registration enabled, for many people in one question by `authors`, with `since` just after the list held. An open question for changes, as on an attached relay, would cost every relay one more subscription, and bring the same list six times.
 - **Messages** (`dm_relays`) are a choice of their own, off by default. Most relays serve gift wraps only to their recipient after a sign-in, and answer everybody else with nothing or not at all; a gateway that offers `dm` on such relays promises what it cannot keep. If on: only the relays of the user's `kind:10050`, `unverified` until a closed message really came, `auth-required` where the relay asks for a sign-in, never covered by silence. While it is off and no attached relay or callback can bring messages, `dm` is not advertised.
 - **Readiness.** A registration with outside relays is `ok` only with the lists they need: `kind:10002` for `nip65_read`, `kind:10050` for `dm_relays`, `kind:3` where a category uses `follows`. A missing `kind:10000` does not count: many people never made one.
+- **Checkpoints.** Many people times six relays is a lot to write each minute. A probe there needs to move the checkpoints on (§1.4 rule 3) only every ten minutes, since a catch-up goes back by *M* anyway; write those of one relay in one transaction.
 - **Health.** An outside relay never makes the gateway unhealthy: a restart would not bring it back.
 
 Manners. These relays were not asked by the gateway's operator, only by their own users, so:
@@ -227,7 +228,7 @@ What strangers can do with it is bounded, because a key costs them nothing:
 
 - **Registering**: 10 new registrations an hour for each client address (IPv6 by /64), and a bound for each push origin; a cap for all of them together (`503`, with `Retry-After`).
 - **Knocking at others' doors.** A relay address that a user names is `wss:` on a public address, checked again at each connection. At most 20 names an hour that never answered before, for all users together, the most wanted first; one that three times does not answer like a relay is left alone for a day.
-- **Floods.** Each relay may bring 50 events and 1 MB a second, and 256 KiB in one event. What answers an open question and verifies counts by its size only, or an outage could not be caught up with. What nobody asked for is dropped before its signature is looked at. Over the bound stop reading, which holds the relay back and loses nothing; a relay that stays over it for a minute is left, as after a refusal.
+- **Floods.** Each relay may bring 50 events and 1 MB a second, and 256 KiB in one event. What answers an open question and verifies counts by its size only, or an outage could not be caught up with. What nobody asked for is dropped before its signature is looked at. Over the bound stop reading, which holds the relay back and loses nothing; a relay that stays over it for a minute is left, as after a refusal. Give the other sockets a turn after each message: what one read brings can hold thousands of posts to check, and everybody else would wait for seconds.
 
 ## 2. Relay operators
 

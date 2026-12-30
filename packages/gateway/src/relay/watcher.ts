@@ -107,6 +107,12 @@ const BOTH: readonly FilterGroup[] = ["public", "dm"];
 const NO_ROOM = "this server has no room for more people at this relay";
 const NO_SIGN_IN = "the relay asks for a sign-in, and this server signs in at its own relays only";
 
+/**
+ * How often a quiet outside relay moves the checkpoints of its people on (seconds). A catch-up goes
+ * back by the margin of an hour anyway, and each minute this would write most of the database anew.
+ */
+const OUTSIDE_CHECKPOINT = 600;
+
 type Role = "anon" | "priv";
 const ROLES: readonly Role[] = ["anon", "priv"];
 
@@ -340,6 +346,8 @@ export class RelayWatcher {
   /** In logs and metrics. Not the address of a relay that users name: few people may use it. */
   readonly #label: string;
   readonly #subs = new Map<string, SubscriptionRow>();
+  /** The subscriptions of each person. */
+  readonly #devices = new Map<string, Set<string>>();
   /** The groups each subscription is watched for here. */
   readonly #groups = new Map<string, readonly FilterGroup[]>();
   /** Outside: logical REQs that were sent before, which newcomers must not push out. */
@@ -396,6 +404,8 @@ export class RelayWatcher {
   #lineage = 0;
   /** Gateway clock of the last sign of life per connection (ready, or a probe's EOSE). */
   readonly liveAt: Record<Role, number> = { anon: 0, priv: 0 };
+  /** Outside: the probe that moved checkpoints last. */
+  #keptAt = 0;
   #stopped = false;
 
   /** Without `outside` it is an attached relay. */
@@ -744,6 +754,7 @@ export class RelayWatcher {
       return;
     }
     this.#subs.set(sub.id, sub);
+    this.#devices.set(sub.pubkey, (this.#devices.get(sub.pubkey) ?? new Set()).add(sub.id));
     this.#groups.set(sub.id, groups);
     for (const group of this.#outside ? BOTH : []) {
       if (this.#d.store.getCheckpoint(sub.id, this.url, group, "anon") !== undefined) {
@@ -767,8 +778,15 @@ export class RelayWatcher {
   }
 
   removeSubscription(subId: string): void {
-    if (!this.#subs.delete(subId)) {
+    const sub = this.#subs.get(subId);
+    if (!sub) {
       return;
+    }
+    this.#subs.delete(subId);
+    const others = this.#devices.get(sub.pubkey);
+    others?.delete(subId);
+    if (others?.size === 0) {
+      this.#devices.delete(sub.pubkey);
     }
     this.#groups.delete(subId);
     this.#updateLists();
@@ -1041,11 +1059,18 @@ export class RelayWatcher {
     this.#listsTimer.unref();
   }
 
+  /** The subscriptions of a person that need a list of theirs. */
+  #needing(pubkey: string, kind: number): SubscriptionRow[] {
+    return [...(this.#devices.get(pubkey) ?? [])]
+      .flatMap((id) => this.#subs.get(id) ?? [])
+      .filter((sub) => neededLists(sub).includes(kind));
+  }
+
   /** The age of the oldest copy held of a person's list, if each of their subscriptions has one. */
   #heldSince(pubkey: string, kind: number): number | undefined {
-    const held = [...this.#subs.values()]
-      .filter((sub) => sub.pubkey === pubkey && neededLists(sub).includes(kind))
-      .map((sub) => this.#d.store.getList(sub.id, kind)?.created_at);
+    const held = this.#needing(pubkey, kind).map(
+      (sub) => this.#d.store.getList(sub.id, kind)?.created_at,
+    );
     return held.includes(undefined) ? undefined : Math.min(...(held as number[]));
   }
 
@@ -1060,16 +1085,14 @@ export class RelayWatcher {
     if (Buffer.byteLength(JSON.stringify(raw)) > config.limits.max_body_bytes) {
       return false;
     }
-    for (const sub of this.#subs.values()) {
-      if (sub.pubkey === raw.pubkey && neededLists(sub).includes(raw.kind)) {
-        void this.#chain(sub.id, () => {
-          // The admin CLI may have deleted it meanwhile.
-          if (store.tx(() => store.getSubscription(sub.id) && store.putList(sub.id, raw))) {
-            metrics.inc("nostr_push_lists_read_total", { relay: this.#label });
-            this.#d.onList(sub.id);
-          }
-        });
-      }
+    for (const sub of this.#needing(raw.pubkey, raw.kind)) {
+      void this.#chain(sub.id, () => {
+        // The admin CLI may have deleted it meanwhile.
+        if (store.tx(() => store.getSubscription(sub.id) && store.putList(sub.id, raw))) {
+          metrics.inc("nostr_push_lists_read_total", { relay: this.#label });
+          this.#d.onList(sub.id);
+        }
+      });
     }
     return true;
   }
@@ -1915,23 +1938,25 @@ export class RelayWatcher {
       this.liveAt[conn] = Math.max(this.liveAt[conn], this.#d.now());
       // Quiet but healthy: advance the checkpoints of this connection's live, caught-up,
       // unfailed attempts (sent on this socket before the probe) to the probe's send time.
-      for (const r of this.#reqs.values()) {
-        if (
-          r.conn === conn &&
-          r.gen === probe.gen &&
-          r.covered &&
-          !r.failed &&
-          r.closed === null &&
-          r.sentAt <= probe.sentAt
-        ) {
-          void this.#chain(r.subId, () => {
-            const role = r.covered && this.#advanceRole(r);
-            if (role) {
-              this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, role, probe.sentAt);
-            }
-          });
+      if (this.#outside) {
+        if (probe.sentAt - this.#keptAt < OUTSIDE_CHECKPOINT) {
+          return;
         }
+        this.#keptAt = probe.sentAt;
       }
+      this.#advance(
+        [...this.#reqs.values()].filter(
+          (r) =>
+            r.conn === conn &&
+            r.gen === probe.gen &&
+            r.covered &&
+            !r.failed &&
+            r.closed === null &&
+            r.sentAt <= probe.sentAt,
+        ),
+        () => probe.sentAt,
+        (r) => (r.covered ? this.#advanceRole(r) : false),
+      );
       return;
     }
     const page = this.#pages.find((p) => p.id === reqId);
@@ -1974,9 +1999,7 @@ export class RelayWatcher {
       this.#askOn();
       return;
     }
-    for (const r of this.#live(w)) {
-      this.#memberEose(r);
-    }
+    this.#membersEose(this.#live(w));
   }
 
   // ---------------------------------------------------------------- asking on
@@ -2052,9 +2075,7 @@ export class RelayWatcher {
   #settlePages(p: Paging, complete: boolean): void {
     this.#endPages(p);
     if (complete || !this.#splitOrGap(p.wire, p.until)) {
-      for (const r of this.#live(p.wire)) {
-        this.#memberEose(r);
-      }
+      this.#membersEose(this.#live(p.wire));
     }
   }
 
@@ -2123,30 +2144,72 @@ export class RelayWatcher {
     return false;
   }
 
-  /** Today's per-REQ EOSE handling, for one member. */
-  #memberEose(r: ReqState): void {
-    r.eoseReceived = true;
-    void this.#chain(r.subId, () => {
-      if (this.#reqs.get(r.key) !== r) {
-        return;
+  /** Today's per-REQ EOSE handling, for the members of a wire. */
+  #membersEose(members: ReqState[]): void {
+    for (const r of members) {
+      r.eoseReceived = true;
+    }
+    this.#advance(
+      members,
+      (r) => r.sentAt,
+      (r) => (this.#reqs.get(r.key) === r ? this.#advanceRole(r) : undefined),
+      (due) => {
+        for (const { r, role } of due) {
+          if (role) {
+            r.covered = true;
+            r.advanced = true;
+            this.#closedRetries.delete(r.key);
+            this.#noAnswer.delete(r.key);
+          }
+          r.eose = true;
+          r.phase = "live";
+        }
+        // The wire may now be movable: place what waited for room.
+        const conn = due[0]?.r.conn;
+        if (conn && this.#needsFlush(conn)) {
+          this.#schedule(conn);
+        }
+      },
+    );
+  }
+
+  /**
+   * Moves the checkpoints of attempts on, each only after all preceding results have committed, and
+   * only where `roleOf` names one: false proves no coverage, `undefined` is no longer of interest.
+   * At an outside relay a wire can carry a thousand people, nearly all with nothing queued: they
+   * share one transaction, since each one waits for the disk.
+   */
+  #advance(
+    attempts: ReqState[],
+    to: (r: ReqState) => number,
+    roleOf: (r: ReqState) => ConnRole | false | undefined,
+    done: (due: { r: ReqState; role: ConnRole | false }[]) => void = () => {},
+  ): void {
+    const { store, logger } = this.#d;
+    const commit = (some: ReqState[]) => {
+      const due = some.flatMap((r) => {
+        const role = roleOf(r);
+        return role === undefined ? [] : [{ r, role }];
+      });
+      store.advanceCheckpoints(
+        this.url,
+        due.flatMap(({ r, role }) =>
+          role ? [{ subId: r.subId, grp: r.group, conn: role, ts: to(r) }] : [],
+        ),
+      );
+      done(due);
+    };
+    const quiet = new Set(this.#outside ? attempts.filter((r) => !this.#chains.has(r.subId)) : []);
+    try {
+      commit([...quiet]);
+    } catch (e) {
+      logger.error("event processing failed", { count: quiet.size, error: e });
+    }
+    for (const r of attempts) {
+      if (!quiet.has(r)) {
+        void this.#chain(r.subId, () => commit([r]));
       }
-      // The checkpoint advances only after all preceding results have committed, and only
-      // for an EOSE that proves coverage.
-      const role = this.#advanceRole(r);
-      if (role) {
-        this.#d.store.advanceCheckpoint(r.subId, this.url, r.group, role, r.sentAt);
-        r.covered = true;
-        r.advanced = true;
-        this.#closedRetries.delete(r.key);
-        this.#noAnswer.delete(r.key);
-      }
-      r.eose = true;
-      r.phase = "live";
-      // The wire may now be movable: place what waited for room.
-      if (this.#needsFlush(r.conn)) {
-        this.#schedule(r.conn);
-      }
-    });
+    }
   }
 
   /**

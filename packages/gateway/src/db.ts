@@ -671,14 +671,32 @@ export class Store {
    * longer exists (a deletion removes every checkpoint for good).
    */
   advanceCheckpoint(subId: string, relay: string, grp: string, conn: ConnRole, ts: number): void {
-    this.db
-      .prepare(
-        `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
-         SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
-         ON CONFLICT(sub_id, relay, grp, conn)
-         DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
-      )
-      .run(subId, relay, grp, conn, ts, subId);
+    this.#advance([{ subId, grp, conn, ts }], relay);
+  }
+
+  /** The same for many at one relay, in one transaction. */
+  advanceCheckpoints(
+    relay: string,
+    rows: readonly { subId: string; grp: string; conn: ConnRole; ts: number }[],
+  ): void {
+    if (rows.length > 0) {
+      this.tx(() => this.#advance(rows, relay));
+    }
+  }
+
+  #advance(
+    rows: readonly { subId: string; grp: string; conn: ConnRole; ts: number }[],
+    relay: string,
+  ): void {
+    const put = this.db.prepare(
+      `INSERT INTO checkpoints (sub_id, relay, grp, conn, checkpoint)
+       SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)
+       ON CONFLICT(sub_id, relay, grp, conn)
+       DO UPDATE SET checkpoint = MAX(checkpoint, excluded.checkpoint)`,
+    );
+    for (const { subId, grp, conn, ts } of rows) {
+      put.run(subId, relay, grp, conn, ts, subId);
+    }
   }
 
   /** Records a checkpoint only if none exists (the first baseline boundary); same guard. */

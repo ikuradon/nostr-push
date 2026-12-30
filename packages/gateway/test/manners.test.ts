@@ -364,20 +364,19 @@ describe("what a relay pours in", () => {
     }, 10);
     const took: number[] = [];
     try {
-      while (bad.openConnections > 0 && took.length < 100) {
+      while (bad.openConnections > 0 && took.length < 400) {
         const e = mention(ben, `quick ${took.length}`);
         const from = performance.now();
         good.publish(e);
         await waitFor(() => told(ben).includes(e.id));
         took.push(performance.now() - from);
+        await sleep(20);
       }
     } finally {
       clearInterval(flood);
     }
-    expect(await publicAt(anna, bad)).toEqual([
-      "not-covered",
-      "this relay sends more than this server takes",
-    ]);
+    await waitFor(async () => (await publicAt(anna, bad))[0] === "not-covered");
+    expect((await publicAt(anna, bad))[1]).toBe("this relay sends more than this server takes");
     expect(took.length).toBeGreaterThan(5);
     // Of the flood only as much was looked at as the relay may bring.
     expect(sent).toBeGreaterThan(2000);
@@ -386,20 +385,24 @@ describe("what a relay pours in", () => {
     expect((await publicAt(ben, good))[0]).toBe("caught-up");
   });
 
-  it("a post with a thousand reactions on two relays: each checked once, three pushes and a summary", async () => {
-    const both = [await relay(), await relay()];
-    await h.start(on({ timing: { burstLimit: 3, burstWindowSeconds: 60 } }), opts);
-    const anna = await person(both, {
-      preferences: { categories: ["reaction"], public_mute_list: false },
-    });
+  it("a thousand reactions on two relays: each checked once, a summary, and nobody else waits", async () => {
+    const [good, ...both] = [await relay(), await relay(), await relay()] as [
+      TestRelay,
+      ...TestRelay[],
+    ];
+    const over = on({ timing: { burstLimit: 3, burstWindowSeconds: 60 } });
+    await h.start(over, opts);
+    const preferences = { categories: ["reaction"], public_mute_list: false };
+    const anna = await person(both, { preferences });
+    const ben = await person([good]);
     for (const r of both) {
       await covered(anna, r);
     }
-    const post = "ab".repeat(32);
+    await covered(ben, good);
     await h.gateway.stop();
     for (let i = 0; i < 1000; i++) {
       const tags = [
-        ["e", post],
+        ["e", "ab".repeat(32)],
         ["p", anna.pk],
       ];
       const like = note(bob, tags, `+${i}`, unixNow(), 7);
@@ -407,15 +410,16 @@ describe("what a relay pours in", () => {
         r.store(like);
       }
     }
-    await h.start(on({ timing: { burstLimit: 3, burstWindowSeconds: 60 } }), opts);
-    for (const r of both) {
-      await covered(anna, r);
-    }
+    good.store(mention(ben));
+    await h.start(over, opts);
+    const { verifier } = h.gateway;
+    await waitFor(() => told(ben).length === 1);
+    expect(verifier.checks).toBeLessThan(900);
     const counted = 'nostr_push_events_evaluated_total{outcome="coalesced"} 997';
     await waitFor(() => h.gateway.metricsText().includes(counted));
     later = 61;
     await waitFor(() => told(anna).length === 4);
-    expect(h.gateway.verifier.checks).toBe(1000);
+    expect(verifier.checks).toBe(1001);
     expect(h.push.for(anna.device)[3]).toMatchObject({ wake: true, count: 997 });
   });
 });

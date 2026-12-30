@@ -145,23 +145,21 @@ reading the code uses so it can be confirmed or corrected in the NIP.
 ## APNs bridge (`examples/apns-bridge`)
 
 23. **Unknown handle.** The NIP fixes `401`/`403` before forwarding and `410` for a revoked
-    handle after authentication, but not the answer for a handle the bridge never issued (or
-    a path whose environment differs). The example answers `404` after VAPID verification,
-    which gateways treat like `410` (`gone`).
+    handle after authentication, but not the answer for a handle the bridge never issued. It was
+    `404`, which gateways treat like `410` (`gone`), and it told every stranger which handles exist.
+    See 61.
 24. **Per-handle `429`.** GUIDE §3 asks bridges to "scope `Retry-After` to that handle so
     host-wide backoff does not stall unrelated phones", but RFC 8030 `429` carries no scope and
     the NIP tells gateways to back off per push host. The example answers `429` with
     `Retry-After` and remembers the backoff for that handle; a gateway still backs off the
     whole bridge origin. A distinct signal (for example `503` with `Retry-After` for
     per-subscription throttling) would need to be specified.
-25. **VAPID failure codes.** The NIP allows `401` or `403`. The example uses `401` for a missing,
-    malformed, badly signed, wrong-audience or expired JWT and `403` for a valid JWT by another
-    key, matching RFC 8292 §4.2.
-26. **Handle issuance API.** The NIP leaves the app ↔ bridge API private; the example's
-    `POST /v1/handles`, the device-possession challenge (`verify`) and the proof re-issue
-    for additional accounts on one device are its own design. Handles from before the challenge
-    existed are grandfathered as verified on upgrade: answering `404` for them would make
-    their gateways mark every subscription `gone`.
+25. **VAPID failure codes.** The NIP allows `401` or `403`. RFC 8292 §4.2 has `403` for a valid JWT
+    by another key; the bridge answers `401` there too, because the difference tells a stranger
+    that the handle exists (61).
+26. **Handle issuance API.** The NIP leaves the app ↔ bridge API private; `POST /v1/handles`, the
+    device-possession challenge (`verify`) and the proof re-issue for additional accounts on one
+    device are the bridge's own design.
 27. **Recovery after a bridge `410`.** A token change keeps the bridge endpoint, but the
     gateway already marked the subscription `gone`. The NIP's revive paths (`PUT /endpoint`
     or a re-create) both need a fresh `bridge_proof`; nothing in the NIP lets a bridge tell
@@ -449,3 +447,27 @@ The draft was read once more before this was written: PR #2194 still stands at `
 60. **What a relay says.** `OK false` comes with a text, and the likely one quotes the address that
     did not answer. The text is shown unless it holds eight characters in a row of the secret. What
     the app's own `publish` throws is not passed on at all: libraries put the event into it.
+
+## The bridge as a package (`packages/bridge`)
+
+61. **One answer for strangers.** An unknown handle, one that is not confirmed, one of the other
+    environment and a valid JWT by another key all get `401` with the same body. A gateway never
+    reads it as `gone`, so a bridge that lost its table does not end the subscriptions behind it:
+    the app finds out at its next start, when it gives its device token, and registers anew.
+    Whoever holds the right key learns that a handle is over for 30 days (`410`); after that the
+    lease is over too.
+62. **Limits that do not tell.** Three codes an hour for each device token, and a `429` beyond them,
+    would tell a stranger who knows a token that its phone registered in the last hour. So the
+    `429` counts what this client address asked for; when others used the token's codes up, the
+    answer is `201` as usual, after the time a push takes, and none is sent. An app has to live with a
+    code that does not come anyway: iOS may drop background pushes.
+63. **Ten handles for each device token** are counted when the code comes back, not at issuance, for
+    the same reason. The code stays good, so the app can revoke a handle it no longer needs and
+    send the code again. What is not confirmed is bounded by the codes, three an hour for an hour.
+64. **Not used for 90 days.** Used is a push that Apple took or a word from the app. The app gives its
+    device token at each start (`PUT …/token`, answered `200` without a push if nothing changed), so
+    a quiet account on a phone in use keeps its handle. One that is over answers `410` for 30 days
+    like the others; without that its gateway would go on sending into nothing.
+65. **The time in Apple's `410`.** Apple names the moment at which it last knew the token as invalid,
+    and says that an app may get the same token again. A token the app has given after that moment is
+    kept: `503`, and the gateway repeats.

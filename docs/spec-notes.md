@@ -368,6 +368,38 @@ The draft was read again before this was written: PR #2194 still stands at `8034
     another relay in `relay`, a subscription that is `gone` or not activated yet. `400` for what is
     no NIP-9A body, `413` over 256 KiB, `429` over 60 a minute (after a burst of 120), `503` where
     storing failed or 64 MiB wait already. Bodies are worked off in the order they came, for each
-    relay on its own, so that a slow one holds up nobody else's. One that a fault kept from being
+    callback on its own, so that neither a slow relay nor an address that is flooded holds up
+    anybody else's. One that a fault kept from being
     judged is tried again each minute, and none is kept for longer than 50 minutes: after a long
     outage an event is not told late but reported as a `gap`, because it was accepted.
+50. **The anonymous question.** One question by id at the relay that called, if the client allowed it
+    with `refetch` or the relay is attached: at most 3 s and never an `AUTH`. Where the event came
+    along, only if the push would say more for it: not about a direct message, a NIP-70 event or
+    something the settings drop. A found event is public; an `EOSE`, or
+    a `CLOSED` other than `rate-limited:` and `error:`, means it is not; anything else is no answer.
+    Then the push goes out without name and text, and a body without its event waits for the next
+    minute instead of being lost. The connection closes 30 s after the last question. A relay that
+    gave no answer is not asked for the same 30 s: at 3 s for each, a relay that is down would
+    delay everything that comes from it. 20 connections are open at once at most. When all are busy
+    there is no answer, and nobody waits.
+    `ALLOW_PRIVATE_RELAYS` does not count for these relays: it is an exception for the operator's
+    own, and whoever registers could otherwise make the gateway knock at its internal network.
+51. **`callback-degraded`.** The last call decides: a call in another relay's name, without an event
+    that could be had, with a wrong id or signature, or with an event that does not name the user
+    sets the state, and the next event in order ends it. It wins over `callback-pending`, because
+    it says more; a relay that calls without ever having fetched the challenge otherwise stays
+    pending, and its events are told all the same. `message` was "the relay's own text"; here it is
+    the gateway's, for the relay does not know.
+52. **Readiness with callbacks.** The NIP computed readiness "over attached relays only" for a
+    subscription without external sources, and also said that a `callback-verified` relay covers a
+    group. It now counts both kinds of relay. A gateway cannot know which groups a registration
+    names, so a verified relay covers all that are enabled; the client narrows it ("Acceptance").
+    Subscriptions with attached relays alone get the answers they always got.
+53. **`gap` with callbacks.** Set for each subscription that relays call after more than an hour in
+    which the gateway took no calls, down or turned off; and for a `gone` one with each call it
+    misses, from the first after its last push, so that a client that revives it knows. A
+    subscription has one `gap`, not one for each relay (17 holds here too).
+54. **A gateway without an attached relay.** The NIP asks for at least one source, and callbacks are
+    one: `ATTACHED_RELAYS` may be empty with `ACCEPT_NIP9A=1`. Such a gateway may offer `dm` without
+    a read policy, because the relay that calls has decided who may read. `/healthz` then says
+    whether the database takes what relays bring.

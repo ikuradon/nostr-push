@@ -228,7 +228,7 @@ Data reaches a gateway in one hop: from the relay, or from the relay's own NIP-9
   {"url": "wss://dm.example.org/", "sources": ["dm_relays"], "state": {"dm": "auth-required"}, "message": "auth-required: sign in"}]}
 ```
 
-Each relay entry has a `state` object with one value per filter group the relay serves for this subscription: `public` (non-DM REQ), `dm` (DM REQ), `callback` (NIP-9A). `sources` values: `attached`, `nip65_read`, `dm_relays`, `extra`, `fallback`, `nip9a`. `message` is the relay's own text. `missing_lists` names list kinds the gateway needs but has not seen. `gap` is the latest window the gateway could not cover, or `null`.
+Each relay entry has a `state` object with one value per filter group the relay serves for this subscription: `public` (non-DM REQ), `dm` (DM REQ), `callback` (NIP-9A). `sources` values: `attached`, `nip65_read`, `dm_relays`, `extra`, `fallback`, `nip9a`. `message` is the relay's own text, or with `callback-degraded` the gateway's, which says what was wrong. `missing_lists` names list kinds the gateway needs but has not seen. `gap` is the latest window the gateway could not cover, or `null`.
 
 | State | Groups | Meaning |
 | --- | --- | --- |
@@ -240,9 +240,9 @@ Each relay entry has a `state` object with one value per filter group the relay 
 | `not-covered` | public, dm | In the user's lists but covered by no source of this gateway |
 | `callback-pending` | callback | Callback issued, challenge not yet fetched |
 | `callback-verified` | callback | Relay fetched the challenge |
-| `callback-degraded` | callback | Callbacks arrive but events are missing, invalid or unverifiable |
+| `callback-degraded` | callback | Callbacks arrive but events are missing, invalid or unverifiable; ends with the next event that is in order |
 
-A group is covered by `caught-up`, by `quiet` (dm), or by a `callback-verified` relay (subject to Acceptance). `readiness` has one value each for `public` and `dm`: `ok` (every relay the group's enabled sources include is covered, no relay of the group is `not-covered`, no list the group needs is in `missing_lists` (a subscription with no external sources needs no lists, and its readiness is computed over attached relays only), and `gap` is `null`), `degraded` (at least one relay covers the group but a condition of `ok` fails), `none` (the group is enabled and no relay covers it), `off` (all categories of the group are disabled). For a subscription with external sources enabled, a gateway MUST NOT report `ok` while a relay in the user's lists for an enabled group is `not-covered`; for an attached-only subscription, relays outside the attached set are ignored for readiness. Gateways MUST report the states above that apply to their sources; other states are extensions. Clients treat an unknown or absent state as not covered.
+A group is covered by `caught-up`, by `quiet` (dm), or by a `callback-verified` relay (subject to Acceptance). `readiness` has one value each for `public` and `dm`: `ok` (every relay the group's enabled sources include is covered, no relay of the group is `not-covered`, no list the group needs is in `missing_lists` (a subscription whose only sources are `attached` and `nip9a` needs no lists, and its readiness is computed over those relays only), and `gap` is `null`), `degraded` (at least one relay covers the group but a condition of `ok` fails), `none` (the group is enabled and no relay covers it), `off` (all categories of the group are disabled). For a subscription with external sources enabled, a gateway MUST NOT report `ok` while a relay in the user's lists for an enabled group is `not-covered`; for one without them, relays of the user's lists that no enabled source covers are ignored for readiness. Gateways MUST report the states above that apply to their sources; other states are extensions. Clients treat an unknown or absent state as not covered.
 
 ## Relay read grant
 

@@ -138,8 +138,15 @@ export interface IntakeDeps {
   policy: ReadPolicy;
   /** Whether an anonymous read finds the event on the relay (GUIDE §1.6). */
   anonymousLookup: (relay: string, id: string) => Promise<boolean>;
-  /** Whether `pubkey` signs the receipts of a user's zaps; `undefined`: that cannot be found out. */
-  signsZaps: (sub: SubscriptionRow, pubkey: string) => Promise<boolean | undefined>;
+  /**
+   * Whether `pubkey` signs the receipts of a user's zaps, and `lnurl`, the address in the request, is
+   * theirs; `undefined`: that cannot be found out.
+   */
+  signsZaps: (
+    sub: SubscriptionRow,
+    pubkey: string,
+    lnurl: string | undefined,
+  ) => Promise<boolean | undefined>;
   metrics: Metrics;
   logger: Logger;
   /** Called after a push was queued. */
@@ -332,7 +339,7 @@ export class Intake {
 
     if (zap) {
       // Last of all, or anybody could have the server at the address asked for nothing.
-      const signed = await this.#d.signsZaps(sub, event.pubkey);
+      const signed = await this.#d.signsZaps(sub, event.pubkey, tagValues(zap.request, "lnurl")[0]);
       await this.turn();
       if (store.isSeen(sub.id, event.id)) {
         return "duplicate";

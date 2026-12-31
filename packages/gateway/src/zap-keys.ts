@@ -44,33 +44,58 @@ export const httpZapKeyFetcher =
 /** `name@domain` (LUD-16). */
 const LIGHTNING_ADDRESS = /^([a-z0-9._+-]+)@([a-z0-9.-]+)$/;
 
+const wellKnown = (address: unknown): string | undefined => {
+  const [, name, domain] = LIGHTNING_ADDRESS.exec(String(address).trim().toLowerCase()) ?? [];
+  return name && `https://${domain}/.well-known/lnurlp/${name}`;
+};
+
 /** What `lud06` holds: the URL itself, packed as bech32 (LUD-01). */
-const unpacked = (lnurl: string): string | undefined => {
-  const { prefix, words = [] } = bech32(lnurl) ?? {};
+const unpacked = (lnurl: unknown): string | undefined => {
+  const { prefix, words = [] } = bech32(String(lnurl).trim()) ?? {};
   return prefix === "lnurl" ? bytesOf(words).toString("utf8") : undefined;
 };
 
 /**
- * Where the document lies that a profile (`kind:0`) names, if it may be asked there. `lud16` comes first:
- * it is what people see and change, and an old `lud06` often stays behind it.
+ * Where a profile (`kind:0`) says that its user is paid. `lud16` comes first: it is what people see and
+ * change, and an old `lud06` often stays behind it.
  */
+const addressesIn = (profile: NostrEvent | undefined): string[] => {
+  try {
+    const { lud16, lud06 } = JSON.parse(profile?.content ?? "") as Record<string, unknown>;
+    return [wellKnown(lud16), unpacked(lud06)].filter((url) => url !== undefined);
+  } catch {
+    // No profile, or one that is no JSON.
+    return [];
+  }
+};
+
+/** Where the document lies that a profile names, if it may be asked there. */
 export const zapDocumentOf = (
   profile: NostrEvent | undefined,
   policy: NetPolicy,
 ): string | undefined => {
   try {
-    const { lud16, lud06 } = JSON.parse(profile?.content ?? "") as Record<string, unknown>;
-    const [, name, domain] = LIGHTNING_ADDRESS.exec(String(lud16).trim().toLowerCase()) ?? [];
-    const text = name
-      ? `https://${domain}/.well-known/lnurlp/${name}`
-      : unpacked(String(lud06).trim());
-    const url = checkUrl(text ?? "", policy);
+    const url = checkUrl(addressesIn(profile)[0] ?? "", policy);
     // Nobody is to have the gateway knock at the ports of others.
     return url.port === "" || policy.allowInsecure ? url.href : undefined;
   } catch {
-    // No profile, one that is no JSON, or an address nobody may be sent to.
+    // An address nobody may be sent to.
     return undefined;
   }
+};
+
+/**
+ * Whether the `lnurl` of a zap request (NIP-57) names an address that is not in the profile. A server signs
+ * the receipts of all who have an address there, so its key does not say which of them was paid. The tag is
+ * optional, and clients write it in more than one way: one that cannot be read counts as left out.
+ */
+export const isForAnother = (
+  profile: NostrEvent | undefined,
+  lnurl: string | undefined,
+): boolean => {
+  const comparable = (url: string) => URL.parse(url)?.href.toLowerCase();
+  const paid = comparable(wellKnown(lnurl) ?? unpacked(lnurl) ?? "");
+  return paid !== undefined && !addressesIn(profile).some((url) => comparable(url) === paid);
 };
 
 const HOUR = 3600;

@@ -8,7 +8,7 @@ import {
 } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ZapKeys, zapDocumentOf } from "../src/zap-keys.ts";
+import { isForAnother, ZapKeys, zapDocumentOf } from "../src/zap-keys.ts";
 import { readInvoice } from "../src/zap-receipt.ts";
 import { createHarness, type Harness, note, waitFor } from "./support/harness.ts";
 import { asked, listOf, on, outsideWorld } from "./support/outside.ts";
@@ -164,6 +164,8 @@ describe("zaps", () => {
       ["another sum than was asked for", zap({ tags: [["amount", "2100000"]] })],
       ["a request for two people", zap({ tags: [["p", B]] })],
       ["a request for somebody else", alsoTagged(zap({ to: B }), ["p", A])],
+      // Her server signs for all who have an address there.
+      ["paid to another address at her server", zap({ tags: [["lnurl", server.lud06("bob")]] })],
       [
         "a receipt for another post",
         alsoTagged(zap({ tags: [["e", POST]] }), ["e", "2".repeat(64)]),
@@ -182,8 +184,15 @@ describe("zaps", () => {
       expect(sub.rang(), why).toEqual([]);
     }
     expect(outcome("zap-invalid")).toBe(wrong.length);
-    await publish(sub, zap(), zap({ tags: [["amount", "21000"]] }));
-    expect(sub.rang()).toHaveLength(2);
+    const right = [
+      [["amount", "21000"]],
+      [["lnurl", server.lud06("alice")]],
+      [["lnurl", server.lud06("Alice").toUpperCase()]],
+      // What nobody can read says nothing.
+      [["lnurl", "alice"]],
+    ];
+    await publish(sub, zap(), ...right.map((tags) => zap({ tags })));
+    expect(sub.rang()).toHaveLength(5);
     // One question for all of them: none of the forged ones brought another.
     expect(server.asked).toHaveLength(1);
   });
@@ -392,6 +401,18 @@ describe("the document of a lightning address", () => {
     }
     expect(zapDocumentOf(undefined, strict)).toBeUndefined();
     expect(zapDocumentOf(note(alice, [], "no JSON", 1, 0), strict)).toBeUndefined();
+  });
+
+  it("is the user's by any address in their profile, and another's by any other", () => {
+    const old = lnurl("https://pay.example.com/links/1");
+    const both = profile(alice, { lud16: "alice@pay.example.com", lud06: old });
+    const named = (name: string) => lnurl(`https://pay.example.com/.well-known/lnurlp/${name}`);
+    for (const own of [named("alice"), old, "Alice@pay.example.com", undefined, "", "lnurl1x"]) {
+      expect(isForAnother(both, own), own).toBe(false);
+    }
+    for (const other of [named("bob"), "bob@pay.example.com", lnurl("https://pay.example.com/")]) {
+      expect(isForAnother(both, other), other).toBe(true);
+    }
   });
 
   it("is read ahead, a few at a time, and asked for again only now and then", async () => {

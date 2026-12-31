@@ -154,8 +154,9 @@ wrote. It is off by default, and on with `MODE=personal`.
 
 Anybody can publish a receipt for a payment that never was. So the gateway tells only one that holds (GUIDE §1.3,
 `src/zap-receipt.ts`, `src/zap-keys.ts`): the payer's request in it is signed, the invoice was made for
-this request, and the receipt is signed by the server of the user's lightning address. Who that is stands in a
-document at this server, which the gateway loads:
+this request, and the receipt is signed by the server of the user's lightning address. That server signs for all
+its customers with one key, so a request that names another address there (`lnurl`) does not count; one
+that names none does. Whose key it is stands in a document at this server, which the gateway loads:
 
 - **From where**: the host in the user's profile (`kind:0`, `lud16` or `lud06`), which their client sends along
   or a relay brings. So **strangers name a host that the gateway asks**: `https:` at its usual port and public

@@ -185,6 +185,7 @@ Gateways classify `reply` versus `mention` with a deterministic rule of their ow
 - The user's newest `kind:0` names a lightning address (`lud16`, or `lud06`), whose document has `allowsNostr` and a `nostrPubkey`, and that key signed the receipt.
 - `description` holds a `kind:9734` whose id and signature verify and whose only `p` tag is the user.
 - The invoice in `bolt11` has an amount and a description hash. The hash is the SHA-256 of `description`, and the amount is the one in the request's `amount` tag, if it has one.
+- The request's `lnurl` tag, if it has one, names no address that is not in that `kind:0`. One key signs for everybody with an address at the same server, so without this a payment to somebody else there passes for one to the user. A tag that cannot be read counts as left out.
 
 The sender is who signed the request, not the receipt: sender filter, mutes and the rule about the user's own events look at them. Each payment notifies once: another receipt for the same invoice does not. The document is loaded by the gateway itself, as an address that a stranger gave it, and kept, so that the address server does not learn from the request which payment it was for.
 

@@ -954,3 +954,8 @@ does not know, and nothing else changes.
 173. **Moving to another gateway.** A category that has to be named is a loss only where the new gateway does not offer it at
      all. The list for `post` is with the app and not in the settings, so `switchGateway` does not carry it, and the
      app sends it after the move.
+174. **Which address was paid.** A server signs the receipts of all its customers with one key, so somebody could pay
+     themselves there and have it told as a zap to the user. The request's `lnurl` settles it where it is there: NIP-57 has it
+     as optional, and says SHOULD for the comparison. Here a readable one has to be the `lud16` or the `lud06` of the
+     profile. Clients that leave it out, or write something else into it, go on ringing: so do those who lie by leaving
+     it out, and there is nothing in a receipt by which to tell them.

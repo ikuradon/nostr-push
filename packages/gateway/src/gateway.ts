@@ -58,7 +58,13 @@ import type { RelayWatcher } from "./relay/watcher.ts";
 import { Setup } from "./setup.ts";
 import type { AuthSigner } from "./signer.ts";
 import { Verifier } from "./verified.ts";
-import { httpZapKeyFetcher, type ZapKeyFetcher, ZapKeys, zapDocumentOf } from "./zap-keys.ts";
+import {
+  httpZapKeyFetcher,
+  isForAnother,
+  type ZapKeyFetcher,
+  ZapKeys,
+  zapDocumentOf,
+} from "./zap-keys.ts";
 
 /** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
 export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
@@ -187,9 +193,14 @@ export class Gateway {
           ? ((await watcher.anonymousLookup(id)) ?? null) !== null
           : this.asker.isPublic(relay, id);
       },
-      signsZaps: async ({ id, pubkey }, signer) => {
+      signsZaps: async ({ id, pubkey }, signer, lnurl) => {
         const url = this.#zapDocument(id);
-        return url === undefined ? undefined : this.zapKeys.signs(url, signer, pubkey);
+        if (url === undefined) {
+          return undefined;
+        }
+        return isForAnother(this.store.getList(id, KIND.metadata), lnurl)
+          ? false
+          : this.zapKeys.signs(url, signer, pubkey);
       },
       metrics: this.metrics,
       logger: this.logger,

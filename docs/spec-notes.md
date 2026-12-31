@@ -525,8 +525,10 @@ The draft was read once more before this was written: PR #2194 still stands at `
     before the first REQ: they are marked as seen, and a wait of more than an hour is a `gap`.
     They are seen for the whole registration, so that no copy rings from elsewhere. But if a relay that was
     read before is away, or waits for a phone that sleeps (107), one of them may be what it got meanwhile,
-    and it does not ring from there any more: that is a `gap` too, if its date allows it. To let it ring,
-    the seen ids would have to say where they were found.
+    and it does not ring from there any more. A personal gateway tells that as a `gap` too, if the date of
+    the message allows it. A gateway for many tells nobody, so there such a message is lost without a word:
+    whether there was one cannot be known, most often there was none, and a `gap` never clears (17). To let
+    it ring, the seen ids would have to say where they were found.
 76. **Lists and readiness.** The NIP wants "no list the group needs" missing, and says which only for
     relays without outside sources. Read here: the relay list of an enabled source, and
     `kind:3` where `follows` is used. A missing mute list does not count, because a client cannot

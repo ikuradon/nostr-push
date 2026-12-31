@@ -410,8 +410,13 @@ export class WatchSet {
    * Since when another relay than `here` has not brought the messages of a registration that it was read for,
    * or is to be read for once its person has signed in; `Infinity` if none owes any. What a new relay has
    * already may be one of those.
+   *
+   * A gateway for many tells nobody: most often nothing was missed, and a `gap` stays for good.
    */
   #owed(id: string, here: string): number {
+    if (this.#config.owner === undefined) {
+      return Number.POSITIVE_INFINITY;
+    }
     const { relays, wishes = [] } = this.#subs.get(id) ?? {};
     const since = [...(relays?.watch ?? [])].map(([url, { groups }]) => {
       const wish = wishes.find((w) => w.url === url && w.groups.includes("dm"));

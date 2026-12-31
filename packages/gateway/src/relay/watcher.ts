@@ -307,7 +307,10 @@ export interface WatcherDeps {
   now: () => number;
   /** A newer list of a subscription was read and stored. */
   onList: (subId: string) => void;
-  /** Since when another relay has not brought a subscription's messages; `Infinity` if none is late. */
+  /**
+   * Since when another relay has not brought a subscription's messages; `Infinity` if none is late, and at a
+   * gateway for many.
+   */
   owed: (subId: string) => number;
 }
 

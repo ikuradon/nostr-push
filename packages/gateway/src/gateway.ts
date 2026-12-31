@@ -320,8 +320,24 @@ export class Gateway {
     }
   }
 
+  /**
+   * A personal gateway is for one person, and `access` stops only who comes anew. Those who are stored
+   * already, from another mode or another `OWNER`, would be served on with nobody knowing.
+   */
+  #onlyTheOwner(): void {
+    const { owner } = this.config;
+    const others =
+      owner === undefined ? [] : this.store.listSubscriptions().filter((s) => s.pubkey !== owner);
+    if (others.length > 0) {
+      throw new Error(
+        "the database has registrations of others than OWNER: give this gateway its own",
+      );
+    }
+  }
+
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
+    this.#onlyTheOwner();
     this.#sweepAfterKeyChange();
     this.#leaveRefusedHosts();
     // Together, or each registration would wait for the disk.
@@ -665,7 +681,7 @@ export class Gateway {
           name: "nostr_push_outside_relays",
           labels: { state },
           value,
-          help: "Outside relays that registrations want, by what they do (left_alone: they refused, are silent or flood; waiting: for a place or a turn)",
+          help: "Outside relays that registrations want, by what they do (left_alone: they refused, are silent or flood; waiting: for a place or a turn). One that is read anonymously and signed in counts twice",
         });
       }
       gauges.push({

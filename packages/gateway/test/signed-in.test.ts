@@ -211,6 +211,13 @@ describe("only for the person, and only where they turned it on", () => {
     await waitFor(() => r.openConnections === 0, 2000);
   });
 
+  it("does not start with a database that others are registered in", async () => {
+    await world.h.start(on());
+    await world.h.subscribe(TEST_SECRET_KEYS.bob, await world.h.push.device("bob"));
+    await world.h.gateway.stop();
+    await expect(start()).rejects.toThrow("registrations of others than OWNER");
+  });
+
   it("a gateway for everybody takes no signer, and signs in nowhere", async () => {
     const r = await relay();
     await world.h.start(on({ externalDm: true }));
@@ -360,6 +367,17 @@ describe("a relay that asks too much", () => {
     await sleep(1500);
     expect(signer.asked).toHaveLength(1);
   });
+});
+
+it("a text of a kilobyte is no challenge, and does not get to the signer", async () => {
+  const r = await relay();
+  await start();
+  const p = await me([], [r]);
+  await becomes(p, r, "dm", "quiet");
+  r.rechallenge("I owe you. ".repeat(100));
+  r.closeSubs("rp:", "auth-required: again");
+  await waitFor(async () => /too long/.test(String((await stateAt(p, r, "dm"))[1])));
+  expect([signer.asked.length, r.auths]).toEqual([1, 1]);
 });
 
 describe("what others see", () => {

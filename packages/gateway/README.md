@@ -667,8 +667,10 @@ OWNER_KEY_FILE=/run/secrets/owner.key       # or nothing: then it signs in nowhe
 and the keys, `GATEWAY_ORIGIN` and `LOG_SALT` as for every gateway. `ATTACHED_RELAYS`, `PUSH_ORIGINS` and
 the switches of the other modes stay out: the mode turns on what it needs, and does not start with
 settings that say otherwise. Only `OWNER` can register, ten browsers and phones at most. A second account
-is a second gateway, with a database and a `GATEWAY_SECRET_KEY` of its own. In the client turn on the relays
-of your list, those of your messages (`dm_relays`), and up to ten more (`extra`), and direct messages.
+is a second gateway, with a database and a `GATEWAY_SECRET_KEY` of its own. The database has to be new, or yours. In the client turn on the relays
+of your list, those of your messages (`dm_relays`), and up to ten more (`extra`), and direct messages. (The
+managed API of the SDK in this repository turns on the relays of your list only; for messages an app needs
+`NostrPushClient` with `relays: { dm_relays: true }`.)
 
 **What to sign in with.** A remote signer (NIP-46) is the better way: your key stays where it is, you see what
 is asked for, and you can take the right back. **This version does not speak to one yet.** What there is:

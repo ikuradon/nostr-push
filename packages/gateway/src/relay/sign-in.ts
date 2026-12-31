@@ -129,6 +129,9 @@ const REFILL = 600;
 
 const TOO_OFTEN = "this relay asks for a sign-in more often than your signer is asked here";
 const NOT_TAKEN = "the relay did not take the sign-in";
+/** A challenge is a random word. Something longer is for the signer's owner to wonder about. */
+const LONGEST_CHALLENGE = 1024;
+const TOO_LONG = "what this relay wants signed is too long for a sign-in";
 
 /**
  * The user of a personal gateway at one relay (GUIDE §1.15). Their signer may be a phone that has to be
@@ -186,6 +189,10 @@ export class PersonSignIn implements SignIn {
       throw new SignInFailed("silent", this.message);
     }
     this.#there = false;
+    if (challenge.length > LONGEST_CHALLENGE) {
+      this.#failed(TOO_LONG);
+      throw new SignInFailed("invalid", TOO_LONG);
+    }
     this.#left = Math.max(0, this.#left - 1);
     this.#askedAt = this.#d.now();
     const question = askSigner(this.#signer, relay, challenge, this.#d.timeoutMs);

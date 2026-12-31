@@ -39,7 +39,7 @@ import { Asker } from "./relay/asker.ts";
 import { isBlocked } from "./relay/blocked.ts";
 import { Doors } from "./relay/doors.ts";
 import { neededLists } from "./relay/lists.ts";
-import { enabledGroups } from "./relay/sources.ts";
+import { enabledGroups, readsOutside } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
 import type { RelayWatcher } from "./relay/watcher.ts";
 import { Verifier } from "./verified.ts";
@@ -384,6 +384,8 @@ export class Gateway {
         ...(c.acceptBridges ? ["activation", "bridges"] : []),
         // Of no meaning where no proof is asked for.
         ...(c.acceptBridges || c.pushOrigins?.some((o) => o.proof) ? ["blinded_proof"] : []),
+        // The mode, not whether a signer is there: that is for its owner's eyes (diagnostics).
+        ...(c.owner !== undefined ? ["user_auth"] : []),
       ],
       ...(c.contact ? { contact: c.contact } : {}),
     };
@@ -486,8 +488,7 @@ export class Gateway {
     const gap = this.store.getGap(sub.id);
     const held = this.store.listRefs(sub.id).map((l) => l.kind);
     const missing = neededLists(sub).filter((kind) => !held.includes(kind));
-    const { nip65_read, dm_relays, fallback } = sub.relays;
-    const outside = this.config.watchExternal && (nip65_read || dm_relays || fallback);
+    const outside = readsOutside(sub, this.config);
     // The attached relays and those that call need no lists for readiness.
     const needs: Record<FilterGroup, number[]> = {
       public: outside ? [KIND.contacts, KIND.relayList] : [],

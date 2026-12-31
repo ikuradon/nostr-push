@@ -8,6 +8,7 @@ import {
   normalizeRelayUrl,
   type PushOrigin,
 } from "@nostr-push/protocol";
+import { ownerPubkey, personal } from "./personal.ts";
 import { type BlockedRelays, blockedRelays, isBlocked } from "./relay/blocked.ts";
 import { checkDialUrl, checkRelayUrl, RelayRefused } from "./relay/connection.ts";
 import { LIMIT_FIELDS, LIMIT_RANGES, type LimitField, type LimitValues } from "./relay/planner.ts";
@@ -115,6 +116,11 @@ export interface GatewayConfig {
    * more get `429 rate`. 0 means no bound, the default without `watchExternal`.
    */
   createsPerHour: { perClient: number; perPushOrigin: number };
+  /**
+   * `MODE=personal` with `OWNER`: the pubkey of the one person this gateway is for, as whom it may
+   * sign in at relays (GUIDE §1.15).
+   */
+  owner: string | undefined;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -533,13 +539,14 @@ export interface ConfigInput
 
 /** Builds a config from explicit values (tests, embedding). */
 export const makeConfig = (
-  c: ConfigInput & {
+  input: ConfigInput & {
     origin: string;
     secretKey: Uint8Array;
     vapid: GatewayConfig["vapid"];
     attachedRelays: string[];
   },
 ): GatewayConfig => {
+  const c = input.owner === undefined ? input : personal(input, input.owner);
   const origin = new URL(c.origin).origin;
   const vapidBytes = vapidKeyBytes(c.vapid.publicKey, "public");
   if (vapidBytes.length !== 65 || vapidBytes[0] !== 4) {
@@ -579,10 +586,11 @@ export const makeConfig = (
   const operatorContact = watchExternal ? contactOf(c.operatorContact || c.contact) : undefined;
   if (watchExternal && operatorContact === undefined) {
     throw new Error(
-      "WATCH_EXTERNAL=1 needs OPERATOR_CONTACT: whom the operator of a relay can write to",
+      `${c.owner === undefined ? "WATCH_EXTERNAL=1" : "MODE=personal"} needs OPERATOR_CONTACT: whom the operator of a relay can write to`,
     );
   }
-  if (watchExternal && !c.pushOrigins) {
+  // Only strangers would use a gateway that pushes anywhere.
+  if (watchExternal && !c.pushOrigins && c.owner === undefined) {
     throw new Error("WATCH_EXTERNAL=1 needs PUSH_ORIGINS (without it every origin is accepted)");
   }
   const blocked = blockedRelays(c.blockedRelays ?? []);
@@ -653,6 +661,10 @@ export const makeConfig = (
       throw new Error(`${name} must be a non-negative integer (0: no cap)`);
     }
   }
+  const pubkey = getPublicKey(c.secretKey);
+  if (c.owner === pubkey) {
+    throw new Error("OWNER is the gateway itself: GATEWAY_SECRET_KEY has to be a key of its own");
+  }
   return {
     origin,
     apiPath: c.apiPath ?? "/v1",
@@ -661,7 +673,7 @@ export const makeConfig = (
     name: c.name ?? "Nostr Push Gateway",
     ...(c.contact ? { contact: c.contact } : {}),
     secretKey: c.secretKey,
-    pubkey: getPublicKey(c.secretKey),
+    pubkey,
     vapid,
     attachedRelays,
     pushOrigins: c.pushOrigins,
@@ -694,6 +706,7 @@ export const makeConfig = (
     blockedRelays: blocked,
     guest,
     createsPerHour,
+    owner: c.owner,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -733,6 +746,20 @@ const dmNotifications = (
   return on;
 };
 
+/** `MODE` and `OWNER`: the person a personal gateway is for. */
+const ownerOf = (env: Record<string, string | undefined>): string | undefined => {
+  if (env.MODE && env.MODE !== "personal") {
+    throw new Error("MODE takes personal, or nothing");
+  }
+  if (!env.MODE) {
+    if (env.OWNER) {
+      throw new Error("OWNER needs MODE=personal");
+    }
+    return undefined;
+  }
+  return ownerPubkey(required(env, "OWNER"));
+};
+
 /** Whether anything can bring direct messages: an attached relay, one that calls, or outside ones. */
 export const offersDm = (c: Pick<GatewayConfig, "dm" | "externalDm">): boolean =>
   c.dm || c.externalDm;
@@ -744,16 +771,22 @@ export const loadConfig = (
   const pushOrigins = env.PUSH_ORIGINS ? (JSON.parse(env.PUSH_ORIGINS) as PushOrigin[]) : undefined;
   const contact = env.GATEWAY_CONTACT;
   const mayRead = parseMayRead(env.MAY_READ);
-  const acceptNip9a = flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, false);
-  const watchExternal = flag("WATCH_EXTERNAL", env.WATCH_EXTERNAL, false);
-  const externalDm = flag("EXTERNAL_DM", env.EXTERNAL_DM, false);
+  const owner = ownerOf(env);
+  // What a personal gateway leaves unset, the mode sets; what it sets may contradict the mode.
+  const acceptNip9a = flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, owner !== undefined);
+  const watchExternal = flag("WATCH_EXTERNAL", env.WATCH_EXTERNAL, owner !== undefined);
+  const externalDm = flag("EXTERNAL_DM", env.EXTERNAL_DM, owner !== undefined);
   // A gateway that relays call, or that reads others, needs none of its own.
   const attachedRelays = list(
-    acceptNip9a || watchExternal ? env.ATTACHED_RELAYS : required(env, "ATTACHED_RELAYS"),
+    acceptNip9a || watchExternal || owner !== undefined
+      ? env.ATTACHED_RELAYS
+      : required(env, "ATTACHED_RELAYS"),
   );
   const dm = dmNotifications(env.DM_NOTIFICATIONS, mayRead, attachedRelays.length > 0);
   if (dm === false && watchExternal && externalDm) {
-    throw new Error("EXTERNAL_DM=1 contradicts DM_NOTIFICATIONS=0");
+    throw new Error(
+      `${owner === undefined ? "EXTERNAL_DM=1" : "MODE=personal"} contradicts DM_NOTIFICATIONS=0`,
+    );
   }
   return makeConfig({
     origin: required(env, "GATEWAY_ORIGIN"),
@@ -773,15 +806,18 @@ export const loadConfig = (
     acceptBridges: flag("ACCEPT_BRIDGES", env.ACCEPT_BRIDGES, false),
     refusedHosts: list(env.REFUSED_HOSTS),
     maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
-    access: env.ACCESS === "closed" ? "closed" : "open",
+    ...(owner === undefined ? {} : { owner }),
+    ...(owner === undefined || env.ACCESS
+      ? { access: env.ACCESS === "closed" ? ("closed" as const) : ("open" as const) }
+      : {}),
     approvedPubkeys: new Set(list(env.APPROVED_PUBKEYS)),
     limits: {
-      max_subscriptions_per_pubkey: int(env.MAX_SUBSCRIPTIONS_PER_PUBKEY, 10),
+      ...given("max_subscriptions_per_pubkey", env.MAX_SUBSCRIPTIONS_PER_PUBKEY),
       max_expiry_seconds: int(env.MAX_EXPIRY_SECONDS, 30 * 86400),
       max_payload_bytes: int(env.MAX_PAYLOAD_BYTES, 2400),
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
       max_nip9a_relays: int(env.MAX_NIP9A_RELAYS, DEFAULT_LIMITS.max_nip9a_relays),
-      max_read_relays: int(env.MAX_READ_RELAYS, DEFAULT_LIMITS.max_read_relays),
+      ...given("max_read_relays", env.MAX_READ_RELAYS),
     },
     capacity: {
       ...given("maxSubscriptions", env.MAX_SUBSCRIPTIONS_TOTAL),

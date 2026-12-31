@@ -98,7 +98,8 @@ network (a VPN), nothing has to be open to the world at all; then only relays th
 **Updating.** `git pull`, then `docker compose up -d --build`; for the proxy `docker compose pull proxy` before that. It
 takes a few seconds. What relays got in between is read after the start, and your phone does not have to do
 anything. Your signer is asked once for each relay that wants a sign-in. A new version may change the database
-so that an older one cannot read it any more: make a backup first if you want to be able to go back.
+so that an older one cannot read it any more: make a backup first if you want to be able to go back. What is new
+rings only once you have turned it on in your app.
 
 **Backup.** The volume holds the registrations, the pairing and the gateway's keys. Copy it as a whole, with the
 gateway stopped:

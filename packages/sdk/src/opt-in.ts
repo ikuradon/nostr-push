@@ -37,7 +37,7 @@ export const optInOffered = ({
  * subscription's own token, so without the signer. Send it again after every create.
  *
  * Before the user turns `post` on, tell them that the operator of the gateway learns whom they want
- * to hear of. A gateway that does not offer it is not asked (`400 preference`, as it would answer
+ * to hear of, and relays that somebody at this gateway does. A gateway that does not offer it is not asked (`400 preference`, as it would answer
  * while `post` is off): one that does not know the path says `404`, which reads as if the
  * subscription were gone.
  */

@@ -404,9 +404,11 @@ export const ring = (account: string, pubkey: string, on: boolean) => {
   before you offer the switch.
   `zapFrom: "follows"` keeps out zaps of people the user does not follow.
 - **`quote`** has the sender filter of `mention`. Whoever has it off gets quotes as mentions, as before.
-- **`post`: say what it tells.** Whoever runs the push server learns whom the user wants to hear of,
-  which stands in no public list. Say that before the user turns it on, and never fill the list with the
-  people they follow. `authors.replies` and `authors.reposts` add the people's answers and reposts.
+- **`post`: say first what it tells.** Before the user turns it on: "This server can see whom you want to
+  hear of. Relays can see that somebody at this server does." At a server of the user's own (`user_auth`
+  in `state.gateway.features`) that somebody is the user, so say "that you do". A follow list is public, this
+  one is not: never fill it with the people they follow. `authors.replies` and `authors.reposts` add
+  the people's answers and reposts.
 - **How many people**: `limits.max_authors` of the server's metadata (50 at the reference gateway). One
   more is `refused` with `gateway.code` `too_many`, and the list stays as it was; take the name back in
   what you keep.

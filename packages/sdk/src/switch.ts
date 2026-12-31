@@ -154,8 +154,13 @@ const narrow = (account: SwitchAccount, meta: GatewayMetadata): SwitchAccount =>
       )
     : undefined;
   const narrowed: PreferencesInput = { ...prefs };
+  const isOffered = (c: string) => categoriesOf(meta).includes(c);
   if (prefs.categories) {
-    narrowed.categories = prefs.categories.filter((c) => categoriesOf(meta).includes(c));
+    narrowed.categories = prefs.categories.filter(isOffered);
+  }
+  if (typeof prefs.from === "object") {
+    // The gateway refuses a sender filter for a category it does not have like the category itself.
+    narrowed.from = Object.fromEntries(Object.entries(prefs.from).filter(([c]) => isOffered(c)));
   }
   if (mutes) {
     narrowed.mutes = mutes;

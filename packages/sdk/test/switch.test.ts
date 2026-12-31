@@ -86,11 +86,20 @@ describe("switchGateway", () => {
       const { newGw, fetchFn, store } = await setup();
       newGw.meta.preferences = {
         ...newGw.meta.preferences,
+        from: ["all", "follows"],
         ...(offered ? { opt_in_categories: offered } : {}),
       };
       const result = await switchGateway({
         gateway: newGw.origin,
-        accounts: [{ signer: alice, preferences: { categories: ["reply", "zap"] } }],
+        accounts: [
+          {
+            signer: alice,
+            preferences: {
+              categories: ["reply", "zap"],
+              from: { reply: "follows", zap: "follows" },
+            },
+          },
+        ],
         store,
         fetch: fetchFn,
         confirm: async () => true,
@@ -104,8 +113,13 @@ describe("switchGateway", () => {
       expect(result.losses).toEqual(
         offered ? [] : [{ pubkey: TEST_PUBKEYS.alice, type: "category", value: "zap" }],
       );
-      expect(result.created[0]?.result.settings.preferences.categories).toEqual(
-        offered ? ["reply", "zap"] : ["reply"],
+      // Refused here, the account would be at neither gateway: the endpoint is given up by then.
+      expect(result.failed).toEqual([]);
+      const { categories, from } = result.created[0]?.result.settings.preferences ?? {};
+      expect({ categories, from }).toEqual(
+        offered
+          ? { categories: ["reply", "zap"], from: { reply: "follows", zap: "follows" } }
+          : { categories: ["reply"], from: { reply: "follows" } },
       );
     }
   });

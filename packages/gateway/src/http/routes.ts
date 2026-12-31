@@ -1,9 +1,11 @@
 /** The NIP-WP operation table, well-known metadata, NIP-9A callbacks, health and metrics. */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
+  type AuthorsBody,
   activateSchema,
   activationPayload,
   answerChallenge,
+  authorsSchema,
   type BridgeProof,
   base64urlDecode,
   base64urlEncode,
@@ -57,6 +59,7 @@ import { CALLBACK_RATE, type Inbox, MAX_CALLBACK_BODY } from "../inbox.ts";
 import { endpointHost, type Logger } from "../log.ts";
 import { foldWords, MAX_MUTED_WORD } from "../mutes.ts";
 import { checkUrl, EndpointRefused } from "../net.ts";
+import { categoriesOf } from "../opt-in.ts";
 import { type PrivateMuteCache, readPrivateMutes } from "../private-mutes.ts";
 import { ApiError, badRequest, notFound, tooLarge } from "./errors.ts";
 import { operatorPage } from "./page.ts";
@@ -91,6 +94,8 @@ export interface ApiContext {
   onRefreshed(sub: SubscriptionRow): void;
   /** Newer lists of a subscription were stored: they may name other relays. */
   onLists(id: string): void;
+  /** A subscription named other people for `post`. */
+  onAuthors(id: string): void;
   /** The user tapped "Send a test notification": they are there, and so may their signer be. */
   onTest(sub: SubscriptionRow): void;
   /** Queue a control push (activation or test). */
@@ -102,6 +107,8 @@ export interface ApiContext {
 
 const NIP98_REMEMBER_SECONDS = 600;
 const TEST_INTERVAL_SECONDS = 60;
+/** Lists of authors that one subscription can set in a minute: somebody taps through some profiles. */
+const AUTHORS_PER_MINUTE = 10;
 
 const hashToken = (token: string): string => createHash("sha256").update(token).digest("hex");
 
@@ -370,6 +377,10 @@ export const buildRouter = (ctx: ApiContext): Router => {
   const noLongerOffered = (sub: SubscriptionRow): SourceName[] =>
     unsupportedOf(sub.relays).filter((s) => s !== "attached");
 
+  /** Whether it has `post` on, here and now: only then is anybody named. */
+  const hearsPosts = (sub: SubscriptionRow): boolean =>
+    categoriesOf(sub.preferences, config).includes("post");
+
   const settingsOf = (sub: SubscriptionRow, unsupported: SourceName[] = []): Settings => ({
     id: sub.id,
     label: sub.label,
@@ -384,6 +395,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
     callbacks: callbacks.addresses(sub),
     unsupported: [...new Set([...unsupported, ...noLongerOffered(sub)])],
     has_private_mutes: sub.private_mutes !== null,
+    ...(hearsPosts(sub)
+      ? { author_count: Object.keys(store.getAuthors(sub.id)?.names ?? {}).length }
+      : {}),
     lists: store.listRefs(sub.id),
   });
 
@@ -638,8 +652,15 @@ export const buildRouter = (ctx: ApiContext): Router => {
     if (body.private_mutes === null || privateMutes !== undefined) {
       fields.private_mutes = privateMutes ?? null;
     }
+    // Nobody keeps whom somebody wanted to hear of.
+    const forget =
+      fields.preferences?.categories.includes("post") === false &&
+      store.getAuthors(sub.id) !== undefined;
     store.tx(() => {
       store.updateSubscription(sub.id, fields);
+      if (forget) {
+        store.deleteAuthors(sub.id);
+      }
       if (fields.relays) {
         callbacks.assign(
           sub.id,
@@ -650,6 +671,9 @@ export const buildRouter = (ctx: ApiContext): Router => {
         store.putList(sub.id, l);
       }
     });
+    if (forget) {
+      store.emptyLog();
+    }
     const updated = store.getSubscription(sub.id) as SubscriptionRow;
     if (body.private_mutes === null) {
       ctx.privateMutes?.forget(sub.id);
@@ -814,6 +838,49 @@ export const buildRouter = (ctx: ApiContext): Router => {
       throw new ApiError(400, "too_many", "too many ids");
     }
     store.addSuppressed(sub.id, body.ids, ctx.now(), config.limits.max_suppress_ids);
+    return ok(undefined, 204);
+  });
+
+  const maySetAuthors = rateLimiter(AUTHORS_PER_MINUTE);
+
+  // Nothing of the body is logged or repeated in an answer (GUIDE §1.16).
+  r.add("PUT", `${api}/subscriptions/:id/authors`, (req) => {
+    const sub = bearer(req);
+    const {
+      authors,
+      replies = false,
+      reposts = false,
+    } = parse<AuthorsBody>(authorsSchema, req.body);
+    if (!hearsPosts(sub)) {
+      throw new ApiError(400, "preference", "the category post is not on");
+    }
+    const named = [...new Set(authors)];
+    if (named.length > config.limits.max_authors) {
+      throw new ApiError(400, "too_many", "too many authors");
+    }
+    if (!maySetAuthors(sub.id)) {
+      throw new ApiError(
+        429,
+        "rate",
+        "too many changes of the authors",
+        {},
+        60 / AUTHORS_PER_MINUTE,
+      );
+    }
+    store.tx(() => {
+      const max = config.maxAuthorsTotal;
+      const before = max > 0 ? store.countAuthors() : 0;
+      store.setAuthors(sub.id, { authors: named, replies, reposts }, ctx.now());
+      const count = max > 0 ? store.countAuthors() : 0;
+      // Over a cap that was lowered a list can still get shorter.
+      if (count > max && count > before) {
+        ctx.logger.warn("author capacity reached", { count: before });
+        throw new ApiError(503, "capacity", "gateway author capacity reached", {}, 3600);
+      }
+    });
+    // Whom somebody took off their list is nobody's business any more.
+    store.emptyLog();
+    ctx.onAuthors(sub.id);
     return ok(undefined, 204);
   });
 

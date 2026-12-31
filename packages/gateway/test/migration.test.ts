@@ -278,6 +278,32 @@ describe("schema migrations", () => {
     store.close();
   });
 
+  it("schema 8 files get the table for the people named for `post`", () => {
+    const v8 = new Store(path);
+    v8.db.exec(`
+      INSERT INTO subscriptions (id, pubkey, endpoint, p256dh, auth, vapid_key, status, generation,
+        created_at, expires_at, preferences, relays, token_hash)
+        VALUES ('s1', 'pk', 'https://push.example.net/x', 'p', 'a', 'v', 'active', 4, 1, 2,
+          '{"categories":["reply"]}', '{"attached":true,"nip9a":[]}', 'h');
+      DROP TABLE authors;
+      PRAGMA user_version = 8`);
+    v8.close();
+
+    const store = new Store(path);
+    expect(store.getSubscription("s1")).toMatchObject({
+      generation: 4,
+      preferences: { categories: ["reply"] },
+    });
+    expect(store.getAuthors("s1")).toBeUndefined();
+    store.setAuthors("s1", { authors: ["a", "b"], replies: false, reposts: true }, 10);
+    // Sent again with one more, everybody keeps their time.
+    store.setAuthors("s1", { authors: ["b", "c"], replies: true, reposts: true }, 20);
+    expect(store.getAuthors("s1")).toEqual({ names: { b: 10, c: 20 }, replies: 20, reposts: 10 });
+    store.deleteSubscription("s1");
+    expect(store.countAuthors()).toBe(0);
+    store.close();
+  });
+
   it("fills push_host for subscriptions written before it existed", () => {
     const old = new DatabaseSync(path);
     old.exec(PREVIOUS_SCHEMA);

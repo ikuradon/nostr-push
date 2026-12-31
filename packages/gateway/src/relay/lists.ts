@@ -10,9 +10,8 @@
  * leaves a list as old as it was.
  */
 import { KIND, type NostrEvent } from "@nostr-push/protocol";
-import type { GatewayConfig } from "../config.ts";
 import type { SubscriptionRow } from "../db.ts";
-import { categoriesOf } from "../opt-in.ts";
+import { categoriesOf, type Switches } from "../opt-in.ts";
 import { type EffectiveLimits, type PackedWire, pack } from "./planner.ts";
 
 /**
@@ -22,7 +21,7 @@ import { type EffectiveLimits, type PackedWire, pack } from "./planner.ts";
  */
 export const neededLists = (
   sub: Pick<SubscriptionRow, "preferences" | "relays">,
-  config: Pick<GatewayConfig, "zaps">,
+  config: Switches,
 ): number[] => {
   const { from, public_mute_list } = sub.preferences;
   const categories = categoriesOf(sub.preferences, config);

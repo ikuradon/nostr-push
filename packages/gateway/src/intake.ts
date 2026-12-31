@@ -2,13 +2,16 @@
  * Evaluates one event for one subscription and commits the result durably
  * (GUIDE §1.3, §1.4, §1.6, §1.8): classification, read authorisation, preferences, mutes,
  * freshness, for a zap its receipt, then seen id + queued push (+ live checkpoint) in one transaction.
+ *
+ * The same post can come because it names the user and because the user named its author (`post`,
+ * GUIDE §1.16), in any order. Both are decided at once, whichever question brought it: once its id is
+ * seen, nobody asks again.
  */
 import {
   type Category,
   classifyEvent,
   type EventPayload,
   expirationOf,
-  type FilterGroup,
   firstTag,
   fromFor,
   groupOfCategory,
@@ -16,6 +19,7 @@ import {
   KIND,
   type NostrEvent,
   PUBLIC_KINDS,
+  postType,
   previewText,
   tagValues,
 } from "@nostr-push/protocol";
@@ -27,6 +31,7 @@ import { mutesPost, oncePerEvent } from "./mutes.ts";
 import { categoriesOf } from "./opt-in.ts";
 import type { PrivateMuteCache } from "./private-mutes.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
+import type { Group } from "./relay/sources.ts";
 import { readZap, type Zap } from "./zap-receipt.ts";
 
 const TWO_DAYS = 2 * 86400;
@@ -35,12 +40,18 @@ const SLICE = 10;
 
 const previewOf = oncePerEvent(previewText);
 
+/** An article is a new event each time it is corrected, and says when it first appeared (NIP-23). */
+const postedAt = (event: NostrEvent): number => {
+  const said = event.kind === KIND.longForm ? firstTag(event, "published_at")?.[1] : undefined;
+  return said && /^\d+$/.test(said) ? Math.min(event.created_at, Number(said)) : event.created_at;
+};
+
 export type Phase = "baseline" | "catchup" | "live";
 
 export interface IntakeContext {
   sub: SubscriptionRow;
   relay: string;
-  group: FilterGroup;
+  group: Group;
   /**
    * Which REQ brought it: an anonymous one, one signed in as the gateway (`priv`) or as the user
    * themselves (`user`). Or the relay called with it (NIP-9A).
@@ -110,6 +121,7 @@ export const deliveryClass = (
     case "quote":
       return { ttl: 86400, urgency: "high" };
     case "zap":
+    case "post":
       return { ttl: 86400, urgency: "normal" };
     default:
       return { ttl: 3600, urgency: "low" };
@@ -168,15 +180,35 @@ export class Intake {
     return this.#turns;
   }
 
-  #commitSeen(ctx: IntakeContext, eventId: string): void {
+  /** `eventId`: missing where another question may still bring the event as something else. */
+  #commitSeen(ctx: IntakeContext, eventId: string | undefined): void {
     const { store } = this.#d;
     store.tx(() => {
-      store.markSeen(ctx.sub.id, eventId, ctx.receivedAt);
-      const role = advances(ctx);
-      if (role) {
-        store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, role, ctx.receivedAt);
+      if (eventId !== undefined) {
+        store.markSeen(ctx.sub.id, eventId, ctx.receivedAt);
       }
+      this.#advance(ctx);
     });
+  }
+
+  #advance(ctx: IntakeContext): void {
+    const role = advances(ctx);
+    if (role) {
+      this.#d.store.advanceCheckpoint(ctx.sub.id, ctx.relay, ctx.group, role, ctx.receivedAt);
+    }
+  }
+
+  /** Whether the user named its author, for a post like this and before it was posted. */
+  #isNamed({ id, pubkey }: SubscriptionRow, event: NostrEvent): boolean {
+    const type = event.pubkey === pubkey ? undefined : postType(event);
+    const list = type && this.#d.store.getAuthors(id);
+    const since = list?.names[event.pubkey];
+    if (list === undefined || since === undefined) {
+      return false;
+    }
+    const { replies, reposts } = list;
+    const from = type === "answer" ? replies : type === "repost" ? reposts : since;
+    return from !== null && postedAt(event) >= Math.max(from, since);
   }
 
   async #process(ctx: IntakeContext, event: NostrEvent): Promise<Outcome> {
@@ -188,15 +220,24 @@ export class Intake {
       return "duplicate";
     }
     const categories = categoriesOf(sub.preferences, config);
-    const category = classifyEvent(event, sub.pubkey, categories);
-    if (!category || groupOfCategory(category) !== ctx.group) {
-      this.#commitSeen(ctx, event.id);
-      return "not-candidate";
+    // What it is to the user themselves, and whether it is a post of somebody they named.
+    const own = classifyEvent(event, sub.pubkey, categories);
+    const forThem =
+      own !== undefined && groupOfCategory(own) === (ctx.group === "post" ? "public" : ctx.group);
+    const isNamed = ctx.group !== "dm" && categories.includes("post") && this.#isNamed(sub, event);
+    // Only what everybody was given: the question for these posts is asked without a sign-in, and it
+    // still brings what is passed over here.
+    const asPost = isNamed && ctx.conn === "anon" && ctx.phase !== "baseline";
+    const drop = <T extends Outcome>(outcome: T): T => {
+      this.#commitSeen(ctx, isNamed && !asPost ? undefined : event.id);
+      return outcome;
+    };
+    if (!forThem && !asPost) {
+      return drop("not-candidate");
     }
     if (ctx.phase === "baseline") {
       // Everything before EOSE of the first REQ is marked seen without notifying.
-      this.#commitSeen(ctx, event.id);
-      return "baseline";
+      return drop("baseline");
     }
 
     // Read authorisation (GUIDE §1.6, §2.1). Unknown means omit / deny.
@@ -234,37 +275,39 @@ export class Intake {
       }
     }
     if (!recipientMay) {
-      this.#commitSeen(ctx, event.id);
-      return "denied";
+      return drop("denied");
     }
 
+    let category: Category = forThem ? own : "post";
     if (!categories.includes(category)) {
-      this.#commitSeen(ctx, event.id);
-      return "filtered";
+      if (!asPost) {
+        return drop("filtered");
+      }
+      category = "post";
     }
     const zap = category === "zap" ? readZap(event) : undefined;
     if (category === "zap" && zap?.to !== sub.pubkey) {
-      this.#commitSeen(ctx, event.id);
-      return "zap-invalid";
+      return drop("zap-invalid");
     }
     if (zap?.request.pubkey === sub.pubkey) {
       // The user's own, as other events of theirs.
-      this.#commitSeen(ctx, event.id);
-      return "not-candidate";
+      return drop("not-candidate");
     }
     // Who sent it and what they say: a receipt is signed by a server, and the zap is in it.
     const said = zap?.request ?? event;
-    const filtered = this.#filter(sub, category, event.id, said);
+    let filtered = this.#filter(sub, category, event.id, said);
+    if (filtered === "filtered" && asPost) {
+      category = "post";
+      filtered = this.#filter(sub, category, event.id, said);
+    }
     if (filtered) {
-      this.#commitSeen(ctx, event.id);
-      return filtered;
+      return drop(filtered);
     }
 
     // Before freshness: an expired event that comes late leaves no `gap`, nothing was missed.
     const expiration = expirationOf(event) ?? Number.POSITIVE_INFINITY;
     if (expiration <= ctx.receivedAt) {
-      this.#commitSeen(ctx, event.id);
-      return "event-expired";
+      return drop("event-expired");
     }
 
     // Freshness (GUIDE §1.4 rule 5).
@@ -278,14 +321,11 @@ export class Intake {
     if (stale || event.created_at > ctx.receivedAt + M) {
       store.tx(() => {
         store.markSeen(sub.id, event.id, ctx.receivedAt);
-        if (ctx.phase === "catchup" && !before) {
-          // Drops after a disconnection are reported as a gap.
+        if (ctx.phase === "catchup" && !before && category !== "post") {
+          // Drops after a disconnection are reported as a gap. Nobody is owed the posts of others.
           store.setGap(sub.id, Math.min(event.created_at, T - M), ctx.receivedAt);
         }
-        const role = advances(ctx);
-        if (role) {
-          store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, ctx.receivedAt);
-        }
+        this.#advance(ctx);
       });
       return "stale";
     }
@@ -366,8 +406,8 @@ export class Intake {
       return event.kind === KIND.dm && this.#muted(sub, category, event) ? "muted" : undefined;
     }
     // `all` or `follows`: anything else (`followers`, and a legacy `none` that predates the
-    // database upgrade) lets nothing through.
-    const from = fromFor(prefs, category);
+    // database upgrade) lets nothing through. For `post` the list of authors is the filter.
+    const from = category === "post" ? "all" : fromFor(prefs, category);
     if (from === "follows") {
       const contacts = store.getList(sub.id, KIND.contacts);
       if (!contacts || !tagValues(contacts, "p").includes(event.pubkey)) {
@@ -431,10 +471,7 @@ export class Intake {
         return "expired";
       }
       store.markSeen(sub.id, eventId, now);
-      const role = advances(ctx);
-      if (role) {
-        store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, now);
-      }
+      this.#advance(ctx);
       if (zap) {
         // Beside the ids, and as long as these: a server may publish a receipt again, with another id.
         const payment = `zap:${zap.paymentHash}`;

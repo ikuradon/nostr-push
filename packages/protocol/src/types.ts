@@ -48,6 +48,8 @@ export interface GatewayLimits {
   max_nip9a_relays?: number;
   /** Relays read of each of a user's relay lists; advertised with `watches_external`. */
   max_read_relays?: number;
+  /** People one subscription can name for `post`; advertised with that category. */
+  max_authors?: number;
 }
 
 export interface AdvertisedPreferences {
@@ -174,6 +176,14 @@ export interface SuppressBody {
   ids: string[];
 }
 
+/** `PUT /subscriptions/<id>/authors` body: whose new posts the category `post` is about. */
+export interface AuthorsBody {
+  authors: string[];
+  /** Their answers too. */
+  replies?: boolean;
+  reposts?: boolean;
+}
+
 export interface StoredListRef {
   kind: number;
   id: string;
@@ -195,6 +205,8 @@ export interface Settings {
   callbacks: Record<string, string>;
   unsupported: SourceName[];
   has_private_mutes: boolean;
+  /** How many people it names for `post`, never who. Missing while that category is off. */
+  author_count?: number;
   lists: StoredListRef[];
 }
 
@@ -229,12 +241,13 @@ export interface TokenResponse {
 export interface DiagnosticsRelay {
   url: string;
   sources: SourceName[];
-  state: Partial<Record<FilterGroup | "callback", RelayState | string>>;
+  state: Partial<Record<FilterGroup | "post" | "callback", RelayState | string>>;
   message: string | null;
 }
 
 export interface Diagnostics {
-  readiness: Record<FilterGroup, Readiness>;
+  /** `post` only while that category is on. */
+  readiness: Record<FilterGroup, Readiness> & { post?: Readiness };
   missing_lists: number[];
   gap: { from: number; until: number } | null;
   relays: DiagnosticsRelay[];

@@ -7,6 +7,7 @@ import { generateVapidKeys } from "@nostr-push/protocol/webpush";
 import { describe, expect, it } from "vitest";
 import { loadConfig, makeConfig } from "../src/config.ts";
 import { Gateway } from "../src/gateway.ts";
+import { optInCategories } from "../src/opt-in.ts";
 
 const vapid = await generateVapidKeys();
 const base = {
@@ -28,6 +29,14 @@ describe("bridges nobody listed", () => {
   it("ZAPS has to be turned on where strangers name the servers", () => {
     expect(make({})().zaps).toBe(false);
     expect(make({ zaps: true })().zaps).toBe(true);
+  });
+
+  it("POSTS has to be turned on too, and is offered only where a relay is read", () => {
+    const offered = (over: Parameters<typeof make>[0]) => optInCategories(make(over)());
+    expect(make({})()).toMatchObject({ posts: false, maxAuthorsTotal: 5000 });
+    expect(offered({ posts: true })).toEqual(["quote", "post"]);
+    expect(offered({ posts: true, attachedRelays: [], acceptNip9a: true })).toEqual(["quote"]);
+    expect(make({ maxAuthorsTotal: -1 })).toThrow("MAX_AUTHORS_TOTAL");
   });
 
   it("REFUSED_HOSTS takes names, not addresses of the web", () => {

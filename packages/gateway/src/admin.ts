@@ -1,8 +1,8 @@
 /**
  * Operator CLI on the gateway database (no HTTP surface): list, count and delete
- * subscriptions, and purge stored private mutes. Safe while the gateway runs (SQLite WAL, busy
+ * subscriptions, and purge stored private mutes and lists of authors. Safe while the gateway runs (SQLite WAL, busy
  * timeout): the gateway takes a deleted subscription off the relays at its next maintenance run
- * (every 60 s). Output never carries endpoints, keys, tokens or private mutes.
+ * (every 60 s). Output never carries endpoints, keys, tokens, private mutes or authors.
  */
 import { existsSync } from "node:fs";
 import { endpointOrigin } from "@nostr-push/protocol";
@@ -15,6 +15,7 @@ export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
   delete <id>...              delete subscriptions by id
   delete --pubkey <hex>       delete every subscription of a pubkey
   clear-private-mutes         delete every stored private-mutes payload (prints the count)
+  clear-authors               delete whom subscriptions named for posts (prints how many had a list)
 For a gateway with MODE=personal, with its settings in the environment:
   status                      its signer, its devices and its relays
   setup-code                  a new code for its setup page
@@ -25,13 +26,20 @@ The database is --db, else DB_PATH, else ./nostr-push.sqlite (as the gateway).
 A deleted subscription is gone for good, but a client may register again (the SDK re-creates a
 missing subscription on a repair in the foreground). Use ACCESS=closed to keep someone out.
 Cleared private mutes are sent again by SDK clients that saw the feature off or the gateway key
-change; others only after a signed read of their settings.`;
+change; others only after a signed read of their settings. Clear authors after a restart with POSTS=0: a
+gateway that offers posts asks its relays for the same people until its next start.`;
 
 export interface AdminIo {
   out: (line: string) => void;
   err: (line: string) => void;
   env: Record<string, string | undefined>;
 }
+
+/** What the operator can delete of all subscriptions at once. */
+const CLEARS: Record<string, (store: Store) => number> = {
+  "clear-private-mutes": (store) => store.clearPrivateMutes(),
+  "clear-authors": (store) => store.clearAuthors(),
+};
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -72,7 +80,7 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
   };
   if (
     command === undefined ||
-    !["stats", "list", "delete", "clear-private-mutes"].includes(command)
+    !["stats", "list", "delete", ...Object.keys(CLEARS)].includes(command)
   ) {
     io.err(ADMIN_USAGE);
     return 2;
@@ -83,8 +91,7 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
     return 2;
   }
   if (
-    ((command === "stats" || command === "clear-private-mutes") &&
-      (pubkey !== undefined || rest.length > 0)) ||
+    ((command === "stats" || command in CLEARS) && (pubkey !== undefined || rest.length > 0)) ||
     (command === "list" && rest.length > 0) ||
     (command === "delete" && (pubkey === undefined) === (rest.length === 0))
   ) {
@@ -108,8 +115,8 @@ export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
       io.out(JSON.stringify({ ...store.totals(), by_status: store.countByStatus() }));
       return 0;
     }
-    if (command === "clear-private-mutes") {
-      const cleared = store.clearPrivateMutes();
+    if (CLEARS[command]) {
+      const cleared = CLEARS[command](store);
       store.emptyLog();
       io.out(JSON.stringify({ cleared }));
       return 0;

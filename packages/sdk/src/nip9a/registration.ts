@@ -1,7 +1,6 @@
 /** One relay's registration (`kind:30390`): what it says, what it covers, what may be shown of it. */
 import {
   CATEGORY_KINDS,
-  type Category,
   type EventTemplate,
   FILTER_GROUPS,
   type FilterGroup,
@@ -18,7 +17,7 @@ export type Wanted = Partial<Record<FilterGroup, number[]>>;
 
 export const wantedOf = (p: { categories: readonly PublicCategory[]; dm: boolean }): Wanted => {
   const kinds = new Map<FilterGroup, Set<number>>();
-  for (const c of [...p.categories, ...(p.dm ? ["dm" as const] : [])] as Category[]) {
+  for (const c of [...p.categories, ...(p.dm ? (["dm"] as const) : [])]) {
     const group = groupOfCategory(c);
     kinds.set(group, new Set([...(kinds.get(group) ?? []), ...CATEGORY_KINDS[c]]));
   }

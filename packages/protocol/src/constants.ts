@@ -31,8 +31,8 @@ export const KIND = {
 export const ZAP_REQUEST = 9734;
 
 export const CATEGORIES = ["dm", "reply", "mention", "repost", "reaction", "zap"] as const;
-/** `quote` stands apart from the list: a gateway tells it only to whom asks for it by name. */
-export type Category = (typeof CATEGORIES)[number] | "quote";
+/** `quote` and `post` stand apart from the list: a gateway tells them only to whom asks for them by name. */
+export type Category = (typeof CATEGORIES)[number] | "quote" | "post";
 
 /**
  * Categories a gateway offers in `opt_in_categories` alone, so that only who names one gets it. In
@@ -72,8 +72,11 @@ export type SourceName = (typeof SOURCES)[number];
 export const FILTER_GROUPS = ["public", "dm"] as const;
 export type FilterGroup = (typeof FILTER_GROUPS)[number];
 
-/** Kinds per category (NIP-WP "Preferences"). */
-export const CATEGORY_KINDS: Record<Category, readonly number[]> = {
+/**
+ * Kinds per category (NIP-WP "Preferences"). None for `post`: these are what a question about the user
+ * asks for (`#p`), a `kind:30390` too, and a `post` does not name them (`posts.ts`).
+ */
+export const CATEGORY_KINDS: Record<Exclude<Category, "post">, readonly number[]> = {
   dm: [KIND.sealedGiftWrap, KIND.dm],
   reply: [KIND.note, KIND.comment],
   mention: [KIND.note, KIND.comment, KIND.longForm],

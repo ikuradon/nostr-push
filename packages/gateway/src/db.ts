@@ -104,6 +104,15 @@ export interface CallbackBodyRow {
   received_at: number;
 }
 
+/** Whom a registration named for `post`, and since when: nothing older rings (GUIDE §1.16). */
+export interface AuthorList {
+  /** Pubkey to the time it came onto the list. */
+  names: Record<string, number>;
+  /** Since when their answers and reposts count too; `null`: not. */
+  replies: number | null;
+  reposts: number | null;
+}
+
 /** The remote signer of a person (NIP-46): what a personal gateway needs to ask it again after a start. */
 export interface PairingRow {
   /** As whom it signs. */
@@ -142,7 +151,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "anon-b" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 /** How long a statement waits for a lock that another connection holds. */
 const BUSY_MS = 5000;
@@ -240,6 +249,9 @@ CREATE TABLE IF NOT EXISTS sign_in_refusals (
 CREATE TABLE IF NOT EXISTS setup_access (
   hash TEXT PRIMARY KEY, kind TEXT NOT NULL, expires_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS authors (
+  sub_id TEXT PRIMARY KEY, names TEXT NOT NULL, replies INTEGER, reposts INTEGER
+);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -325,6 +337,7 @@ export class Store {
    * 6 → 7: subscriptions gain `proven`. Which of the older ones came with a proof nobody noted;
    * their bridges stand in `PUSH_ORIGINS`, and the sender asks there as well.
    * 7 → 8: the tables for remote signers and the setup page, which `SCHEMA` has made by then.
+   * 8 → 9: the table of the people named for `post`, made by then too.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -589,6 +602,7 @@ export class Store {
         "storm",
         "callbacks",
         "callback_bodies",
+        "authors",
       ]) {
         this.db.prepare(`DELETE FROM ${t} WHERE sub_id = ?`).run(id);
       }
@@ -768,6 +782,71 @@ export class Store {
     return this.db
       .prepare("SELECT kind, id, created_at FROM lists WHERE sub_id = ? ORDER BY kind")
       .all(subId) as { kind: number; id: string; created_at: number }[];
+  }
+
+  // --- authors -------------------------------------------------------------------------
+
+  /** Whom a registration named for `post`. */
+  getAuthors(subId: string): AuthorList | undefined {
+    const r = this.db
+      .prepare("SELECT names, replies, reposts FROM authors WHERE sub_id = ?")
+      .get(subId) as (Omit<AuthorList, "names"> & { names: string }) | undefined;
+    return r && { ...r, names: JSON.parse(r.names) as AuthorList["names"] };
+  }
+
+  /**
+   * In place of the list before. Who was on it keeps their time, and so does what is asked for of
+   * them: a client sends its list again now and then.
+   */
+  setAuthors(
+    subId: string,
+    list: { authors: readonly string[]; replies: boolean; reposts: boolean },
+    now: number,
+  ): void {
+    const before = this.getAuthors(subId);
+    const since = (on: boolean, was: number | null | undefined) => (on ? (was ?? now) : null);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO authors (sub_id, names, replies, reposts)
+         SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM subscriptions WHERE id = ?)`,
+      )
+      .run(
+        subId,
+        JSON.stringify(
+          Object.fromEntries(list.authors.map((pk) => [pk, before?.names[pk] ?? now])),
+        ),
+        since(list.replies, before?.replies),
+        since(list.reposts, before?.reposts),
+        subId,
+      );
+  }
+
+  /** The list goes with its category, and with it how far relays were read for it. */
+  deleteAuthors(subId: string): void {
+    this.db.prepare("DELETE FROM authors WHERE sub_id = ?").run(subId);
+    this.db.prepare("DELETE FROM checkpoints WHERE sub_id = ? AND grp = 'post'").run(subId);
+  }
+
+  clearAuthors(): number {
+    return Number(this.db.prepare("DELETE FROM authors").run().changes);
+  }
+
+  /** People named by all registrations together, each once. */
+  countAuthors(): number {
+    const r = this.db
+      .prepare("SELECT COUNT(DISTINCT n.key) AS n FROM authors, json_each(authors.names) AS n")
+      .get() as { n: number };
+    return r.n;
+  }
+
+  /**
+   * Nobody is read at this relay for `post` any more, or at none. Read again one day, it begins anew:
+   * what others posted in the weeks between is no news.
+   */
+  forgetPosts(relay?: string): void {
+    this.db
+      .prepare("DELETE FROM checkpoints WHERE grp = 'post' AND relay = COALESCE(?, relay)")
+      .run(relay ?? null);
   }
 
   // --- suppress ------------------------------------------------------------------------

@@ -14,7 +14,7 @@ const linked = (contact: string): string =>
     : escaped(contact);
 
 export const operatorPage = (config: GatewayConfig): string => {
-  const { name, userAgent = "", operatorContact = "", guest, owner, zaps } = config;
+  const { name, userAgent = "", operatorContact = "", guest, owner, zaps, posts } = config;
   const contact = linked(operatorContact);
   // Whose it is stands nowhere here: the relays they sign in at know, and nobody else has to.
   const personal = owner !== undefined;
@@ -30,7 +30,9 @@ export const operatorPage = (config: GatewayConfig): string => {
       ? "one person, who runs it or had it set up, and rings their phone or browser when something comes for them"
       : `people who
 asked for that in their app, and rings their phone or browser when somebody replies to them, mentions,
-reposts or reacts to them${zaps ? ", or sends them a zap" : ""}`
+reposts or reacts to them${zaps ? ", or sends them a zap" : ""}${
+          posts ? ", or when somebody they chose writes something new" : ""
+        }`
   }.</p>
 <h2>If you run a relay and found this in your log</h2>
 <p>${
@@ -44,16 +46,20 @@ server watches.`
 ${
   personal
     ? `<li>It keeps one or two connections to your relay, and asks only for new posts and messages that name this
-person (<code>#p</code>), and once a day for their own public lists.</li>
+person (<code>#p</code>)${
+        posts ? ", for new posts of a few people whom they chose (<code>authors</code>)" : ""
+      }, and once a day for their own public lists.</li>
 <li>Where your relay asks for a sign-in, it may sign in as this person, who gave it the right to, on a
 connection of its own. It never signs in as anybody else, writes no posts to your relay, and passes nothing
 on but a notification to this person.</li>
 <li>If this is a relay of their remote signer (NIP-46), it writes there too: sealed questions for that signer
 (<code>kind:24133</code>), a few a day, on one connection that stays open.</li>`
     : `<li>It keeps one connection to your relay for all its users together, and asks only for new posts that
-name one of them (<code>#p</code>), and once a day for their own public lists.</li>
+name one of them (<code>#p</code>)${
+        posts ? ", for new posts of people whom one of them chose (<code>authors</code>)" : ""
+      }, and once a day for their own public lists.</li>
 <li>It never signs in, writes nothing to your relay, and passes nothing on but a notification to the
-person a post names.</li>`
+person a post names${posts ? " or who chose its author" : ""}.</li>`
 }
 <li>It keeps to the limits in your relay's description (NIP-11), and heeds <code>rate-limited:</code>,
 <code>blocked:</code>, <code>restricted:</code>, HTTP 403 and 429 with <code>Retry-After</code>, and the
@@ -74,7 +80,12 @@ who does not sign in.`
       ? "This server is for one person, and nobody else can register here."
       : `Whoever runs this server can see your public key, the relays you read, whom you follow and mute as far
 as your settings need it, and when something came for you. The relays see that this server watches your
-key.`
+key.${
+          posts
+            ? ` If you have it tell you of new posts by people you choose, whoever runs it can see whom you chose, and
+the relays see that somebody here did.`
+            : ""
+        }`
   } Questions go to ${contact} too.</p>
 </html>
 `;

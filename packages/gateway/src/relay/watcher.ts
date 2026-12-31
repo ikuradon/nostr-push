@@ -23,7 +23,8 @@
  * checkpoint otherwise.
  *
  * Beside the posts it reads the users' own lists (`lists.ts`), with one subscription of the
- * anonymous connection that the posts can do without.
+ * anonymous connection that the posts can do without, and with what is left there the new posts of
+ * people whom the users named (`posts.ts`).
  *
  * NIP-42 follows rx-nostr (penpenpng/rx-nostr, MIT; see `connection.ts`): privileged REQs
  * go out at once, a challenge may come at any time, and every privileged REQ is sent again
@@ -84,7 +85,9 @@ import {
   victimOrder,
   wireUnits,
 } from "./planner.ts";
+import { PostReader } from "./posts.ts";
 import { OwnSignIn, type PersonSignIn } from "./sign-in.ts";
+import type { Group } from "./sources.ts";
 
 const TWO_DAYS = 2 * 86400;
 /** NIP-11 is fetched again on a reconnect when older than this (seconds). */
@@ -110,6 +113,14 @@ const WITH_TAPS = without(EVERYTHING, KIND.zapReceipt);
 const WITHOUT_TAPS = without(WITH_TAPS, KIND.repost, KIND.genericRepost, KIND.reaction);
 
 const BOTH: readonly FilterGroup[] = ["public", "dm"];
+
+/** Said in place of a relay's own words about a question for `post`. */
+const FEWER_QUESTIONS = "rate-limited: this relay wants fewer questions";
+/**
+ * A NOTICE belongs to no question, and everybody who is read for at a relay is shown why it is left
+ * alone: whom somebody else wants to hear of is not for them (GUIDE §1.16).
+ */
+const NAMES = /\b(?:[0-9a-f]{64}|npub1[0-9a-z]+)\b/gi;
 
 /** A first sign-in that took longer than this may have cost messages (seconds). */
 export const A_MOMENT = 60;
@@ -347,7 +358,8 @@ const groupsOf = (categories: Category[], dm: boolean): Map<FilterGroup, number[
         out.set("dm", [...DM_KINDS]);
       }
     } else {
-      for (const k of CATEGORY_KINDS[c] ?? []) {
+      // A `post` does not name the user, and has questions of its own.
+      for (const k of c === "post" ? [] : CATEGORY_KINDS[c]) {
         pub.add(k);
       }
     }
@@ -391,7 +403,7 @@ export class RelayWatcher {
   /** The subscriptions of each person. */
   readonly #devices = new Map<string, Set<string>>();
   /** The groups each subscription is watched for here. */
-  readonly #groups = new Map<string, readonly FilterGroup[]>();
+  readonly #groups = new Map<string, readonly Group[]>();
   /** Outside: logical REQs that were sent before, which newcomers must not push out. */
   readonly #placed = new Set<string>();
   /** Current attempt per logical key. */
@@ -433,6 +445,7 @@ export class RelayWatcher {
    */
   #capEvidence: Wire[] = [];
   readonly #lists: ListQuestions;
+  readonly #posts: PostReader;
   /** The lists each subscription needed when the reader was last told. */
   #listsOf = new Map<string, number[]>();
   #listsTimer: NodeJS.Timeout | undefined;
@@ -514,6 +527,27 @@ export class RelayWatcher {
           answering: () => this.#answering(),
         })
       : new ListReader({ ...lists, turnSeconds: timing.probeIntervalSeconds });
+    this.#posts = new PostReader({
+      relay: url,
+      label: this.#label,
+      outside: outside !== undefined,
+      store: deps.store,
+      intake: deps.intake,
+      logger: deps.logger,
+      now: deps.now,
+      marginSeconds: timing.marginSeconds,
+      seenRetentionSeconds: timing.seenRetentionSeconds,
+      maxPubkeysPerFilter: reqPlanning.maxPubkeysPerFilter,
+      batchWindowMs: reqPlanning.batchWindowMs,
+      subscription: (id) => this.#subs.get(id),
+      limits: () => this.#limits("anon"),
+      mayAsk: () => !this.#stopped && this.anon.ready && !this.#outside?.patience.waits,
+      room: () => this.#roomForPosts(),
+      roomForPage: () => this.#roomForPage("anon"),
+      req: (id, filters) => this.anon.req(id, filters),
+      close: (id) => this.anon.close(id),
+      limitTime: (question, then) => this.#limitTime(question, then),
+    });
   }
 
   #guest(patience: Patience): Guest {
@@ -619,7 +653,7 @@ export class RelayWatcher {
     this.#lookups.drop();
     this.anon.stop();
     this.priv.stop();
-    await Promise.allSettled([...this.#chains.values()]);
+    await Promise.allSettled([...this.#chains.values(), this.#posts.stop()]);
   }
 
   #conn(c: Role): RelayConnection {
@@ -711,6 +745,7 @@ export class RelayWatcher {
         this.#flushNow(c);
         if (c === "anon") {
           this.#lists.ask();
+          this.#posts.look();
         }
       },
       onChallenge: () => {
@@ -752,13 +787,25 @@ export class RelayWatcher {
         }
       },
       onClosed: (subId: string, message: string) => {
+        const tooMany = isSubscriptionLimitMessage(message);
+        if (PostReader.owns(subId)) {
+          if (message.startsWith("rate-limited:")) {
+            this.#heed(FEWER_QUESTIONS, undefined);
+          }
+          this.#posts.onClosed(subId, message, tooMany);
+          return;
+        }
         const wire = this.#wires.get(subId);
         if (wire || subId.startsWith("pg:")) {
           // First of all, or what is done about it would ask the next question.
           this.#heed(message, wire);
         }
-        this.#onClosed(c, subId, message);
-        this.#checkRoomForLists(c, message);
+        // Where there are too many questions, one for other people's posts ends before any other.
+        const gaveWay = c === "anon" && tooMany && this.#posts.giveWay();
+        this.#onClosed(c, subId, message, gaveWay);
+        if (!gaveWay) {
+          this.#checkRoomForLists(c, message);
+        }
       },
       onPong: () => {
         const ping = this.#probes.find((p) => p.id === undefined && p.conn === c);
@@ -768,9 +815,12 @@ export class RelayWatcher {
         }
       },
       onNotice: (message: string) => {
+        if (c === "anon" && isSubscriptionLimitMessage(message) && this.#posts.giveWay()) {
+          return;
+        }
         this.#onNotice(c, message);
         this.#checkRoomForLists(c, message);
-        this.#heed(message, undefined);
+        this.#heed(message.replace(NAMES, "..."), undefined);
       },
       onDisconnect: () => {
         this.#d.logger.warn("relay disconnected", { relay: this.#label, conn: c });
@@ -813,6 +863,7 @@ export class RelayWatcher {
         if (c === "anon") {
           this.#lookups.drop();
           this.#lists.disconnected();
+          this.#posts.disconnected();
         }
       },
     };
@@ -881,17 +932,19 @@ export class RelayWatcher {
       this.#flush(this.#main);
       this.#askOn();
       this.#lists.ask();
+      this.#posts.look();
     }
     this.#held = held;
   }
 
   /** Adds or refreshes a subscription (re-REQs with catch-up from stored checkpoints). */
-  setSubscription(sub: SubscriptionRow, groups: readonly FilterGroup[]): void {
+  setSubscription(sub: SubscriptionRow, groups: readonly Group[]): void {
     const person = this.#outside?.person;
     if (person && person.pubkey !== sub.pubkey) {
       throw new Error("nobody else is read for on a connection signed in as a person");
     }
     const active = sub.status === "active" && groups.length > 0;
+    this.#readPostsFor(sub, active && groups.includes("post"));
     const asked = (o: SubscriptionRow) => JSON.stringify(this.required(o));
     const known = this.#subs.get(sub.id);
     if (this.#outside && active && known) {
@@ -904,7 +957,7 @@ export class RelayWatcher {
         return;
       }
     }
-    this.removeSubscription(sub.id);
+    this.#remove(sub.id);
     if (!active) {
       return;
     }
@@ -932,7 +985,27 @@ export class RelayWatcher {
     }
   }
 
+  #readPostsFor({ id, pubkey }: SubscriptionRow, on: boolean): void {
+    this.#posts.set(id, pubkey, on ? this.#d.store.getAuthors(id) : undefined);
+  }
+
+  /** A registration that is read for here named other people for `post`. */
+  authorsChanged(subId: string): void {
+    const sub = this.#subs.get(subId);
+    if (sub) {
+      this.#readPostsFor(sub, this.#groups.get(subId)?.includes("post") === true);
+    }
+  }
+
   removeSubscription(subId: string): void {
+    const sub = this.#subs.get(subId);
+    if (sub) {
+      this.#readPostsFor(sub, false);
+      this.#remove(subId);
+    }
+  }
+
+  #remove(subId: string): void {
     const sub = this.#subs.get(subId);
     if (!sub) {
       return;
@@ -1270,6 +1343,15 @@ export class RelayWatcher {
       this.#d.logger.warn("relay has no room for the question for lists", { relay: this.#label });
     }
     this.#noListsUntil = this.#d.now() + NO_ROOM_FOR_LISTS;
+  }
+
+  /** REQs of the anonymous connection that what is addressed to the users leaves free. */
+  #roomForPosts(): number {
+    const conn = "anon";
+    const { wires } = this.#budget(conn);
+    return this.#unplaced[conn] > 0
+      ? 0
+      : Math.max(0, wires - this.#openWires(conn).length - this.#keptForRetry(conn));
   }
 
   // ---------------------------------------------------------------- planning
@@ -1799,6 +1881,10 @@ export class RelayWatcher {
     for (const w of retire) {
       this.#closeWire(w);
     }
+    if (conn === "anon") {
+      const { wires } = this.#budget(conn);
+      this.#posts.makeRoom(wires - this.#openWires(conn).length - plan.length);
+    }
     const pend = this.#pending[conn];
     for (const pw of plan) {
       const filters = pw.filters.map((f) => ({ kinds: f.kinds, "#p": f.pubkeys, since: f.since }));
@@ -1992,6 +2078,9 @@ export class RelayWatcher {
       }
       return false;
     }
+    if (PostReader.owns(reqId)) {
+      return this.#onPost(reqId, raw);
+    }
     const page = this.#pages.find((p) => p.id === reqId);
     const w = page?.wire ?? this.#wires.get(reqId);
     if (!w || w.conn !== conn || w.gen !== this.#conn(conn).generation || !w.open) {
@@ -2008,11 +2097,7 @@ export class RelayWatcher {
       this.#dropped("unasked");
       return false;
     }
-    if (!this.#d.verifier.holds(raw)) {
-      this.#d.metrics.inc("nostr_push_invalid_events_total", { relay: this.#label });
-      if (this.#outside) {
-        this.#dropped("invalid");
-      }
+    if (!this.#holds(raw)) {
       return false;
     }
     const event = raw;
@@ -2037,6 +2122,32 @@ export class RelayWatcher {
         continue;
       }
       this.#deliver(m, event, receivedAt, replay);
+    }
+    return replay;
+  }
+
+  #holds(raw: unknown): raw is NostrEvent {
+    if (this.#d.verifier.holds(raw)) {
+      return true;
+    }
+    this.#d.metrics.inc("nostr_push_invalid_events_total", { relay: this.#label });
+    if (this.#outside) {
+      this.#dropped("invalid");
+    }
+    return false;
+  }
+
+  /** A post of somebody whom a user named. */
+  #onPost(reqId: string, raw: unknown): boolean {
+    if (!this.#posts.asksFor(reqId, raw)) {
+      if (this.#outside) {
+        this.#dropped("unasked");
+      }
+      return false;
+    }
+    const replay = this.#holds(raw) && this.#posts.onEvent(reqId, raw);
+    if (this.#outside && replay) {
+      this.#answeredAt = performance.now();
     }
     return replay;
   }
@@ -2145,6 +2256,10 @@ export class RelayWatcher {
       }
       return;
     }
+    if (PostReader.owns(reqId)) {
+      this.#posts.onEose(reqId);
+      return;
+    }
     const c = this.#conn(conn);
     const probe = this.#probes.find((p) => p.id === reqId && p.conn === conn);
     if (probe) {
@@ -2162,6 +2277,9 @@ export class RelayWatcher {
           return;
         }
         this.#keptAt = probe.sentAt;
+      }
+      if (conn === "anon") {
+        this.#posts.readUpTo(probe.sentAt);
       }
       this.#advance(
         [...this.#reqs.values()].filter(
@@ -2228,7 +2346,8 @@ export class RelayWatcher {
   // ---------------------------------------------------------------- asking on
 
   #openPages(conn: Role): number {
-    return this.#pages.filter((p) => p.id !== undefined && p.wire.conn === conn).length;
+    const others = conn === "anon" ? this.#posts.openPages : 0;
+    return others + this.#pages.filter((p) => p.id !== undefined && p.wire.conn === conn).length;
   }
 
   /**
@@ -2277,6 +2396,7 @@ export class RelayWatcher {
       );
       this.#limitTime(p, () => this.#pageFailed(p));
     }
+    this.#posts.askOn();
   }
 
   #onPage(p: Paging): void {
@@ -2465,7 +2585,8 @@ export class RelayWatcher {
     return true;
   }
 
-  #onClosed(conn: Role, reqId: string, message: string): void {
+  /** `retry`: one question for other people's posts has made room for this one. */
+  #onClosed(conn: Role, reqId: string, message: string, retry = false): void {
     if (reqId.startsWith("ls:")) {
       if (conn === "anon") {
         this.#lists.onClosed(reqId);
@@ -2502,7 +2623,7 @@ export class RelayWatcher {
     clearTimeout(w.timer);
     const live = this.#live(w);
     // Accepted before this refusal: what is open besides it.
-    const learned = isSubscriptionLimitMessage(message) && this.#learnLimit(conn, w);
+    const learned = !retry && isSubscriptionLimitMessage(message) && this.#learnLimit(conn, w);
     w.open = false;
     w.settled = true;
     this.#wires.delete(reqId);
@@ -2514,6 +2635,13 @@ export class RelayWatcher {
       relay: this.#label,
       reason: auth ? "auth-required" : "other",
     });
+    if (retry) {
+      for (const r of live) {
+        this.#enqueue({ key: r.key, subId: r.subId, group: r.group });
+      }
+      this.#schedule(conn);
+      return;
+    }
     if (learned) {
       // Refused for the relay's subscription count, now learned: re-plan at once.
       for (const r of live) {
@@ -2564,7 +2692,8 @@ export class RelayWatcher {
       return false;
     }
     const probes = this.#probes.filter((p) => p.conn === conn && p.gen === c.generation).length;
-    const lookups = conn === "anon" ? this.#lookups.open + (this.#lists.open ? 1 : 0) : 0;
+    const lookups =
+      conn === "anon" ? this.#lookups.open + (this.#lists.open ? 1 : 0) + this.#posts.open : 0;
     const accepted = others + probes + lookups + this.#openPages(conn);
     if (accepted >= this.#limits(conn).maxSubscriptions) {
       return false;
@@ -2625,6 +2754,9 @@ export class RelayWatcher {
         this.#noListsUntil = 0;
         this.#lists.ask();
       }
+      if (c === "anon") {
+        this.#posts.look();
+      }
       if (
         pending.some((p) => p.gen === conn.generation) ||
         // It has the probe's place, and its answer is a sign of life as well.
@@ -2658,8 +2790,11 @@ export class RelayWatcher {
   }
 
   /** Diagnostic state per enabled group, from every REQ the group needs on this relay. */
-  groupStates(sub: SubscriptionRow): Partial<Record<FilterGroup, GroupState>> {
-    const out: Partial<Record<FilterGroup, GroupState>> = {};
+  groupStates(sub: SubscriptionRow): Partial<Record<Group, GroupState>> {
+    const out: Partial<Record<Group, GroupState>> = {};
+    if (this.#groups.get(sub.id)?.includes("post")) {
+      out.post = this.#away("anon") ?? this.#posts.state(sub.id);
+    }
     for (const need of this.required(sub)) {
       const s = this.#state(
         this.#reqs.get(this.#key(need.group, need.conn, sub.id)),
@@ -2677,11 +2812,9 @@ export class RelayWatcher {
     return out;
   }
 
-  #state(r: ReqState | undefined, c: Role, group: FilterGroup, waits: boolean): GroupState {
+  /** Why nothing comes over a connection, if there is none. */
+  #away(c: Role): GroupState | undefined {
     const conn = this.#conn(c);
-    if (!r && group === "dm" && this.#messages.waits) {
-      return this.#messages.state;
-    }
     if (conn.refused) {
       return { state: "rejected", message: conn.refused };
     }
@@ -2691,8 +2824,17 @@ export class RelayWatcher {
       }
       return this.#outside?.patience.state ?? { state: "disconnected", message: null };
     }
-    if (this.stale(c)) {
-      return { state: "disconnected", message: null };
+    return this.stale(c) ? { state: "disconnected", message: null } : undefined;
+  }
+
+  #state(r: ReqState | undefined, c: Role, group: FilterGroup, waits: boolean): GroupState {
+    const conn = this.#conn(c);
+    if (!r && group === "dm" && this.#messages.waits) {
+      return this.#messages.state;
+    }
+    const away = this.#away(c);
+    if (away) {
+      return away;
     }
     if (c === "priv" && conn.state === "auth-failed" && !r?.delivered) {
       return { state: "auth-required", message: conn.authMessage };
@@ -2798,6 +2940,8 @@ export class RelayWatcher {
     maxSubscriptions: Record<Role, number>;
     unplaced: number;
     queuedLookups: number;
+    /** People named for `post` whom the relay has no room to be asked for. */
+    waitingAuthors: number;
   } {
     return {
       wires: { anon: this.#openWires("anon").length, priv: this.#openWires("priv").length },
@@ -2807,6 +2951,7 @@ export class RelayWatcher {
       },
       unplaced: this.#unplaced.anon + this.#unplaced.priv,
       queuedLookups: this.#lookups.queued,
+      waitingAuthors: this.#posts.waiting,
     };
   }
 }

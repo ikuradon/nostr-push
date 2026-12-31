@@ -43,13 +43,14 @@ describe("MODE=personal", () => {
       expect(gateway.metadata()).toMatchObject({ access: "closed", features: ["user_auth"] });
       expect(gateway.metadata().preferences.categories).toContain("dm");
       // The only lightning address is the owner's own.
-      expect(gateway.metadata().preferences.opt_in_categories).toContain("zap");
+      expect(gateway.metadata().preferences.opt_in_categories).toEqual(["zap", "quote", "post"]);
       // The owner's key is nobody's business.
       expect(JSON.stringify(gateway.metadata())).not.toContain(owner);
     } finally {
       gateway.store.close();
     }
     expect(operatorPage(c)).toContain("It never signs in as anybody else");
+    expect(operatorPage(c)).toContain("new posts of a few people whom they chose");
     expect(operatorPage(c)).not.toMatch(new RegExp(`${owner}|${env.OWNER}`));
   });
 

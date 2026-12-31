@@ -9,7 +9,6 @@ import {
   type Diagnostics,
   type DiagnosticsRelay,
   expiringPayload,
-  type FilterGroup,
   type GatewayMetadata,
   KIND,
   MUTE_TYPES,
@@ -53,7 +52,7 @@ import { isBlocked } from "./relay/blocked.ts";
 import { Doors } from "./relay/doors.ts";
 import { neededLists } from "./relay/lists.ts";
 import { SignIns } from "./relay/sign-in.ts";
-import { enabledGroups, readsOutside } from "./relay/sources.ts";
+import { enabledGroups, type Group, readsOutside } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
 import type { RelayWatcher } from "./relay/watcher.ts";
 import { Setup } from "./setup.ts";
@@ -272,6 +271,7 @@ export class Gateway {
       onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.relays.refresh(sub),
       onLists: (id) => this.relays.listChanged(id),
+      onAuthors: (id) => this.relays.authorsChanged(id),
       onTest: (sub) => this.signIns.userIsThere(sub.pubkey),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
       diagnostics: (sub) => this.diagnostics(sub),
@@ -426,6 +426,9 @@ export class Gateway {
     this.pairings.resume();
     this.#sweepAfterKeyChange();
     this.#leaveRefusedHosts();
+    if (!optInCategories(this.config).includes("post")) {
+      this.store.forgetPosts();
+    }
     const active = this.store.listSubscriptions("active");
     // Together, or each registration would wait for the disk.
     this.store.tx(() => {
@@ -518,7 +521,7 @@ export class Gateway {
 
   metadata(): GatewayMetadata {
     const c = this.config;
-    const { max_nip9a_relays, max_read_relays, ...limits } = c.limits;
+    const { max_nip9a_relays, max_read_relays, max_authors, ...limits } = c.limits;
     const optIn = optInCategories(c);
     return {
       version: WIRE_VERSION,
@@ -538,6 +541,7 @@ export class Gateway {
         ...limits,
         ...(c.acceptNip9a ? { max_nip9a_relays } : {}),
         ...(c.watchExternal ? { max_read_relays } : {}),
+        ...(optIn.includes("post") ? { max_authors } : {}),
       },
       preferences: {
         // `dm` only while something can bring one: a category the gateway would never deliver is
@@ -632,7 +636,7 @@ export class Gateway {
     const relays = this.relays.states(sub).map(({ url, attached, sources, states }) => {
       const state: DiagnosticsRelay["state"] = {};
       let message: string | null = null;
-      for (const g of ["public", "dm"] as const) {
+      for (const g of ["public", "dm", "post"] as const) {
         // Stored from before DM notifications were turned off: kept as the user set it, but
         // nothing watches it, so no relay covers it and readiness is `none`.
         const off = g === "dm" && attached && !this.config.dm;
@@ -657,25 +661,30 @@ export class Gateway {
         relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message });
       }
     }
+    // A relay calls for what names the user, and for nobody else's posts.
+    const calledFor = (g: Group) => g !== "post";
     // Which groups a relay's registration names only the client knows (NIP-WP "Acceptance").
-    const covers = ({ state }: DiagnosticsRelay, g: FilterGroup): boolean =>
+    const covers = ({ state }: DiagnosticsRelay, g: Group): boolean =>
       state[g] === "caught-up" ||
       (g === "dm" && state.dm === "quiet") ||
-      (state.callback === "callback-verified" && (g !== "dm" || this.config.dm));
+      (calledFor(g) && state.callback === "callback-verified" && (g !== "dm" || this.config.dm));
     const gap = this.store.getGap(sub.id);
     const held = this.store.listRefs(sub.id).map((l) => l.kind);
     const missing = neededLists(sub, this.config).filter((kind) => !held.includes(kind));
     const outside = readsOutside(sub, this.config);
     // The attached relays and those that call need no lists for readiness.
-    const needs: Record<FilterGroup, number[]> = {
+    const needs: Record<Group, number[]> = {
       public: outside ? [KIND.contacts, KIND.relayList, KIND.metadata] : [],
       dm: outside ? [KIND.dmRelayList] : [],
+      post: outside ? [KIND.relayList] : [],
     };
-    const readiness = (g: FilterGroup): Readiness => {
+    const readiness = (g: Group): Readiness => {
       if (!enabled.includes(g)) {
         return "off";
       }
-      const ofGroup = relays.filter(({ state }) => state[g] ?? state.callback);
+      const ofGroup = relays.filter(
+        ({ state }) => state[g] ?? (calledFor(g) ? state.callback : undefined),
+      );
       const covered = sub.status === "active" ? ofGroup.filter((r) => covers(r, g)).length : 0;
       if (covered === 0) {
         return "none";
@@ -684,7 +693,11 @@ export class Gateway {
       return covered === ofGroup.length && known && gap === null ? "ok" : "degraded";
     };
     return {
-      readiness: { public: readiness("public"), dm: readiness("dm") },
+      readiness: {
+        public: readiness("public"),
+        dm: readiness("dm"),
+        ...(enabled.includes("post") ? { post: readiness("post") } : {}),
+      },
       missing_lists: missing,
       gap,
       relays,
@@ -811,6 +824,21 @@ export class Gateway {
       });
     }
     const active = new Set(this.store.listSubscriptions("active").map((s) => s.id));
+    if (optInCategories(this.config).includes("post")) {
+      gauges.push({
+        name: "nostr_push_post_authors",
+        value: this.store.countAuthors(),
+        help: "People whose new posts registrations want to hear of, each once (cap: MAX_AUTHORS_TOTAL)",
+      });
+      gauges.push({
+        name: "nostr_push_post_authors_waiting",
+        value: [...this.watchers, ...this.relays.outside].reduce(
+          (n, w) => n + w.planning().waitingAuthors,
+          0,
+        ),
+        help: "Those of them that relays have no room to be asked for, added up over the relays",
+      });
+    }
     // One cursor per REQ: where it would resume now. The privileged REQ on a relay that has
     // challenged resumes from its verified checkpoint, or else from its first baseline's
     // boundary (unverified coverage does not count there); on a relay that has not, from
@@ -823,6 +851,8 @@ export class Gateway {
       if (
         !active.has(c.sub_id) ||
         (c.grp === "dm" && !this.config.dm) ||
+        // Where a relay has no room for them these wait, and nothing for a user is late.
+        c.grp === "post" ||
         // An outside relay may stay away for good, and one that is not read any more stands still.
         !this.config.attachedRelays.includes(c.relay)
       ) {

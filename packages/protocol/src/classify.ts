@@ -121,6 +121,26 @@ const classify = (
   }
 };
 
+/**
+ * What an event is as a post of its author (`post`, NIP-WP "Posts of chosen people"), whoever it
+ * names: something new, an answer to somebody or a repost. `undefined`: nothing of that kind.
+ */
+export const postType = (e: TaggedEvent): "new" | "answer" | "repost" | undefined => {
+  switch (e.kind) {
+    case KIND.note:
+      return kind1Parent(e) ? "answer" : "new";
+    case KIND.longForm:
+      return "new";
+    case KIND.comment:
+      return "answer";
+    case KIND.repost:
+    case KIND.genericRepost:
+      return "repost";
+    default:
+      return undefined;
+  }
+};
+
 /** Client-side check after fetching: does `kind` belong to `category` (reply ≡ mention ≡ quote)? */
 export const kindMatchesCategory = (kind: number, category: string): boolean => {
   const kinds: Record<string, readonly number[] | undefined> = CATEGORY_KINDS;

@@ -12,7 +12,7 @@ import {
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
 import type { SubscriptionRow } from "../db.ts";
-import { categoriesOf } from "../opt-in.ts";
+import { categoriesOf, type Switches } from "../opt-in.ts";
 import { isBlocked } from "./blocked.ts";
 import { checkRelayUrl } from "./connection.ts";
 
@@ -21,9 +21,17 @@ const BLOCKED = "this relay does not want to be watched";
 /** Addresses looked at in a list. */
 const MAX_LISTED = 100;
 
+/**
+ * What a registration has read at a relay. `post` (GUIDE §1.16) stands apart from the filter groups of the
+ * NIP: it asks for other people than the user, and never brings the gateway to a relay.
+ */
+export type Group = FilterGroup | "post";
+
+export const isFilterGroup = (g: Group): g is FilterGroup => g !== "post";
+
 export interface Watched {
   sources: SourceName[];
-  groups: FilterGroup[];
+  groups: Group[];
 }
 
 /** A relay of the user's lists that is not read. */
@@ -36,15 +44,16 @@ export interface WatchedRelays {
   leftOut: Map<string, LeftOut>;
 }
 
-/** The filter groups a registration's categories need. */
+/** The groups a registration's categories need. */
 export const enabledGroups = (
   sub: Pick<SubscriptionRow, "preferences">,
-  config: Pick<GatewayConfig, "zaps">,
-): FilterGroup[] => {
+  config: Switches,
+): Group[] => {
   const categories = categoriesOf(sub.preferences, config);
   return [
-    ...(categories.some((c) => c !== "dm") ? (["public"] as const) : []),
+    ...(categories.some((c) => c !== "dm" && c !== "post") ? (["public"] as const) : []),
     ...(categories.includes("dm") ? (["dm"] as const) : []),
+    ...(categories.includes("post") ? (["post"] as const) : []),
   ];
 };
 
@@ -71,6 +80,7 @@ type Settings = Pick<
   | "allowInsecureEndpoints"
   | "limits"
   | "zaps"
+  | "posts"
 >;
 
 /** Why the gateway may not open a relay that a user names, if so. */
@@ -103,19 +113,17 @@ export const watchedRelays = (
 ): WatchedRelays => {
   const { attached, nip65_read, dm_relays, extra, fallback } = sub.relays;
   const enabled = enabledGroups(sub, config);
+  /** What everybody may read. */
+  const open = enabled.filter((g) => g !== "dm");
   const watch: WatchedRelays["watch"] = new Map();
   const leftOut: WatchedRelays["leftOut"] = new Map();
-  const add = (
-    w: Watched,
-    source: SourceName | undefined,
-    groups: readonly FilterGroup[],
-  ): void => {
+  const add = (w: Watched, source: SourceName | undefined, groups: readonly Group[]): void => {
     if (source !== undefined && !w.sources.includes(source)) {
       w.sources.push(source);
     }
     w.groups.push(...groups.filter((g) => !w.groups.includes(g)));
   };
-  const read = (url: string, source: SourceName, groups: readonly FilterGroup[]): void => {
+  const read = (url: string, source: SourceName, groups: readonly Group[]): void => {
     const w = watch.get(url) ?? { sources: [], groups: [] };
     add(w, source, groups);
     watch.set(url, w);
@@ -129,11 +137,16 @@ export const watchedRelays = (
     return { watch, leftOut };
   }
   const max = config.limits.max_read_relays;
-  for (const [source, group, kind, on] of [
-    ["nip65_read", "public", KIND.relayList, nip65_read],
-    ["dm_relays", "dm", KIND.dmRelayList, dm_relays && config.externalDm],
+  for (const [source, groups, kind, on] of [
+    ["nip65_read", open, KIND.relayList, nip65_read],
+    [
+      "dm_relays",
+      enabled.filter((g) => g === "dm"),
+      KIND.dmRelayList,
+      dm_relays && config.externalDm,
+    ],
   ] as const) {
-    if (!enabled.includes(group)) {
+    if (groups.length === 0) {
       continue;
     }
     let places = 0;
@@ -141,31 +154,31 @@ export const watchedRelays = (
       const refused = refusal(url, config);
       if (on && refused === undefined && places < max) {
         places++;
-        read(url, source, [group]);
+        read(url, source, groups);
       } else {
         const message =
           refused ?? (on ? `this server watches the first ${max} relays of a list` : null);
         const l = leftOut.get(url) ?? { sources: [], groups: [], message };
-        add(l, on ? source : undefined, [group]);
+        add(l, on ? source : undefined, groups);
         leftOut.set(url, l);
       }
     }
   }
   // The client named these one by one, and none of them stands in a list.
-  const named = enabled.includes("public") ? extra.slice(0, config.limits.max_extra_relays) : [];
+  const named = open.length > 0 ? extra.slice(0, config.limits.max_extra_relays) : [];
   for (const url of new Set(named.map(normalizeRelayUrl))) {
     const message = refusal(url, config);
     if (message === undefined) {
-      read(url, "extra", ["public"]);
+      read(url, "extra", open);
     } else {
       const l = leftOut.get(url) ?? { sources: [], groups: [], message };
-      add(l, "extra", ["public"]);
+      add(l, "extra", open);
       leftOut.set(url, l);
     }
   }
-  if (fallback && enabled.includes("public")) {
+  if (fallback && open.length > 0) {
     for (const url of config.fallbackRelays) {
-      read(url, "fallback", ["public"]);
+      read(url, "fallback", open);
     }
   }
   // What one source leaves out another may read.

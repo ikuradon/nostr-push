@@ -14,7 +14,7 @@ import type { DmConsent } from "./consent.ts";
  * A category other than `dm` (DM is changed only with a consent token). The manager does not take
  * `quote` yet.
  */
-export type PublicCategory = Exclude<Category, "dm" | "quote">;
+export type PublicCategory = Exclude<Category, "dm" | "quote" | "post">;
 
 /**
  * A sender filter value: anyone not muted, or only accounts the user follows. A category is

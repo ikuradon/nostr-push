@@ -8,6 +8,7 @@ export * from "./nip9a.ts";
 export * from "./nip98.ts";
 export * from "./origins.ts";
 export * from "./payload.ts";
+export * from "./posts.ts";
 export * from "./preferences.ts";
 export * from "./preview.ts";
 export * from "./relay-url.ts";

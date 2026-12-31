@@ -823,7 +823,7 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 ## Categories that have to be named (`opt_in_categories`)
 
 A proposal. The reference gateway advertises each of the three from the version on that can judge it: `quote` always,
-for it needs nothing but the event, `zap` where the operator has it on (151). A client from before finds a field it
+for it needs nothing but the event, `zap` and `post` where the operator has them on (151, 159). A client from before finds a field it
 does not know, and nothing else changes.
 
 134. **Why a second field.** A create without `categories` means "all advertised but `dm`", and the SDK in use offers
@@ -907,3 +907,28 @@ does not know, and nothing else changes.
 158. **A missing profile** makes `readiness.public` `degraded` at outside relays, like a missing follow list with
      `follows`: without it no zap rings. One that is there and names no lightning address does not, and the
      diagnostics have no word for it. A client that offers the switch can look into its user's profile itself.
+159. **Posts are the operator's to offer** (`POSTS`, off unless `MODE=personal`), like zaps. The list says about somebody
+     what no public event does, and relays are asked about people who never heard of this gateway. An operator
+     should have decided that, and not find it after an update. A gateway that reads no relay does not offer it, whatever
+     the setting says. Turned off, the lists stay as the settings do, until the operator deletes them (`clear-authors`); how far relays
+     were read is forgotten, so that nothing old rings when it is turned on again.
+160. **Since when.** "Nothing notifies that was posted before its author was named" is read for answers and reposts as well:
+     they count from the moment at which they were asked for, also of people who had been on the list for long.
+     An article counts from the earlier of `created_at` and `published_at` (NIP-23), so a correction does not
+     ring.
+161. **Passed over is not seen.** What a signed-in question or a relay's call brings by somebody on the list, and is
+     nothing to the user by the other categories, is not noted as seen: the question by `authors` brings it again and may tell it. The
+     same holds in the moment before the first `EOSE`. Mutes are looked at each time and come out the same.
+162. **No `gap` for posts.** `gap` is one for the whole registration, and with it `readiness.public` is `degraded`. A post of
+     somebody else that came too late would look like answers that were lost.
+163. **Not the relay's words.** The NIP has the relay's own text in `message`. For `post` it is always the
+     gateway's, because a relay may repeat the question it refuses, and an error in an answer names people. A `NOTICE` belongs to no
+     question and can end up with every user of the relay: keys are taken out of it.
+164. **How many.** 50 for each registration, 5000 different people for all together (`MAX_AUTHORS_TOTAL`), and ten changes
+     a minute for each registration (`429 rate`). Over the cap for all: `503 capacity`, as for registrations, for the
+     client can do nothing about it. Somebody whom others named already costs nothing and is always taken.
+165. **Where nobody else is, it ends.** A relay that is open only because somebody else wants it is hung up when they leave,
+     and how far it was read for `post` goes with it. Opened again, it is read from then on: the posts of the weeks
+     between are no news. The lists of a user who has only `post` on are read at such a relay as at their others.
+166. **Who gives way.** The NIP says nothing about a relay without room for all questions. Here those for posts end first, before
+     the one for the users' own lists, and stay away for a day where a relay refused them. `not-covered` says so.

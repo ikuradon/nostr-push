@@ -154,6 +154,37 @@ fail, your firewall may keep `https:` in.
 **Turned off again**, whoever has `zap` on keeps it in their settings and gets none. No relay is asked for
 receipts then, and no server for documents.
 
+## Posts of chosen people
+
+`POSTS=1` offers the category `post`: a push when somebody whom a user chose writes something new (`kind:1` that
+answers nobody, and articles), and with it what this person answers and reposts if the user wants that too.
+It is off by default, and on with `MODE=personal`. Like `zap` it stands in `opt_in_categories`, so nobody
+gets it who has not turned it on. A gateway that reads no relay (only NIP-9A) does not offer it.
+
+**You can then see whom somebody wants to hear of.** A follow list is public, this one is not. It lies in the database
+(`authors`) as long as the category is on, and goes with it, from the log beside the database too. It stands
+in no log of this program, no metric and no answer: Settings say how many people it has (`author_count`). Backups
+of the database have it. Say in your terms that you can see it.
+
+- **Where it is read**: at your relays, and at relays of the users where the gateway is connected anyway. It
+  opens none for these posts and never looks where somebody writes, so a post does not ring if its
+  author writes to none of them. Nobody signs in for them, so what only members may read does not ring either.
+- **What a relay sees**: one question with `authors`, for all registrations together (`src/relay/posts.ts`). Somebody whom a thousand
+  people chose stands there once. If a relay takes only a few subscriptions, these questions wait or end first:
+  the diagnostics then have `not-covered` for `post`, and answers and messages come as before. Raise its limit for the
+  gateway if it is yours.
+- **How much**: 50 people for each registration (`limits.max_authors`), ten changes of the list a minute, and
+  `MAX_AUTHORS_TOTAL` (5000) different people in all; a list that brings more gets `503 capacity`. Five
+  thousand people take about six questions of 64 KiB.
+- **Metrics**: `nostr_push_post_authors` (people named, each once) and `nostr_push_post_authors_waiting` (those a relay
+  has no room for, added up over the relays). `outcome="queued"` of `nostr_push_events_evaluated_total` counts these
+  pushes with all others. A post that many want is judged in a queue of its own, so an answer that comes after it does
+  not wait for it. They do not count for `/healthz`, and a relay that lags behind with them is in no `cursor_lag`.
+
+**Turned off again**, whoever has `post` on keeps it in their settings, their list stays, and no relay is asked for
+anybody. Turned on once more, it begins from then on. `nostr-push-admin clear-authors` deletes the lists; apps send
+them again when they see that the count is not theirs.
+
 ## NIP-9A callbacks
 
 [NIP-9A](https://github.com/nostr-protocol/nips/pull/2194) turns the direction round: a relay
@@ -540,7 +571,7 @@ available in CI.
 - **Admin CLI** (`nostr-push-admin`, `dist/admin-main.js`; no HTTP admin surface but the setup page of **A
   gateway for one person**, which has commands of its own): `stats`,
   `list [--pubkey <hex>]` (one JSON line each, endpoint origin only), `delete <id>...` or
-  `delete --pubkey <hex>`, and `clear-private-mutes`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
+  `delete --pubkey <hex>`, `clear-private-mutes` and `clear-authors`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
   WAL, busy timeout): a deleted subscription answers `404` at once and is taken off the relays
   at the next maintenance run (60 s). It is gone from the database and from the `-wal` file beside
   it, from the latter a minute later if a backup was just being made. Deleting does not keep anyone out: a client re-creates a
@@ -845,8 +876,6 @@ when, but not what.
 
 ## Not yet
 
-Posts of chosen people (`post` of the NIP's `opt_in_categories`; the metadata name it once this gateway can
-judge it), words, hashtags and conversations in private mutes, `/suppress`
-(account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
+Words, hashtags and conversations in private mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

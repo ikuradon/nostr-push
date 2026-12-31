@@ -932,3 +932,23 @@ does not know, and nothing else changes.
      between are no news. The lists of a user who has only `post` on are read at such a relay as at their others.
 166. **Who gives way.** The NIP says nothing about a relay without room for all questions. Here those for posts end first, before
      the one for the users' own lists, and stay away for a day where a relay refused them. `not-covered` says so.
+167. **The SDK knows them only where a site hands them in** (`optIn: optInCategories(...)`), as with `relaySources` (87).
+     The app keeps the choice, for it has to show it, and is asked before every create and every change. An app that
+     cannot tell at that moment changes nothing: what the gateway holds goes along as it is, since `preferences` is
+     replaced as a whole. No signature is asked for because of these categories alone.
+168. **`quote` takes the sender filter of `mention`.** The NIP lets each category have its own. But a quote is a mention
+     to whoever has `quote` off, and a user who keeps strangers out of their mentions would let them back in by
+     turning on a switch that sounds like less. An app that wants two values uses the low-level API.
+169. **When the list of people is sent again**: after every create, whatever `author_count` says, for a registration that was
+     taken over may hold as many other people; otherwise when the number differs. A list that does not arrive after a
+     create counts as a change left over (`pending`), because the user was told that these people ring.
+170. **A gateway without `post` is not asked** by `updateAuthors`. One from before answers `404` for a path it does not
+     know, which a client reads as "this registration is gone". The SDK answers `400 preference` itself, as a gateway
+     does while `post` is off, and nobody learns the names who has no use for them.
+171. **What a click on a `post` may open.** Its event names nobody, so the author has to be on the list, and the failure is
+     called `recipient` as for the others. While the app cannot tell whom the user named, nothing opens.
+172. **A category that is in both lists** of the metadata, as an earlier draft had `zap`, is an ordinary one: it is on for a client
+     that names nothing, so it is no switch that is off at first.
+173. **Moving to another gateway.** A category that has to be named is a loss only where the new gateway does not offer it at
+     all. The list for `post` is with the app and not in the settings, so `switchGateway` does not carry it, and the
+     app sends it after the move.

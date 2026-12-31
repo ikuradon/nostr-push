@@ -42,7 +42,7 @@ import {
   type SelectedGateway,
 } from "@nostr-push/sw/store";
 import { EndpointExistsError, NostrPushError, UnsupportedGatewayError } from "./errors.ts";
-import { type Auth, request, throwIfAborted } from "./http.ts";
+import { type Auth, request as send, throwIfAborted } from "./http.ts";
 import { windowNostrSigner } from "./signer.ts";
 
 /** The JSON form of a browser `PushSubscription` (or a bridge-issued endpoint). */
@@ -236,8 +236,11 @@ export class NostrPushClient {
     this.#signal = opts.signal;
   }
 
-  /** One request with the client-wide and per-call signals and the timeout. */
-  #request<T>(
+  /**
+   * One request with the client-wide and per-call signals and the timeout. Open for modules beside
+   * this class (`updateAuthors`), so that no bundle carries a call it does not make.
+   */
+  request<T>(
     method: string,
     url: string,
     auth: Auth,
@@ -246,7 +249,7 @@ export class NostrPushClient {
     timeoutMs = this.#timeoutMs,
     beforeFetch?: () => Promise<void>,
   ) {
-    return request<T>(this.#fetch, method, url, auth, body, {
+    return send<T>(this.#fetch, method, url, auth, body, {
       signals: [this.#signal, opts.signal],
       timeoutMs,
       ...(beforeFetch ? { beforeFetch } : {}),
@@ -262,7 +265,7 @@ export class NostrPushClient {
     if (this.#metadata && !refresh) {
       return this.#metadata;
     }
-    const { body } = await this.#request<GatewayMetadata>(
+    const { body } = await this.request<GatewayMetadata>(
       "GET",
       `${this.origin}${WELL_KNOWN_PATH}`,
       { type: "none" },
@@ -327,7 +330,7 @@ export class NostrPushClient {
     await Promise.allSettled(
       records.map(async (r) => {
         try {
-          await this.#request(
+          await this.request(
             "DELETE",
             `${r.gateway}/subscriptions/${encodeURIComponent(r.sub)}`,
             { type: "bearer", token: r.token },
@@ -446,7 +449,7 @@ export class NostrPushClient {
     let res: { status: number; body: CreateResponse };
     let listsDeferred = false;
     try {
-      res = await this.#request<CreateResponse>(
+      res = await this.request<CreateResponse>(
         "POST",
         `${api}/subscriptions`,
         this.#nip98(to),
@@ -461,7 +464,7 @@ export class NostrPushClient {
       }
       // Body too large: retry without lists, then send each list alone.
       const { lists: _omit, ...rest } = body;
-      res = await this.#request<CreateResponse>(
+      res = await this.request<CreateResponse>(
         "POST",
         `${api}/subscriptions`,
         this.#nip98(to),
@@ -594,7 +597,7 @@ export class NostrPushClient {
   }
 
   async list(opts: CallOptions = {}): Promise<Entry[]> {
-    const { body } = await this.#request<ListResponse>(
+    const { body } = await this.request<ListResponse>(
       "GET",
       await this.#url("/subscriptions", opts),
       this.#nip98(),
@@ -605,7 +608,7 @@ export class NostrPushClient {
   }
 
   async read(id: string, opts: CallOptions = {}): Promise<Settings> {
-    const { body } = await this.#request<Settings>(
+    const { body } = await this.request<Settings>(
       "GET",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}`, opts),
       this.#nip98(),
@@ -644,7 +647,7 @@ export class NostrPushClient {
     generation: number,
     opts: CallOptions = {},
   ): Promise<Settings> {
-    const { body } = await this.#request<Settings>(
+    const { body } = await this.request<Settings>(
       "PATCH",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}`, opts),
       this.#nip98(),
@@ -684,7 +687,7 @@ export class NostrPushClient {
 
   /** Bearer `POST /lists`: no signer prompt (after follow or mute changes). */
   async updateLists(id: string, lists: NostrEvent[], opts: CallOptions = {}): Promise<void> {
-    await this.#request(
+    await this.request(
       "POST",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/lists`, opts),
       await this.#bearer(id, opts),
@@ -701,7 +704,7 @@ export class NostrPushClient {
     if (!r || r.retired) {
       throw new Error("only the current subscription is renewed");
     }
-    const { body } = await this.#request<RenewResponse>(
+    const { body } = await this.request<RenewResponse>(
       "POST",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/renew`, opts),
       { type: "bearer", token: r.token },
@@ -745,15 +748,15 @@ export class NostrPushClient {
     let res: { body: ReplaceEndpointResponse };
     try {
       if (opts.auth === "nip98") {
-        res = await this.#request("PUT", url, this.#nip98(), body, opts);
+        res = await this.request("PUT", url, this.#nip98(), body, opts);
       } else {
         try {
-          res = await this.#request("PUT", url, await this.#bearer(id, opts), body, opts);
+          res = await this.request("PUT", url, await this.#bearer(id, opts), body, opts);
         } catch (e) {
           if (!(e instanceof NostrPushError && e.code === "origin_change_requires_nip98")) {
             throw e;
           }
-          res = await this.#request("PUT", url, this.#nip98(), body, opts);
+          res = await this.request("PUT", url, this.#nip98(), body, opts);
         }
       }
     } catch (e) {
@@ -805,7 +808,7 @@ export class NostrPushClient {
     let peerLive = false;
     if (peer && !peer.retired) {
       try {
-        const res = await this.#request<ReplaceEndpointResponse>(
+        const res = await this.request<ReplaceEndpointResponse>(
           "PUT",
           `${peer.gateway}/subscriptions/${encodeURIComponent(peer.sub)}/endpoint`,
           { type: "bearer", token: peer.token },
@@ -859,7 +862,7 @@ export class NostrPushClient {
     const bearer = r !== undefined && opts.auth !== "nip98";
     let outcome: "deleted" | "not_found" = "deleted";
     try {
-      await this.#request(
+      await this.request(
         "DELETE",
         url,
         bearer ? { type: "bearer", token: r.token } : this.#nip98(),
@@ -879,7 +882,7 @@ export class NostrPushClient {
   }
 
   async activate(id: string, code: string, opts: CallOptions = {}): Promise<void> {
-    await this.#request(
+    await this.request(
       "POST",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/activate`, opts),
       await this.#bearer(id, opts),
@@ -889,7 +892,7 @@ export class NostrPushClient {
   }
 
   async test(id: string, opts: CallOptions = {}): Promise<void> {
-    await this.#request(
+    await this.request(
       "POST",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/test`, opts),
       await this.#bearer(id, opts),
@@ -900,7 +903,7 @@ export class NostrPushClient {
 
   /** Send only the ids of the user's own self-addressed DM copies; publish after this returns. */
   async suppress(id: string, ids: string[], opts: CallOptions = {}): Promise<void> {
-    await this.#request(
+    await this.request(
       "POST",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/suppress`, opts),
       await this.#bearer(id, opts),
@@ -914,7 +917,7 @@ export class NostrPushClient {
     if (!r) {
       throw new Error("no local token for this subscription");
     }
-    const { body } = await this.#request<TokenResponse>(
+    const { body } = await this.request<TokenResponse>(
       "POST",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/token`, opts),
       { type: "bearer", token: r.token },
@@ -932,7 +935,7 @@ export class NostrPushClient {
     opts: { auth?: "bearer" | "nip98" } & CallOptions = {},
   ): Promise<Diagnostics> {
     const auth = opts.auth === "nip98" ? this.#nip98() : await this.#bearer(id, opts);
-    const { body } = await this.#request<Diagnostics>(
+    const { body } = await this.request<Diagnostics>(
       "GET",
       await this.#url(`/subscriptions/${encodeURIComponent(id)}/relays`, opts),
       auth,
@@ -959,7 +962,7 @@ export class NostrPushClient {
         continue;
       }
       try {
-        await this.#request(
+        await this.request(
           "POST",
           `${api}/subscriptions/${encodeURIComponent(value.sub)}/activate`,
           { type: "bearer", token: r.token },

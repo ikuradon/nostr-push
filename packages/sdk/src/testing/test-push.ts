@@ -1,7 +1,7 @@
 /** A manager wired to the fakes (one "tab"); share parts between calls to model several tabs. */
 import { MemoryRecordStore, type RecordStore } from "@nostr-push/sw/store";
 import { facade, Manager } from "../manager/core.ts";
-import { withSources } from "../manager/sources.ts";
+import { withCoreOptions } from "../manager/sources.ts";
 import type { NostrPush, NostrPushCoreOptions } from "../manager/types.ts";
 import { type Nip9aHooks, type Nip9aPush, type SignatureAsk, withNip9a } from "../nip9a/index.ts";
 import { verifyEvent } from "../verify.ts";
@@ -102,7 +102,7 @@ export const createTestPushWithManager = (
       ...options.platform,
     },
   });
-  const manager = withSources(plain, options.relaySources);
+  const manager = withCoreOptions(plain, options);
   return {
     push: facade(manager),
     manager,

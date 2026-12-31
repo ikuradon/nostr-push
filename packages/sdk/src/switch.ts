@@ -111,10 +111,16 @@ export interface SwitchResult {
   nip9a?: { pubkey: string; done: string[]; missing: string[] }[];
 }
 
+/** What an account may name there: a category it asked for by name is no loss where it is offered. */
+const categoriesOf = ({ preferences: p }: GatewayMetadata): string[] => [
+  ...p.categories,
+  ...(p.opt_in_categories ?? []),
+];
+
 const lossesFor = (pubkey: string, account: SwitchAccount, meta: GatewayMetadata): Loss[] => {
   const out: Loss[] = [];
   for (const c of account.preferences?.categories ?? []) {
-    if (!meta.preferences.categories.includes(c)) {
+    if (!categoriesOf(meta).includes(c)) {
       out.push({ pubkey, type: "category", value: c as Category });
     }
   }
@@ -149,7 +155,7 @@ const narrow = (account: SwitchAccount, meta: GatewayMetadata): SwitchAccount =>
     : undefined;
   const narrowed: PreferencesInput = { ...prefs };
   if (prefs.categories) {
-    narrowed.categories = prefs.categories.filter((c) => meta.preferences.categories.includes(c));
+    narrowed.categories = prefs.categories.filter((c) => categoriesOf(meta).includes(c));
   }
   if (mutes) {
     narrowed.mutes = mutes;

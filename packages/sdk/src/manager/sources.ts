@@ -5,7 +5,7 @@
  */
 import { type GatewayMetadata, type RelaysInput, unsupportedSources } from "@nostr-push/protocol";
 import type { Manager } from "./core.ts";
-import type { RelaySources } from "./types.ts";
+import type { NostrPushCoreOptions, RelaySources } from "./types.ts";
 
 type Wanted = Pick<RelaysInput, "nip65_read" | "fallback" | "dm_relays">;
 
@@ -27,7 +27,7 @@ const wantedAt = (sources: RelaySources, meta: GatewayMetadata): Wanted => {
 };
 
 /** Makes the creates and changes of `m` carry the sources the site asks for. */
-export const withSources = (m: Manager, sources: RelaySources | undefined): Manager => {
+const withSources = (m: Manager, sources: RelaySources | undefined): Manager => {
   if (!sources) {
     return m;
   }
@@ -57,4 +57,14 @@ export const withSources = (m: Manager, sources: RelaySources | undefined): Mana
     return client;
   };
   return m;
+};
+
+/** `m` with what `NostrPushCoreOptions` has beyond the options of `@nostr-push/sdk/manager`. */
+export const withCoreOptions = (
+  m: Manager,
+  { relaySources, optIn, log }: Pick<NostrPushCoreOptions, "relaySources" | "optIn" | "log">,
+): Manager => {
+  const full = withSources(m, relaySources);
+  optIn?.attach(full, log);
+  return full;
 };

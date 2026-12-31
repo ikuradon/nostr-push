@@ -584,3 +584,24 @@ The draft was read once more before this was written: PR #2194 still stands at `
 93. **`message` and `rejected` in the NIP.** The NIP had `message` as the relay's text except with two
     states, but a refused connection or a NIP-11 document has no text to quote. It now says that
     either may speak. `rejected` was an extension of the reference gateway and is in the table now.
+
+## Personal gateways
+
+94. **"Never AUTH" is about the gateway's own key.** The NIP forbade every sign-in at an external relay,
+    because a gateway for strangers has nothing to sign in with but itself, and that is nobody a
+    relay knows. A gateway for one person can be given that person's word. The rule now names the
+    key that may not be used, and says where the user's may.
+95. **`quiet` as the user.** The NIP let only a connection with the read grant claim it. A relay that took
+    the user's sign-in and has nothing says so to the person it would tell, so it counts as covered.
+96. **No new state.** A signer that is silent, refuses or signs something else is `auth-required`, which is
+    true: the relay wants a sign-in and has none. `message` says whose turn it is.
+97. **`user_auth` stands for the mode, not for a pairing.** Whether a signer is there right now would tell
+    everybody who reads the metadata when the owner's messages are not watched. The owner reads it in
+    the diagnostics.
+98. **Fallback relays get no sign-in**, also with the user's word at hand: they are the operator's choice
+    and stand in no list of the user. The same address in the user's own list gets one.
+99. **Open: a fuller push for one's own gateway.** What was read as the user rings without `from` and
+    `preview`, because the NIP keeps them for what the public may read. The body of a push is
+    encrypted for the user's own device, so a personal gateway could put the name and text of a
+    members' post in it and tell nobody new, except where a bridge or a Service Worker keeps
+    more than it should. Nothing is built; it needs a rule in the NIP first, and a word on lock screens.

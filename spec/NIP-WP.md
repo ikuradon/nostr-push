@@ -15,7 +15,8 @@ A **push gateway** is an HTTPS service that watches relays for a user and delive
 - **Gateway identity**: the gateway's HTTPS origin (scheme, host, port). Metadata is served there and gateways are compared by origin.
 - **Bridge**: a Web Push endpoint that forwards the still-encrypted body to a vendor push service (APNs, FCM) for a native app.
 - **Attached relay**: a relay whose operator runs or trusts the gateway and grants it read access (see Relay read grant).
-- **External relay**: any other relay. A gateway MUST NOT send NIP-42 `AUTH` to an external relay.
+- **External relay**: any other relay. A gateway MUST NOT send NIP-42 `AUTH` to an external relay with its own key. Only a personal gateway may answer a challenge there, and only as its user (see Signing in as the user).
+- **Personal gateway**: a gateway that serves one user, with `access` `closed`, and may hold that user's authority to sign in at relays.
 - **Anonymously readable**: an event without a [NIP-70](70.md) `-` tag that the public could read from the relay it came from without authenticating.
 
 ## Discovery
@@ -51,7 +52,7 @@ The gateway serves `GET <origin>/.well-known/nostr-push.json` (`application/json
 - `watches_external`: the gateway opens REQs on relays chosen per user (the question that `refetch` allows is none of them). `accepts_nip9a`: it accepts NIP-9A callbacks, from at most `limits.max_nip9a_relays` relays for each subscription. `attached_relays`: relays it reads with the read grant. At least one event source MUST be offered. `fallback_relays`: extra relays watched when a subscription enables `fallback`. Of each relay list that a subscription enables (`nip65_read`, `dm_relays`) a gateway MAY watch only the first `limits.max_read_relays` relays, in the order of the list event; it reports the others as `not-covered`.
 - `push_origins`: endpoint origins the gateway accepts; `https://*.<suffix>` matches any host ending in `.<suffix>` on the default port only. An exact entry wins over a wildcard, a longer suffix over a shorter. Absent means any origin the gateway's own checks allow. `"proof": true` marks a bridge whose endpoints require a `bridge_proof` (see Bridges). With the feature `bridges` the gateway also accepts bridges that no entry matches.
 - `access`: `open`, `closed` (operator-approved pubkeys, else `403`) or `paid` (else `402`, see `payment_url`).
-- `limits`, `preferences`, `features`: the implemented subset. Clients MUST NOT rely on anything unlisted. `features` values: `activation`, `suppress_all`, `blinded_proof` (takes version 2 of `bridge_proof`), `bridges` (accepts a bridge that is not in `push_origins`); for both see Bridges. `max_body_bytes` SHOULD be at least 524288 (512 KiB).
+- `limits`, `preferences`, `features`: the implemented subset. Clients MUST NOT rely on anything unlisted. `features` values: `activation`, `suppress_all`, `blinded_proof` (takes version 2 of `bridge_proof`), `bridges` (accepts a bridge that is not in `push_origins`); for both see Bridges; `user_auth` (a personal gateway that may sign in to relays as its user). A client that offers a gateway with `user_auth` MUST say so before it registers there, for example "This server signs in to your relays as you." `max_body_bytes` SHOULD be at least 524288 (512 KiB).
 
 A client MUST treat a relay as attached only if the origin of the relay's `push_gateway` equals the gateway's origin and that gateway's `attached_relays` lists the relay back (normalised). Clients MUST let users enter a gateway URL by hand (reduced to its origin), MUST ignore unknown fields, and SHOULD re-read metadata on start.
 
@@ -238,9 +239,9 @@ Each relay entry has a `state` object with one value per filter group the relay 
 | --- | --- | --- |
 | `disconnected` | public, dm | No open connection |
 | `caught-up` | public, dm | `EOSE` received, live; for `dm` only once a DM event was delivered on this connection |
-| `quiet` | dm | Connection authenticated with the read grant, `EOSE` received, no DM yet; covered |
+| `quiet` | dm | Connection authenticated with the read grant, or as the user by a personal gateway, `EOSE` received, no DM yet; covered |
 | `unverified` | dm | Unauthenticated, no `AUTH` challenge, `EOSE` but no DM yet; coverage unknown |
-| `auth-required` | public, dm | The relay answered the REQ with `CLOSED` prefixed `auth-required:`, or sent an `AUTH` challenge that the gateway left unanswered or that failed, and has delivered no event of the group since. A public REQ that reached `EOSE` was answered without a sign-in: a challenge alone does not make it `auth-required`. Also a relay outside the gateway's own whose NIP-11 `limitation` has `auth_required` or `payment_required`, which the gateway therefore did not ask |
+| `auth-required` | public, dm | The relay answered the REQ with `CLOSED` prefixed `auth-required:`, or sent an `AUTH` challenge that the gateway left unanswered or that failed, and has delivered no event of the group since. A public REQ that reached `EOSE` was answered without a sign-in: a challenge alone does not make it `auth-required`. Also a relay outside the gateway's own whose NIP-11 `limitation` has `auth_required` or `payment_required`, which the gateway therefore did not ask. A personal gateway that could not sign in as its user says in `message` why, for example "your signer did not answer" |
 | `rejected` | public, dm | The relay refused the connection or the REQ for another reason than a missing sign-in, or its address may not be opened; not covered |
 | `not-covered` | public, dm | In the user's lists but covered by no source of this gateway, beyond what it can watch, or left alone by it for the time being; `message` then says why |
 | `callback-pending` | callback | Callback issued, challenge not yet fetched |
@@ -253,12 +254,25 @@ A group is covered by `caught-up`, by `quiet` (dm), or by a `callback-verified` 
 
 An attached relay gives its gateway a read grant, a private interface between a relay and its own gateway; only its effects are fixed here. On a connection authenticated (NIP-42) as the gateway `pubkey`, the relay returns AUTH-gated events addressed to the gateway's registered users that it would serve to those users, and answers whether a given event is readable by a given user or by the public. The gateway notifies a user only about events the relay says that user may read (denying when unsure), and treats an event as anonymously readable only if the relay says the public may read it.
 
+## Signing in as the user
+
+Most relays give a gift wrap only to its recipient, after a NIP-42 sign-in, and some give nothing at all without one. Without a read grant or a callback nobody but the user can read there. A **personal gateway** MAY answer the `AUTH` challenge of an external relay **as the user it serves**, with a signer ([NIP-46](46.md)) or a key that the user gave it for this:
+
+- It MUST NOT answer with its own key, and MUST NOT sign in for anybody but the one user it serves.
+- It MUST sign in only at relays of sources which that user's subscription enables and which name a relay of the user (`nip65_read`, `dm_relays`, `extra`): never at a `fallback` relay that none of these names, a discovery relay, a relay that only calls back (`nip9a`), or an address that a redirect or another relay led to.
+- It MUST use what it reads on such a connection for that user alone, and MUST NOT use the connection to ask for anybody else.
+- It MUST ask the signer for nothing but `kind:22242`, and MUST check the answer before it sends it: the user's `pubkey`, id and signature, the kind, empty `content`, a `created_at` close to now, and exactly two tags, `relay` with the URL it connected to and `challenge` with the challenge open on that connection. A challenge that names another relay is signed for the relay it came from.
+- The user can end it at any time, at the signer or at the gateway. The gateway then MUST close what it opened as the user.
+
+A connection that is signed in this way counts in Diagnostics as one with the read grant. What arrives on it was readable for the user, which does not make it anonymously readable: `from` and `preview` stay out unless the public may read the event too.
+
 ## Security and privacy
 
 | Party | Sees |
 | --- | --- |
 | Relay | Which pubkeys the gateway watches; with NIP-9A, the user's `kind:30390` (callback URL, enabled categories), which NIP-9A requires it to serve to nobody but the user |
 | Gateway | Registered pubkeys, endpoints, labels, preferences, relay sets, every matching event (including gift wraps, encrypted) and delivery time; private mutes if shared; DM send timing if `/suppress` is used; links between accounts sharing an endpoint |
+| Whoever holds the machine of a personal gateway | All of the above for one user, and what the user's relays give to nobody else: who gets messages and when, and what is posted where only members read. Gift wraps stay closed. With the way to a signer: may sign in to relays as the user until the user ends it. **With the user's secret key: is the user, for ever** |
 | Push service / bridge | Endpoint, timing, padded size, `TTL`/`Urgency`; never plaintext. A bridge also knows the phone and the gateway's key; the recipient pubkey only if it issues version 1 of `bridge_proof` |
 | Other users | Nothing |
 
@@ -266,4 +280,4 @@ An attached relay gives its gateway a read grant, a private interface between a 
 
 **No traffic outside enabled sources.** A gateway MUST NOT open REQs, fetch events or query lists concerning a user on any relay outside that subscription's enabled sources (the user's write relays and discovery relays included); the question a client allowed with `refetch`, which names an event and not the user and goes to the relay that called, is the only exception. A subscription with only `attached` and `nip9a` sources therefore causes no external queries about the user.
 
-Gateways and bridges MUST NOT log event content, previews, push payloads, private mutes, tokens, callback URLs, `blind` values or full endpoints. The gateway operator is trusted for metadata and for OS notification text; clients MUST verify fetched events before any in-app use. A read grant lets the gateway see AUTH-gated events addressed to users who registered; relays MUST disclose it in their terms and in the NIP-11 `description` (the `push_gateway` field and the `attached_relays` back-link are its machine-readable form). A leaked token lets its holder renew, test, suppress, delete, read diagnostics, submit genuine signed lists, or move delivery to another endpoint at the same push origin, but not read or change preferences; clients rotate it on suspicion.
+Gateways and bridges MUST NOT log event content, previews, push payloads, private mutes, tokens, callback URLs, `blind` values, full endpoints, or anything a personal gateway signs in with (keys, a signer's address and secret, challenges). The gateway operator is trusted for metadata and for OS notification text; clients MUST verify fetched events before any in-app use. A read grant lets the gateway see AUTH-gated events addressed to users who registered; relays MUST disclose it in their terms and in the NIP-11 `description` (the `push_gateway` field and the `attached_relays` back-link are its machine-readable form). A leaked token lets its holder renew, test, suppress, delete, read diagnostics, submit genuine signed lists, or move delivery to another endpoint at the same push origin, but not read or change preferences; clients rotate it on suspicion.

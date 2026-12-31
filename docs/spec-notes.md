@@ -709,8 +709,11 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      no knowledge whether a relay shows all, some or nothing without one. If the sign-in is faster than that
      first answer, what is not seen yet may be either, and is a `gap` if the relay was last read more than a
      minute before. One that is being read when the signer comes was read until then, though its checkpoint
-     may be ten minutes old (86). If the right was gone for more than a minute and is given again, a message
-     that came meanwhile to a relay that refuses everybody without a sign-in is told as a `gap` too (108).
+     may be ten minutes old (86). The limit of that is a connection that is dead without anybody having
+     noticed, for one probe interval at most: it counts as read until the signer came too. A message that was
+     lost on it in that moment may neither ring nor be told, if the sign-in is then faster than the relay's
+     first answer. If the right was gone for more than a minute and is given again, a message that came
+     meanwhile to a relay that refuses everybody without a sign-in is told as a `gap` too (108).
 108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
      them, and who takes the right away should not find it in the database. That holds for each of their
      registrations, also one that is `gone` or has messages turned off, and if nothing runs when the right

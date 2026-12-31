@@ -77,10 +77,12 @@ object (nostr-tools' `verifyEvent` does) needs no `structuredClone`.
   outcome the operation returned with its name in `op`, as in the `log` line (`enable`,
   `setCategories`, `setGateway`, …; `loadGateway` for the gateway load of `start()`), so a page
   can tell a failed gateway load from another failure.
-- `gateway` (`GatewayInfo`: origin, advertised categories, `dmOffered`, …): the device's
+- `gateway` (`GatewayInfo`: origin, advertised categories, `dmOffered`, `features`, …): the device's
   gateway once loaded. It is the truth about the gateway: after a failed load that a later
   upkeep or `setGateway(origin)` recovered, `gateway` is set while `lastOutcome` may still hold
-  the old failure.
+  the old failure. Where `gateway.features` has `user_auth`, the server is one person's own and signs in to
+  their relays as them, so that messages ring too. Before the user turns push on there, say it: "This
+  server signs in to your relays as you."
 - `deviceGateway`: the origin of the gateway this device has live registrations at (of any
   account, also while signed out), loaded or not; `null` without registrations. While it is set
   and `gateway` is `null`, the gateway's metadata did not load: offer "Retry" with

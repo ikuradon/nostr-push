@@ -52,6 +52,11 @@ export interface GatewayInfo {
   /** Whether the gateway takes private mutes (`setPrivateMutes`). */
   privateMutes: boolean;
   /**
+   * What else the gateway says it can do (NIP-WP `features`). With `user_auth` it is somebody's own
+   * and signs in to their relays as them: say so before the user turns push on there.
+   */
+  features: string[];
+  /**
    * Attached relays whose NIP-11 back-link was confirmed (`push_gateway` has this origin and the
    * gateway lists the relay). Empty until the check finished; failures mean not confirmed.
    * Always empty with the app's `relays` (no check runs).

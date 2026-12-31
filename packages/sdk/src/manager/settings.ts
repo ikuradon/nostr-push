@@ -44,6 +44,7 @@ export const gatewayInfo = (origin: string, meta: GatewayMetadata): GatewayInfo 
     (FROM_VALUES as readonly string[]).includes(v),
   ),
   privateMutes: meta.preferences.private_mutes === true,
+  features: meta.features ?? [],
   attachedRelays: [],
 });
 

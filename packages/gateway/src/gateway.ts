@@ -34,6 +34,7 @@ import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
 import { ownerSigner } from "./owner-key.ts";
+import { Pairings } from "./pairing.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { Asker } from "./relay/asker.ts";
@@ -110,6 +111,8 @@ export class Gateway {
    * set or taken away here counts at once.
    */
   readonly signIns: SignIns;
+  /** Their remote signer (NIP-46): how it comes and goes. */
+  readonly pairings: Pairings;
   /** The attached ones among them. */
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
@@ -198,6 +201,14 @@ export class Gateway {
       now: this.now,
       doors,
       signIns: this.signIns,
+    });
+    this.pairings = new Pairings({
+      config,
+      store: this.store,
+      signIns: this.signIns,
+      logger: this.logger,
+      now: this.now,
+      doors,
     });
     if (signer) {
       this.signIns.set(signer);
@@ -323,15 +334,20 @@ export class Gateway {
 
   /**
    * A personal gateway is for one person, and `access` stops only who comes anew. Those who are stored
-   * already, from another mode or another `OWNER`, would be served on with nobody knowing.
+   * already, from another mode or another `OWNER`, would be served on with nobody knowing, and the way
+   * to somebody else's signer would lie there for nothing.
    */
   #onlyTheOwner(): void {
     const { owner } = this.config;
-    const others =
-      owner === undefined ? [] : this.store.listSubscriptions().filter((s) => s.pubkey !== owner);
-    if (others.length > 0) {
+    const others = (pubkeys: string[]) => owner !== undefined && pubkeys.some((p) => p !== owner);
+    if (others(this.store.listSubscriptions().map((s) => s.pubkey))) {
       throw new Error(
         "the database has registrations of others than OWNER: give this gateway its own",
+      );
+    }
+    if (others(this.store.pairedPubkeys())) {
+      throw new Error(
+        "the database has the signer of somebody else than OWNER: give this gateway its own",
       );
     }
   }
@@ -339,6 +355,7 @@ export class Gateway {
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
     this.#onlyTheOwner();
+    this.pairings.resume();
     this.#sweepAfterKeyChange();
     this.#leaveRefusedHosts();
     // Together, or each registration would wait for the disk.
@@ -375,6 +392,7 @@ export class Gateway {
     // First, so that what it has asked the relays is still answered.
     await this.inbox.stop();
     this.asker.stop();
+    this.pairings.stop();
     await this.relays.stop();
     await this.sender.stop();
     this.#stillAlive();

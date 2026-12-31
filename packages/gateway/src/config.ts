@@ -251,6 +251,8 @@ export interface GatewayTiming {
   outsideLingerSeconds: number;
   /** How long a signer has to answer a challenge (seconds). */
   signerTimeoutSeconds: number;
+  /** How long a person has for each step when they pair a signer (seconds). */
+  pairingSeconds: number;
 }
 
 export const DEFAULT_TIMING: GatewayTiming = {
@@ -267,6 +269,7 @@ export const DEFAULT_TIMING: GatewayTiming = {
   anonymousLingerMs: 30000,
   outsideLingerSeconds: 600,
   signerTimeoutSeconds: 20,
+  pairingSeconds: 300,
 };
 
 export const DEFAULT_LIMITS: Required<GatewayLimits> = {

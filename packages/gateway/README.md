@@ -25,7 +25,8 @@ node --env-file=.env packages/gateway/dist/main.js
   storm counters and NIP-98 replay ids. Files from earlier versions are upgraded on open
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
-  Schema 5 keeps the storm counters by class, schema 6 adds the NIP-9A callbacks. An older gateway does not work on an upgraded
+  Schema 5 keeps the storm counters by class, schema 6 adds the NIP-9A callbacks, schema 8
+  the remote signer of a personal gateway. An older gateway does not work on an upgraded
   file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
@@ -677,13 +678,23 @@ In the client turn on direct messages, the relays of your list, those of your me
 to ten more (`extra`). The managed API of the SDK in this repository turns on the relays of your list only;
 for messages an app needs `NostrPushClient` with `relays: { dm_relays: true }`.
 
-**What to sign in with.** A remote signer (NIP-46) is the better way: your key stays where it is, you see what
-is asked for, and you can take the right back. **This version does not speak to one yet.** What there is:
+**What to sign in with.** There are two ways, and only one of them at a time.
 
-`OWNER_KEY_FILE`, a file with your secret key (`nsec1…` or 64 hex digits). **Whoever gets this file is
-you: they can write as you, read your messages, and nothing you do takes that back, for ever.** So does
-whoever gets into the machine, or into a backup that holds the file. Try it with an account made for that
-first, and think twice before you do it with yours. If you do:
+**A remote signer (NIP-46) is the better one**: your key stays where it is, you see what is asked for, and you
+can take the right back. The gateway asks it for the permission `sign_event:22242`, to sign in at
+relays, and for nothing else. Do not allow it more, above all not `nip44_decrypt`: the gateway would not
+use it, but whoever gets into its machine could open your messages with it. The gateway keeps the key
+that the signer knows it by, sealed with `GATEWAY_SECRET_KEY`, the signer's key and its relays. Whoever
+has the database *and* `GATEWAY_SECRET_KEY` can sign in as you until you end the pairing at the signer. A
+new `GATEWAY_SECRET_KEY` ends it here.
+
+**There is no page and no command to pair with yet.** So far only a program that embeds the gateway can do
+it, with `gateway.pairings`: `pair` for a `bunker://` address, `offer` for a `nostrconnect://` one, `unpair`.
+
+**Until then there is `OWNER_KEY_FILE`**, a file with your secret key (`nsec1…` or 64 hex digits). **Whoever
+gets this file is you: they can write as you, read your messages, and nothing you do takes that back, for
+ever.** So does whoever gets into the machine, or into a backup that holds the file. Try it with an
+account made for that first, and think twice before you do it with yours. If you do:
 
 ```sh
 umask 077; cat > owner.key      # paste the key, Enter, Ctrl-D: it is in no shell history
@@ -703,25 +714,35 @@ a connection that asks for you alone; beside it stays the anonymous one. A post 
 rings with name and text, any other one without. A message always rings without: the gateway cannot open
 it.
 
-**How often.** Once for each connection to such a relay, and one holds for as long as both ends are up. A
-relay that never has enough gets six at once, then one in ten minutes.
+**How often.** Once for each connection to such a relay, and one holds for as long as both ends are up. Ten
+relays that want a sign-in ask your signer ten times when the gateway starts, and once more for each
+connection that is lost: ten a day if each is lost once a day. Let the signer always allow this one
+kind, and you see none of them. A relay that never has enough gets six at once, then one in ten minutes.
+A signer that is off is asked ten times for each relay on the first day, and four times on each day after
+it. Each question runs out after five minutes, so there is one for each relay at most when it wakes.
 
 **When it does not work** the diagnostics of your client say `auth-required` with the reason: "you have given this
-server no signer", "your signer did not answer", or what the relay said. Posts that need no sign-in go on
-ringing. "Send a test notification" tries again at once; by itself the gateway does so after 5 minutes, then
-twice as long each time, up to 6 hours. `nostr_push_signer_questions_total` counts how it went.
+server no signer", "your signer did not answer", "your signer cannot be reached" (none of its relays answers),
+"your signer refused", or what the relay said. Posts that need no sign-in go on ringing. "Send a test
+notification" tries again at once: have the signer open when you tap it, an answer counts for 20 seconds.
+By itself the gateway tries after 5 minutes, then twice as long each time, up to 6 hours, and after a "no"
+never. `nostr_push_signer_questions_total` counts how it went.
 
-**To end it**, take `OWNER_KEY_FILE` out, delete the file and restart: the gateway signs in nowhere, and
-forgets how far it had read as you. It cannot forget the key for whoever has copied it.
+**To end it** with a signer, end the pairing here: the key it knew the gateway by is deleted, and what was
+signed in closes at once, also while the signer is away. Taking the right away at the signer counts too, and
+is what counts if the machine is lost; what is signed in by then stays so until its connection ends.
+With a file, take `OWNER_KEY_FILE` out, delete the file and restart. Either way the gateway signs in nowhere
+any more, and forgets how far it had read as you. It cannot forget the secret key for whoever has copied it.
 
 **What whoever holds the machine can read**: when you get a message and at which relay, but not from whom or
 what it says (an old one, `kind:4`, shows from whom); whom you follow and mute, as far as your settings need
 it; posts of the closed relays you read, as they arrive; and with the file all that you can. The relays see
-your sign-in come from this address.
+your sign-in come from this address. The relays of your signer see that this gateway asks it something, and
+when, but not what.
 
 ## Not yet
 
-Remote signers (NIP-46), zaps, words, hashtags and conversations in private mutes, `/suppress`
-(account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
+A page and commands to pair a remote signer with, zaps, words, hashtags and conversations in private
+mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

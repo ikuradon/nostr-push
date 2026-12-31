@@ -45,8 +45,10 @@ ${
     ? `<li>It keeps one or two connections to your relay, and asks only for new posts and messages that name this
 person (<code>#p</code>), and once a day for their own public lists.</li>
 <li>Where your relay asks for a sign-in, it may sign in as this person, who gave it the right to, on a
-connection of its own. It never signs in as anybody else, writes nothing to your relay, and passes nothing
-on but a notification to this person.</li>`
+connection of its own. It never signs in as anybody else, writes no posts to your relay, and passes nothing
+on but a notification to this person.</li>
+<li>If this is a relay of their remote signer (NIP-46), it writes there too: sealed questions for that signer
+(<code>kind:24133</code>), a few a day, on one connection that stays open.</li>`
     : `<li>It keeps one connection to your relay for all its users together, and asks only for new posts that
 name one of them (<code>#p</code>), and once a day for their own public lists.</li>
 <li>It never signs in, writes nothing to your relay, and passes nothing on but a notification to the

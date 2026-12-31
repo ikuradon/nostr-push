@@ -394,6 +394,13 @@ export interface RelaySources {
   nip65Read?: boolean;
   /** The public relays the operator chose (`fallback_relays` in the gateway's metadata). */
   fallback?: boolean;
+  /**
+   * The relays the user gets messages at (their `kind:10050`: pass it to `updateLists`), for as
+   * long as `dm` is on. Few relays show messages without a sign-in, so this is for a gateway of
+   * one's own, whose `features` have `user_auth`. Tell its user first: "This server signs in to
+   * your relays as you."
+   */
+  dmRelays?: boolean;
 }
 
 /** Options of `@nostr-push/sdk/manager/core`'s `createNostrPush`: the verifier is required. */

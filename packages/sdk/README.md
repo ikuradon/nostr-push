@@ -306,8 +306,9 @@ never stores them: only a salted digest is persisted, the list is kept in memory
 ### Relays that do not know the push server
 
 A push server normally reads the relays it is attached to. One with `watches_external` in its metadata
-also reads relays that do not know it: those the user reads (their `kind:10002`), and public ones its
-operator chose. Nothing of that is on unless your site asks for it:
+also reads relays that do not know it: those the user reads (their `kind:10002`), public ones its
+operator chose, and at some servers those of the user's messages. Nothing of that is on unless your site asks
+for it:
 
 ```ts
 import { createNostrPush } from "@nostr-push/sdk/manager/core";
@@ -327,7 +328,13 @@ const push = createNostrPush({
 - **The relay list.** Pass the user's `kind:10002` to `updateLists`, as the other lists. It goes along
   after the create, and again when it changed. Until the server has one, `state.lists.missing` holds
   `10002`.
-- **Say it to the user**: the relays on their list, and the operator's, then learn that this server
+- **Messages** need `dmRelays: true` as well: the relays at which the user gets their messages (their
+  `kind:10050`; pass it to `updateLists` too). They are read while the user has messages on (`setDm`). A
+  server that does not offer messages is not asked for them. Most relays show a closed message to its receiver
+  alone, after a sign-in, so this is for a push server of one's own, with `user_auth` in
+  `state.gateway.features`. Say it before the user turns push on there: "This server signs in to your
+  relays as you."
+- **Say it to the user**: the relays on their lists, and the operator's, then learn that this server
   watches their key. Which relays are read, and what one answers, is in the diagnostics
   (`client.diagnostics(id)` in `withClient`).
 - **Clicks.** An event that only a relay of the operator's list has is not found after a click: the SDK

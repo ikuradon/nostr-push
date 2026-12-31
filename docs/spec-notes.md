@@ -873,3 +873,7 @@ judge it, and without one its metadata have no such field, so they are to the by
 148. **A group of its own in the diagnostics.** Counted as `public`, a relay without room for these posts would make
      `readiness.public` `degraded` although every answer to the user arrives. The third member is there only while
      `post` is on, so a client from before never sees it.
+149. **Relays for messages in the SDK.** The metadata do not say whether a gateway takes `dm_relays` (78). The managed
+     API (`relaySources: { dmRelays: true }`) sends it where `watches_external` is on and `dm` is offered. That is
+     exact for a personal gateway. One that gets messages from its own relays alone, and watches outside relays for
+     posts, answers `unsupported`; nothing is stored, and the next change of the settings brings the source again.

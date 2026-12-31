@@ -343,6 +343,34 @@ describe("a relay that asks too much", () => {
   });
 });
 
+it.each(["at once", "after a while"])(
+  "a relay that says 'restricted' before the sign-in, answered %s, is not left for it",
+  async (when) => {
+    const r = await relay();
+    const no =
+      "restricted: this relay does not serve kind-4 to unauthenticated users, does your client implement NIP-42?";
+    r.refuseReq = (_id, filters, authed) =>
+      authed === undefined && filters.some((f) => f.kinds?.includes(4)) ? no : undefined;
+    signer.does = when === "at once" ? "sign" : "hold";
+    await start();
+    const p = await me([], [r]);
+    if (signer.does === "hold") {
+      await they.says(p, r, "dm", no);
+      expect((await stateAt(p, r, "dm"))[0]).toBe("auth-required");
+      signer.release();
+    }
+    await becomes(p, r, "dm", "quiet");
+    const message = wrap();
+    r.publish(message);
+    await waitFor(() => told(p).includes(message.id));
+    expect([r.connections, signer.asked.length]).toEqual([1, 1]);
+    // Now it means them.
+    r.closeSubs("rp:", "restricted: not for you");
+    await becomes(p, r, "dm", "rejected");
+    await waitFor(() => r.openConnections === 0);
+  },
+);
+
 it("a text of a kilobyte is no challenge, and does not get to the signer", async () => {
   const r = await relay();
   await start();

@@ -790,6 +790,9 @@ export class RelayWatcher {
     if (!patience || isSubscriptionLimitMessage(message)) {
       return;
     }
+    if (this.#beforeSignIn(message)) {
+      return;
+    }
     const signIn =
       refused?.group === "public" &&
       message.startsWith("auth-required:") &&
@@ -820,6 +823,20 @@ export class RelayWatcher {
     if (idle) {
       this.main.hangUp();
     }
+  }
+
+  /**
+   * Whether a relay says "restricted" to a person who is not signed in there yet, as some do in place of
+   * `auth-required:`. It is no refusal then: their sign-in is on its way, or fails and says so.
+   */
+  #beforeSignIn(message: string): boolean {
+    const { challenged, state } = this.priv;
+    return (
+      this.#outside?.person !== undefined &&
+      challenged &&
+      state !== "authenticated" &&
+      /\brestricted\b/i.test(message)
+    );
   }
 
   #refused(state: GroupState, retryAfter?: number): void {
@@ -2443,7 +2460,7 @@ export class RelayWatcher {
       this.#capture = undefined;
       return;
     }
-    if (!auth) {
+    if (!auth && !this.#beforeSignIn(message)) {
       // rate-limited:, error:, … : retry with backoff (auth-required waits for a new AUTH).
       for (const r of live) {
         this.#scheduleRetry(r.key);
@@ -2621,7 +2638,8 @@ export class RelayWatcher {
         : { state: "connected", message: null };
     }
     if (r.closed !== null) {
-      return r.closed.startsWith("auth-required:") && !r.delivered
+      const wanted = r.closed.startsWith("auth-required:") || this.#beforeSignIn(r.closed);
+      return wanted && !r.delivered
         ? { state: "auth-required", message: r.closed }
         : { state: "rejected", message: r.closed };
     }

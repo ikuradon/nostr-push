@@ -632,6 +632,7 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 | No relay of a remote signer is there | nothing | failed after 20 s | nothing | nothing | user: not asked until one is back |
 | `OK` true for our event | | | signed in; every REQ goes out anew | | |
 | `OK` false for our event | | | failed | | |
+| user: `CLOSED restricted:` to a REQ | a refusal, as at any outside relay | as `auth-required:` | as `auth-required:` | a refusal, as at any outside relay | as `auth-required:` |
 | `CLOSED auth-required:` to a REQ, or an `EOSE` that says there is more after a sign-in | the REQ waits for a challenge | it is sent anew once signed in | the same | user: asking, with the challenge that was kept or the next new one. own: the REQ waits for a challenge | it waits |
 | Time passes until the signer may be asked | | | | | user: asking. own: nothing |
 | The socket closes | ends | the question is dropped | ends | ends | ends |
@@ -641,6 +642,9 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
   sent on another, and nothing for a challenge that is not good any more.
 - Every new question makes a new epoch. A REQ from an earlier epoch never moves a checkpoint.
 - A relay that takes `AUTH` and never says `OK` leaves it at "sent": nothing counts, until the socket closes.
+- "Restricted" is what some relays say to whoever is not signed in ("does not serve kind-4 to unauthenticated
+  users"). Taken for a refusal, it ended the connection on which the signer was being asked, each time anew.
+  Said after the sign-in, it means the user. Said before any challenge, there is nothing to sign.
 
 100. **A challenge that names another relay.** It is a text like any other. The `relay` tag is the address we
      connected to, so what is signed is worth nothing at the relay it names, unless that one does not look

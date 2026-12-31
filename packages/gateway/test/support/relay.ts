@@ -113,7 +113,9 @@ export class TestRelay {
   holdReqs: ((subId: string) => boolean) | undefined;
   readonly held: { subId: string; send: () => void }[] = [];
   /** The `CLOSED` text for a REQ this relay does not take, if it is one. */
-  refuseReq: ((subId: string, filters: Filter[]) => string | undefined) | undefined;
+  refuseReq:
+    | ((subId: string, filters: Filter[], authed: string | undefined) => string | undefined)
+    | undefined;
   /** Connections accepted so far. */
   connections = 0;
   /** The relay's public service URL: when set, AUTH must carry it as the `relay` tag. */
@@ -354,7 +356,7 @@ export class TestRelay {
         const subId = rest[0] as string;
         const filters = rest.slice(1) as Filter[];
         this.reqs.push({ authed: c.authed, subId, filters });
-        const no = this.refuseReq?.(subId, filters);
+        const no = this.refuseReq?.(subId, filters, c.authed);
         if (no !== undefined) {
           ws.send(JSON.stringify(["CLOSED", subId, no]));
           return;

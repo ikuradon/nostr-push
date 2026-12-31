@@ -2726,16 +2726,17 @@ export class RelayWatcher {
     return { state: "caught-up", message: null };
   }
 
-  /** Whether every REQ of a subscription has caught up here, or those for one group. */
+  /** Whether every REQ of a subscription has caught up here and is open, or those for a group it is read for. */
   covers(subId: string, group?: FilterGroup): boolean {
     const sub = this.#subs.get(subId);
+    const needed = sub && this.required(sub).filter((n) => !group || n.group === group);
     return (
-      sub !== undefined &&
-      this.required(sub).every(
-        (n) =>
-          (group !== undefined && n.group !== group) ||
-          this.#reqs.get(this.#key(n.group, n.conn, subId))?.covered === true,
-      )
+      needed !== undefined &&
+      (!group || needed.length > 0) &&
+      needed.every((n) => {
+        const r = this.#reqs.get(this.#key(n.group, n.conn, subId));
+        return r?.covered === true && r.closed === null;
+      })
     );
   }
 

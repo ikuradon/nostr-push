@@ -8,6 +8,7 @@ import { KeySigner } from "../src/signer.ts";
 import { note, sleep, waitFor } from "./support/harness.ts";
 import { asked, listOf, mention, on } from "./support/outside.ts";
 import { personalWorld, pk, sk } from "./support/person.ts";
+import type { TestRelay } from "./support/relay.ts";
 import { MadeUpSigner } from "./support/signer.ts";
 
 const { world, relay, membersOnly, diagnostics, at, told, me, wrap, ...they } = personalWorld();
@@ -21,7 +22,8 @@ beforeEach(() => {
   ahead = 0;
 });
 
-const options = (): GatewayOptions => ({ signer, now: () => unixNow() + ahead });
+const unpaired = (): GatewayOptions => ({ now: () => unixNow() + ahead });
+const options = (): GatewayOptions => ({ signer, ...unpaired() });
 const settings = (over: ConfigInput = {}): ConfigInput => on({ owner: pk, ...over });
 const start = (over: ConfigInput = {}) => world.h.start(settings(over), options());
 
@@ -414,8 +416,7 @@ describe("a relay that sends a challenge and shows messages to everybody", () =>
     r.servesAnyway = true;
     return r;
   };
-  const startWith = (has: boolean) =>
-    world.h.start(settings(quick), { now: options().now, ...(has ? { signer } : {}) } as never);
+  const startWith = (has: boolean) => world.h.start(settings(quick), has ? options() : unpaired());
 
   it.each([
     ["comes", false, true],
@@ -527,6 +528,84 @@ it("a message that a new relay had already, and another one still owes, is told 
   await becomes(p, added, "dm", "caught-up");
   expect(told(p)).not.toContain(message.id);
   expect((await diagnostics(p)).gap?.from).toBeLessThanOrEqual(unixNow());
+});
+
+describe("two relays for messages, of which one signs them in later than the other", () => {
+  /** How far they were read without a sign-in. */
+  const openly = (r: TestRelay, conn = "priv-u"): number | undefined =>
+    world.h.gateway.store.allCheckpoints().find((c) => c.relay === r.url && c.conn === conn)
+      ?.checkpoint;
+  const both = async () => {
+    const [first, second] = [await relay(), await relay()];
+    // It has lain there for a while, and the other relay has never had it.
+    first.store(wrap());
+    return [first, second] as const;
+  };
+
+  it("nothing was missed when they are registered", async () => {
+    const [first, second] = await both();
+    signer.does = "hold";
+    await start();
+    const p = await me([], [first, second]);
+    await waitFor(() => signer.asked.length === 2 && openly(first) && openly(second));
+    signer.release(first.url);
+    await becomes(p, first, "dm", "caught-up");
+    signer.release(second.url);
+    await becomes(p, second, "dm", "quiet");
+    expect(await diagnostics(p)).toMatchObject({ gap: null, readiness: { dm: "ok" } });
+  });
+
+  it("nor when their signer is paired, also if a relay is slow to connect", async () => {
+    const [first, second] = await both();
+    await world.h.start(settings(), unpaired());
+    const p = await me([], [first, second]);
+    await waitFor(() => openly(first, "anon") && openly(second, "anon"));
+    // Checkpoints of quiet relays move every ten minutes only.
+    ahead = 300;
+    signer.does = "hold";
+    second.holdReqs = (id) => id.startsWith("rp:");
+    world.h.gateway.signIns.set(signer);
+    await waitFor(() => signer.asked.length === 2 && second.held.length > 0);
+    signer.release(first.url);
+    await becomes(p, first, "dm", "caught-up");
+    second.holdReqs = undefined;
+    second.releaseHeld();
+    signer.release(second.url);
+    await becomes(p, second, "dm", "quiet");
+    expect(await diagnostics(p)).toMatchObject({ gap: null, readiness: { dm: "ok" } });
+  });
+
+  it("a message that one has held back for hours, and that a new one shows, is told as a gap", async () => {
+    const [owes, added] = [await relay(), await relay()];
+    added.servesAnyway = true;
+    signer.does = "hold";
+    await start({ timing: { signerTimeoutSeconds: 0.2, probeIntervalSeconds: 0.1 } });
+    const p = await me([], [owes]);
+    const began = unixNow();
+    await waitFor(() => questions("silent") === 1);
+    // It came in the second hour, and is dated more than two days before the new relay is read.
+    const hours = 3600;
+    const dated = began + 4.5 * hours - 2 * 86400;
+    const message = note(TEST_SECRET_KEYS.bob, [["p", pk]], "sealed", dated, 1059);
+    owes.store(message);
+    added.store(message);
+    ahead = 5 * hours;
+    await waitFor(() => (openly(owes) ?? 0) >= began + 5 * hours);
+    await world.h.bearer(p.token, "POST", `/subscriptions/${p.id}/lists`, {
+      lists: [listOf(sk, [owes, added], unixNow() + 5, 10050)],
+    });
+    await waitFor(() => openly(added) && questions("silent") === 3);
+    await sleep(100);
+    signer.does = "sign";
+    await test(p);
+    await becomes(p, owes, "dm", "caught-up");
+    await becomes(p, added, "dm", "caught-up");
+    expect(told(p)).not.toContain(message.id);
+    const { gap, readiness } = await diagnostics(p);
+    expect(gap?.from).toBeLessThanOrEqual(began);
+    expect(gap?.until).toBeGreaterThanOrEqual(began + 5 * hours);
+    expect(readiness.dm).toBe("degraded");
+  });
 });
 
 describe("a relay that asks too much", () => {

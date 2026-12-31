@@ -309,6 +309,10 @@ export class WatchSet {
       return;
     }
     const now = this.#d.now();
+    if (this.#config.owner !== undefined) {
+      // Before anybody leaves: whether a relay is being read tells how far it was.
+      this.#dropSides(sub.id, relays, wishes);
+    }
     const wanted = new Set(wishes.map(placeOf));
     for (const p of this.#places.values()) {
       if (p.wanted.has(sub.id) && !wanted.has(p.key)) {
@@ -322,9 +326,6 @@ export class WatchSet {
       } else if (!listOnly && p.leaving.has(sub.id)) {
         this.#leave(p, sub.id);
       }
-    }
-    if (this.#config.owner !== undefined) {
-      this.#dropSides(sub.id, relays, wishes);
     }
     for (const wish of wishes) {
       const { url, person, groups } = wish;
@@ -398,7 +399,9 @@ export class WatchSet {
         if (!here.some((w) => w.person === undefined)) {
           const openly = read("anon");
           if (openly !== undefined) {
-            this.#store.advanceCheckpoint(id, url, g, "priv-u", openly);
+            // The checkpoint of a quiet relay is minutes old, though nothing was missed since.
+            const until = this.#places.get(url)?.watcher?.covers(id, g) ? this.#d.now() : openly;
+            this.#store.advanceCheckpoint(id, url, g, "priv-u", until);
           }
           this.#store.dropCheckpoints(id, url, g, "anon");
         }
@@ -410,6 +413,10 @@ export class WatchSet {
    * Since when another relay than `here` has not brought the messages of a registration that it was read for,
    * or is to be read for once its person has signed in; `Infinity` if none owes any. What a new relay has
    * already may be one of those.
+   *
+   * One that has not signed them in yet owes from where that will begin, unless it was a moment ago: of two
+   * relays one is always the first. How far it was read without a sign-in moves on meanwhile and says
+   * nothing, since it may hold messages back.
    *
    * A gateway for many tells nobody: most often nothing was missed, and a `gap` stays for good.
    */
@@ -428,11 +435,11 @@ export class WatchSet {
       }
       const read = (conn: ConnRole) => this.#store.getCheckpoint(id, url, "dm", conn);
       const wanted = read("priv-b") ?? Number.POSITIVE_INFINITY;
+      const begins = Math.min(wanted, read("priv-u") ?? wanted);
       return (
         read("priv") ??
         read("anon") ??
-        read("priv-u") ??
-        (this.#d.now() - wanted > A_MOMENT ? wanted : Number.POSITIVE_INFINITY)
+        (this.#d.now() - begins > A_MOMENT ? begins : Number.POSITIVE_INFINITY)
       );
     });
     return Math.min(...since);

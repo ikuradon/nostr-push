@@ -12,7 +12,7 @@ export class MadeUpSigner implements AuthSigner {
   /** Signs another event than the one it was asked for. */
   instead: ((t: EventTemplate) => unknown) | undefined;
   reachable = true;
-  #held: (() => void)[] = [];
+  #held: { relay: string; answer: () => void }[] = [];
 
   constructor(sk: Uint8Array) {
     this.#sk = sk;
@@ -26,16 +26,16 @@ export class MadeUpSigner implements AuthSigner {
     }
     const template = signInTemplate(relay, challenge);
     if (this.does === "hold") {
-      await new Promise<void>((resolve) => this.#held.push(resolve));
+      await new Promise<void>((answer) => this.#held.push({ relay, answer }));
     }
     return this.instead ? this.instead(template) : finalizeEvent(template, this.#sk);
   }
 
-  /** Answers everything it was asked and left lying. */
-  release(): number {
-    const held = this.#held;
-    this.#held = [];
-    for (const answer of held) {
+  /** Answers what it was asked and left lying, about one relay or all. */
+  release(about?: string): number {
+    const held = this.#held.filter((h) => about === undefined || h.relay === about);
+    this.#held = this.#held.filter((h) => !held.includes(h));
+    for (const { answer } of held) {
       answer();
     }
     return held.length;

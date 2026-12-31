@@ -526,9 +526,13 @@ The draft was read once more before this was written: PR #2194 still stands at `
     They are seen for the whole registration, so that no copy rings from elsewhere. But if a relay that was
     read before is away, or waits for a phone that sleeps (107), one of them may be what it got meanwhile,
     and it does not ring from there any more. A personal gateway tells that as a `gap` too, if the date of
-    the message allows it. A gateway for many tells nobody, so there such a message is lost without a word:
-    whether there was one cannot be known, most often there was none, and a `gap` never clears (17). To let
-    it ring, the seen ids would have to say where they were found.
+    the message allows it: since the relay was last read, or, where the person was never signed in, since
+    that was wanted. What such a relay shows without a sign-in does not count, because it may hold others
+    back, and one that never asks for a sign-in is no exception. One that has waited for less than a minute
+    owes nothing yet: of two new relays one is always the first, and nothing was missed. A gateway for many
+    tells nobody, so there such a message is lost without a word: whether there was one cannot be known,
+    most often there was none, and a `gap` never clears (17). To let it ring, the seen ids would have to say
+    where they were found.
 76. **Lists and readiness.** The NIP wants "no list the group needs" missing, and says which only for
     relays without outside sources. Read here: the relay list of an enabled source, and
     `kind:3` where `follows` is used. A missing mute list does not count, because a client cannot
@@ -697,12 +701,15 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      and the first sign-in lies a person who has to find their phone, and not only a connection. Dates are
      blurred into the past, never into the future: a gift wrap dated after the moment is new, and rings. One
      dated in the two days before it may be either. It does not ring, and if the first sign-in took more
-     than a minute it is told as a `gap`, without the hour of note 75. Where there is none, nothing was
-     missed, and no `gap` stays for ever. The exception is a relay that answers for messages without a sign-in
-     too. What it had was seen when it first did, so what it shows that way later is new, and rings: after
-     a lost connection, a restart, or a signer that came meanwhile. A connection is always asked before the
-     sign-in, so this needs no knowledge whether a relay shows all, some or nothing without one. If the
-     sign-in is faster than that first answer, what is not seen yet may be either, and is a `gap`.
+     than a minute it is told as a `gap`, without the hour of note 75. Where there is no such message at a
+     relay, its sign-in leaves no `gap`, unless it took nearly two days: the question cannot reach back that
+     far then (17). The exception is a relay that answers for messages without a sign-in too. What it had was
+     seen when it first did, so what it shows that way later is new, and rings: after a lost connection, a
+     restart, or a signer that came meanwhile. A connection is always asked before the sign-in, so this needs
+     no knowledge whether a relay shows all, some or nothing without one. If the sign-in is faster than that
+     first answer, what is not seen yet may be either, and is a `gap` if the relay was last read more than a
+     minute before. One that is being read when the signer comes was read until then, though its checkpoint
+     may be ten minutes old (86).
 108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
      them, and who takes the right away should not find it in the database. Where the relay has also
      answered without the sign-in, it is asked so from then on, and that goes on where the reading was; the

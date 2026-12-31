@@ -4,7 +4,8 @@
  */
 import type { GatewayConfig } from "../config.ts";
 
-const escaped = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const escaped = (text: string): string =>
+  text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** A contact that can be followed becomes a link. */
 const linked = (contact: string): string =>

@@ -129,6 +129,11 @@ export interface GatewayConfig {
    * setting: `owner-key.ts` alone reads it.
    */
   ownerKeyFile: string | undefined;
+  /**
+   * `SIGNER_RELAYS`: where the owner's remote signer can meet this gateway, for an address the gateway
+   * makes (`nostrconnect://`). The setup page proposes them, and none is used unless its reader agrees.
+   */
+  signerRelays: string[];
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -722,6 +727,7 @@ export const makeConfig = (
     createsPerHour,
     owner: c.owner,
     ownerKeyFile: c.ownerKeyFile,
+    signerRelays: c.signerRelays ?? [],
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -834,6 +840,7 @@ export const loadConfig = (
     maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
     ...(owner === undefined ? {} : { owner }),
     ...(env.OWNER_KEY_FILE ? { ownerKeyFile: env.OWNER_KEY_FILE } : {}),
+    signerRelays: list(env.SIGNER_RELAYS),
     ...(owner === undefined || env.ACCESS
       ? { access: env.ACCESS === "closed" ? ("closed" as const) : ("open" as const) }
       : {}),

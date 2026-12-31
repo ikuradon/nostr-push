@@ -2,6 +2,7 @@
  * Composition of the reference gateway: attached relays that it reads, relays that call it
  * (NIP-9A), and outside relays that it reads for whoever wants it (`watches_external`).
  */
+import { rmSync } from "node:fs";
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -28,6 +29,7 @@ import { type GatewayConfig, offersDm } from "./config.ts";
 import {
   type CallbackFault,
   type ConnRole,
+  databaseFiles,
   keepPrivate,
   Store,
   type SubscriptionRow,
@@ -35,7 +37,9 @@ import {
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
+import { addSetup } from "./http/setup.ts";
 import { Inbox } from "./inbox.ts";
+import { keysFileOf } from "./instance-keys.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
@@ -51,6 +55,7 @@ import { SignIns } from "./relay/sign-in.ts";
 import { enabledGroups, readsOutside } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
 import type { RelayWatcher } from "./relay/watcher.ts";
+import { Setup } from "./setup.ts";
 import type { AuthSigner } from "./signer.ts";
 import { Verifier } from "./verified.ts";
 
@@ -77,6 +82,8 @@ export interface GatewayOptions {
   now?: () => number;
   /** Signs in as the person of a personal gateway (`config.owner`). */
   signer?: AuthSigner;
+  /** Its owner had everything deleted: this gateway has stopped, and the program should end. */
+  onWiped?: () => void;
 }
 
 /** What signs in as the owner of a personal gateway. Two ways would hide which one was used. */
@@ -119,17 +126,22 @@ export class Gateway {
   readonly signIns: SignIns;
   /** Their remote signer (NIP-46): how it comes and goes. */
   readonly pairings: Pairings;
+  /** What the owner of a personal gateway sees and does at `/setup`. */
+  readonly setup: Setup | undefined;
   /** The attached ones among them. */
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
   readonly startedAt: number;
   #maintenance: NodeJS.Timeout | undefined;
+  readonly #onWiped: () => void;
+  #wiped: Promise<void> | undefined;
 
   constructor(config: GatewayConfig, opts: GatewayOptions = {}) {
     // First of all: a key that others can read stops everything.
     const signer = signerOf(config, opts.signer);
     this.config = config;
+    this.#onWiped = opts.onWiped ?? (() => {});
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
     this.startedAt = this.now();
     this.logger = opts.logger ?? createLogger({ level: config.logLevel, salt: config.logSalt });
@@ -218,6 +230,7 @@ export class Gateway {
       logger: this.logger,
       now: this.now,
       doors,
+      onPaired: () => this.setup?.paired(),
     });
     if (signer) {
       this.signIns.set(signer);
@@ -251,6 +264,14 @@ export class Gateway {
       health: () => this.health(),
       metricsText: () => this.metricsText(),
     });
+    const { owner } = config;
+    if (owner !== undefined) {
+      const { store, now, logger, pairings, signIns } = this;
+      const diagnostics = (sub: SubscriptionRow) => this.diagnostics(sub);
+      this.setup = new Setup({ config, owner, store, pairings, signIns, diagnostics, now });
+      const wipe = () => void this.wipe();
+      addSetup(router, { config, owner, store, setup: this.setup, logger, now, wipe });
+    }
     this.server = createServer({
       router,
       origin: config.origin,
@@ -410,6 +431,32 @@ export class Gateway {
   }
 
   /**
+   * Leaves nothing of a personal gateway: its pairing, its registrations, the database and the keys it
+   * made itself. What the operator has set by hand is not ours to delete.
+   */
+  wipe(): Promise<void> {
+    // Once, however often somebody clicks.
+    this.#wiped ??= this.#wipe();
+    return this.#wiped;
+  }
+
+  async #wipe(): Promise<void> {
+    const { dbPath } = this.config;
+    // The signer is told while there still is a connection to it.
+    this.pairings.unpair();
+    try {
+      await this.stop();
+    } finally {
+      const keys = keysFileOf(dbPath);
+      for (const file of [keys, `${keys}.new`, ...databaseFiles(dbPath)]) {
+        rmSync(file, { force: true });
+      }
+    }
+    this.logger.info("everything deleted by the owner");
+    this.#onWiped();
+  }
+
+  /**
    * After more than an hour without taking calls, relays' retries come too late to be told: each
    * subscription they call for gets a `gap` (GUIDE §1.4 rule 7). The time the operator had
    * callbacks turned off counts too.
@@ -528,6 +575,8 @@ export class Gateway {
         this.enqueueControl(sub, expiringPayload(sub.pubkey, sub.id, sub.expires_at));
       }
     }
+    this.pairings.noticeEnd();
+    this.store.pruneSetupAccess(now);
     this.store.pruneSeen(now - timing.seenRetentionSeconds);
     this.store.pruneNip98(now);
     this.inbox.sweep();

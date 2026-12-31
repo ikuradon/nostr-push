@@ -238,9 +238,14 @@ export class PersonSignIn implements SignIn {
     }
   }
 
-  /** They tapped something: what was given up is asked for at once. */
-  userIsThere(): void {
-    this.#there = this.#open === undefined;
+  /**
+   * They tapped something for it: what was given up is asked for at once. If they have only come by
+   * (`tapped` is false), a no stays one.
+   */
+  userIsThere(tapped: boolean): void {
+    if (this.#open === undefined && (tapped || !this.#refused)) {
+      this.#there = true;
+    }
   }
 
   #ended(result: "signed" | SignInFailed["reason"]): void {
@@ -354,12 +359,15 @@ export class SignIns {
     return known;
   }
 
-  /** The person is at their device: what their signer left open or refused is asked again now. */
-  userIsThere(pubkey: string): void {
+  /**
+   * The person is at their device: what their signer left open is asked again now, and what it refused
+   * if they `tapped` for it.
+   */
+  userIsThere(pubkey: string, tapped = true): void {
     const person = this.#people.get(pubkey);
     person?.signer.userIsThere?.();
     for (const signIn of person?.at.values() ?? []) {
-      signIn.userIsThere();
+      signIn.userIsThere(tapped);
     }
   }
 }

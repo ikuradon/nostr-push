@@ -155,6 +155,8 @@ export interface PairingsDeps extends LineDeps {
   store: Store;
   signIns: SignIns;
   logger: Logger;
+  /** A signer has been paired. */
+  onPaired?: () => void;
 }
 
 /** What a setup page has to know. */
@@ -289,6 +291,18 @@ export class Pairings {
     }
   }
 
+  /** Ends a try that is under way. The signer that is there stays. */
+  stopTrying(): void {
+    this.#giveUp();
+  }
+
+  /** Another process, which could not reach this one, may have deleted the pairing: then it is over. */
+  noticeEnd(): void {
+    if (this.#paired && !this.#d.store.getPairing(this.#paired.signer.pubkey)) {
+      this.unpair();
+    }
+  }
+
   stop(): void {
     this.#giveUp();
     this.#paired?.line.stop();
@@ -373,6 +387,7 @@ export class Pairings {
     });
     const paired = this.#use(owner, line, since);
     logger.info("signer paired");
+    this.#d.onPaired?.();
     if (before) {
       goodbye(before);
     }

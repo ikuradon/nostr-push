@@ -236,6 +236,9 @@ CREATE TABLE IF NOT EXISTS pairings (
 CREATE TABLE IF NOT EXISTS sign_in_refusals (
   pubkey TEXT NOT NULL, relay TEXT NOT NULL, PRIMARY KEY (pubkey, relay)
 );
+CREATE TABLE IF NOT EXISTS setup_access (
+  hash TEXT PRIMARY KEY, kind TEXT NOT NULL, expires_at INTEGER
+);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -320,7 +323,7 @@ export class Store {
    * 5 → 6: the tables for NIP-9A callbacks, which `SCHEMA` has made by then.
    * 6 → 7: subscriptions gain `proven`. Which of the older ones came with a proof nobody noted;
    * their bridges stand in `PUSH_ORIGINS`, and the sender asks there as well.
-   * 7 → 8: the tables for remote signers, which `SCHEMA` has made by then.
+   * 7 → 8: the tables for remote signers and the setup page, which `SCHEMA` has made by then.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -655,6 +658,62 @@ export class Store {
           : "DELETE FROM sign_in_refusals WHERE pubkey = ? AND relay = ?",
       )
       .run(pubkey, relay);
+  }
+
+  // --- the setup page --------------------------------------------------------------------
+
+  /** One code at a time. `until`: null for the first one, which holds until a signer is paired. */
+  setSetupCode(hash: string, until: number | null): void {
+    this.tx(() => {
+      this.dropSetupCodes();
+      this.db
+        .prepare("INSERT INTO setup_access (hash, kind, expires_at) VALUES (?, 'code', ?)")
+        .run(hash, until);
+    });
+  }
+
+  /** Whether it is the code, which is used up unless it is the first one. */
+  takeSetupCode(hash: string, now: number): boolean {
+    const row = this.db
+      .prepare("SELECT expires_at FROM setup_access WHERE hash = ? AND kind = 'code'")
+      .get(hash) as { expires_at: number | null } | undefined;
+    if (row && row.expires_at !== null) {
+      this.dropSetupCodes();
+    }
+    return row !== undefined && (row.expires_at === null || row.expires_at > now);
+  }
+
+  /** `first`: only the one that a start has printed. */
+  dropSetupCodes(first = false): void {
+    this.db
+      .prepare(
+        `DELETE FROM setup_access WHERE kind = 'code'${first ? " AND expires_at IS NULL" : ""}`,
+      )
+      .run();
+  }
+
+  addSetupSession(hash: string, until: number): void {
+    this.db
+      .prepare("INSERT INTO setup_access (hash, kind, expires_at) VALUES (?, 'session', ?)")
+      .run(hash, until);
+  }
+
+  hasSetupSession(hash: string, now: number): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM setup_access WHERE hash = ? AND kind = 'session' AND expires_at > ?",
+        )
+        .get(hash, now) !== undefined
+    );
+  }
+
+  dropSetupSession(hash: string): void {
+    this.db.prepare("DELETE FROM setup_access WHERE hash = ? AND kind = 'session'").run(hash);
+  }
+
+  pruneSetupAccess(now: number): void {
+    this.db.prepare("DELETE FROM setup_access WHERE expires_at <= ?").run(now);
   }
 
   // --- private mutes ---------------------------------------------------------------------

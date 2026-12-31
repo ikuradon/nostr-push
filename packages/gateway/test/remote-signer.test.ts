@@ -426,6 +426,31 @@ describe("a phone that sleeps, or says no", () => {
     expect(signer.of("sign_event")).toEqual([]);
   });
 
+  it("has two questions for one relay at most when it wakes, however often they have tapped", async () => {
+    const r = await relay();
+    await paired(quick);
+    signer.sleep();
+    const p = await me([], [r]);
+    await says(p, r, "dm", "your signer did not answer");
+    for (let tap = 1; tap <= 5; tap++) {
+      world.h.gateway.setup?.askAgain();
+      await sleep(600);
+    }
+    expect(questions("silent")).toBe(2);
+    await signer.wake(line);
+    // Whichever they answer, the one that can still be used follows at once.
+    await becomes(p, r, "dm", "quiet");
+    expect(signer.of("sign_event")).toHaveLength(3);
+    signer.sleep();
+    r.dropConnections();
+    await waitFor(() => questions("silent") === 3);
+    // The ones before have run out by then.
+    ahead = 310;
+    await waitFor(() => questions("silent") === 4);
+    world.h.gateway.setup?.askAgain();
+    await waitFor(() => questions("silent") === 5);
+  });
+
   it("a relay that keeps silent is noticed, and the connection made anew", async () => {
     await paired({ timing: { probeIntervalSeconds: 0.1 } });
     await sleep(500);

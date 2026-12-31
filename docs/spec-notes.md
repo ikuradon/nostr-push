@@ -670,12 +670,15 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      ring, and nobody knows what is missing.
 105. **How often a signer is asked.** Once for each connection to a relay that wants a sign-in; a connection
      holds for hours or days. One that ends every connection after a minute, or refuses again after each
-     sign-in, gets six answers at once and then one in ten minutes: 150 a day at most, for this relay
-     alone. A signer that does not answer is asked again after 5, 10, 20 minutes and so on up to 6 hours,
-     that is 10 times on the first day and 4 on each day after it. A challenge that comes meanwhile may
-     end the wait after five minutes, but not one that comes because we connected again: at a relay that
-     hangs up on whoever does not sign in, each wait would be five minutes long. A no is not asked
-     again until the person taps or pairs again. It is written down, so an update does not ask either.
+     sign-in, gets six answers at once and then one in ten minutes: 150 a day at most, for this relay alone.
+     A signer that does not answer is asked again after 5, 10, 20 minutes and so on up to 6 hours, that is
+     10 times on the first day and 4 on each day after it. A challenge that comes meanwhile may end the wait
+     after five minutes, but not one that comes because we connected again: at a relay that hangs up on
+     whoever does not sign in, each wait would be five minutes long. The price of one in ten minutes: a
+     relay that ends every connection after a minute and shows nothing without a sign-in is read one minute
+     in ten, and rings that much later. A key file has nobody to spare, so it may sign every 30 seconds,
+     which is enough for such a relay. A no is not asked again until the person taps or pairs again. It is
+     written down, so an update does not ask either.
 106. **The user is there** when they tap "Send a test notification", which needs their device's token.
      It asks once more at every relay that waits for the signer, also after a no.
 107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted,
@@ -703,11 +706,13 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      permissions is stored.
 112. **A late answer.** The question to a phone lives for five minutes, of which the relay's side waits for
      20 seconds. What comes after that cannot be sent any more, but somebody has just looked at their phone:
-     the next question follows at once, and they can say "always". Only once until a sign-in worked, or a
-     signer that needs 25 seconds each time would be asked without end.
-113. **Two for one relay** can lie on a phone if its owner taps "Send a test notification" within five minutes
-     of a question they did not see. Else the one before has run out (`expiration`, NIP-40), for signers and
-     relays that look at it. Relays are not expected to keep such events at all.
+     the next question follows at once, and they can say "always". Only once until a sign-in worked or they
+     tap, or a signer that needs 25 seconds each time would be asked without end.
+113. **Two for one relay** can lie on a phone if its owner taps "Send a test notification" or "Ask my signer
+     again", or opens the setup page, within five minutes of a question they did not see. However often they
+     do, there is no third: they answer one of the two, and the one that can still be used follows (112).
+     Without them the one before has run out (`expiration`, NIP-40), for signers and relays that look at it.
+     Relays are not expected to keep such events at all.
 114. **A signer whose relays are gone** is not asked, and its silence does not count: nobody has to wait six
      hours after an outage of one hour. The diagnostics say that it cannot be reached.
 115. **Relays of a signer that want a sign-in themselves** cannot be used. The key the gateway has for its

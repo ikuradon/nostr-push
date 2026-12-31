@@ -18,7 +18,7 @@ import { type LineDeps, SignerLine } from "./nip46.ts";
 import { isBlocked } from "./relay/blocked.ts";
 import { checkRelayUrl } from "./relay/connection.ts";
 import type { SignIns } from "./relay/sign-in.ts";
-import { type AuthSigner, SignerRefused, signInTemplate } from "./signer.ts";
+import { type AuthSigner, QUESTION_SECONDS, SignerRefused, signInTemplate } from "./signer.ts";
 
 /**
  * All the gateway asks to be allowed. Not to open messages: NIP-46 cannot narrow that to a sender or a
@@ -29,11 +29,8 @@ export const PERMISSION = "sign_event:22242";
 const DAY = 86400;
 /** Relays of a signer that are used, the first ones it names. */
 const MAX_RELAYS = 5;
-/**
- * So long a question to sign in may still be answered (ms). Nobody waits for it by then (`askSigner`), but
- * it says that somebody is there. The next one at the same relay comes after five minutes.
- */
-const OPEN_MS = 300_000;
+/** Nobody waits so long for an answer (`askSigner`), but a late one says that somebody is there. */
+const OPEN_MS = QUESTION_SECONDS * 1000;
 
 /** Why there is no pairing. The message is for the person who tries, and names nothing. */
 export class PairingFailed extends Error {

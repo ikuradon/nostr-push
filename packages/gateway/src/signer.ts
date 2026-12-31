@@ -10,6 +10,9 @@ import {
   unixNow,
 } from "@nostr-push/protocol";
 
+/** So long a question to sign in may still be answered (seconds), though nobody waits for it by then. */
+export const QUESTION_SECONDS = 300;
+
 export interface AuthSigner {
   /** As whom it signs. */
   readonly pubkey: string;
@@ -21,6 +24,8 @@ export interface AuthSigner {
   signIn(relay: string, challenge: string): Promise<unknown>;
   /** False while no question would get to it: then it is asked none. Absent: it is always there. */
   readonly reachable?: boolean;
+  /** It signs by itself: there is no person it could wear out. */
+  readonly tireless?: boolean;
   /** Its person is at their device now. */
   userIsThere?(): void;
 }
@@ -42,6 +47,7 @@ export const signInTemplate = (relay: string, challenge: string): EventTemplate 
 /** Signs with a secret key it has itself, and gives to nobody. */
 export class KeySigner implements AuthSigner {
   readonly pubkey: string;
+  readonly tireless = true;
   readonly #key: Uint8Array;
 
   constructor(key: Uint8Array) {

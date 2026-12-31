@@ -769,9 +769,12 @@ it.
 **How often.** Once for each connection to such a relay, and one holds for as long as both ends are up. Ten
 relays that want a sign-in ask your signer ten times when the gateway starts, and once more for each
 connection that is lost: ten a day if each is lost once a day. Let the signer always allow this one
-kind, and you see none of them. A relay that never has enough gets six at once, then one in ten minutes.
+kind, and you see none of them. A relay that never has enough gets six at once, then one in ten minutes. One
+that ends every connection after a minute and shows nothing without a sign-in therefore rings up to ten
+minutes late; with `OWNER_KEY_FILE`, where nobody is asked, it does not.
 A signer that is off is asked ten times for each relay on the first day, and four times on each day after
-it. Each question runs out after five minutes, so there is one for each relay at most when it wakes.
+it. Each question runs out after five minutes, so there is one for each relay when it wakes, and two at most
+if you tapped something meanwhile. Relays that show your messages without a sign-in ring all the time.
 
 **The first time**, have the signer open. Messages count from the moment it is paired, or `dm_relays` is turned
 on. If the first sign-in at a relay takes longer than a minute, a message that came there meanwhile may not

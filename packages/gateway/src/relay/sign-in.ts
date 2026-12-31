@@ -3,7 +3,7 @@
  * before it is sent. The state table is in `docs/spec-notes.md`, "The sign-in".
  */
 import { isEventShape, KIND, type NostrEvent, unixNow, verifyEvent } from "@nostr-push/protocol";
-import { type AuthSigner, SignerRefused } from "../signer.ts";
+import { type AuthSigner, QUESTION_SECONDS, SignerRefused } from "../signer.ts";
 
 /** Seconds between the signer's clock and ours. */
 const MAX_SKEW = 60;
@@ -139,6 +139,10 @@ const LONGEST_WAIT = 6 * 3600;
 /** Whatever a relay does, its user is asked so often at once, and then once in so many seconds. */
 const AT_ONCE = 6;
 const REFILL = 600;
+/** For a signer without a person: enough for a relay that ends each connection after a minute. */
+const REFILL_TIRELESS = 30;
+/** Unanswered questions of one relay that may lie on a phone together. */
+const LYING = 2;
 
 const UNREACHABLE = "your signer cannot be reached: none of its relays answers";
 const TOO_OFTEN = "this relay asks for a sign-in more often than your signer is asked here";
@@ -165,6 +169,8 @@ export class PersonSignIn implements SignIn {
   #until = 0;
   #refused: boolean;
   #there = false;
+  /** When those questions were asked that had no answer in time. */
+  #lying: number[] = [];
   /** An answer came too late, and was followed by another question at once. */
   #hurried = false;
   #why = "";
@@ -190,9 +196,10 @@ export class PersonSignIn implements SignIn {
       return true;
     }
     const now = this.#d.now();
-    const more = Math.floor((now - this.#filledAt) / REFILL);
+    const refill = this.#signer.tireless ? REFILL_TIRELESS : REFILL;
+    const more = Math.floor((now - this.#filledAt) / refill);
     this.#left = Math.min(AT_ONCE, this.#left + more);
-    this.#filledAt += more * REFILL;
+    this.#filledAt += more * refill;
     return (
       !this.#refused &&
       this.#left > 0 &&
@@ -216,13 +223,20 @@ export class PersonSignIn implements SignIn {
       throw new SignInFailed("invalid", TOO_LONG);
     }
     this.#left = Math.max(0, this.#left - 1);
-    this.#askedAt = this.#d.now();
+    const askedAt = this.#d.now();
+    this.#askedAt = askedAt;
     const { timeoutMs } = this.#d;
-    const question = askSigner(this.#signer, relay, challenge, timeoutMs, (r) => this.#late(r));
+    const question = askSigner(this.#signer, relay, challenge, timeoutMs, (result) => {
+      this.#lying = this.#lying.filter((at) => at !== askedAt);
+      this.#late(result);
+    });
     this.#open = question.then(
       () => this.#ended("signed"),
       (e: unknown) => {
         const { reason, message } = e as SignInFailed;
+        if (reason === "silent") {
+          this.#lying.push(askedAt);
+        }
         this.#ended(reason);
         this.#failed(message);
       },
@@ -243,10 +257,16 @@ export class PersonSignIn implements SignIn {
 
   /**
    * They tapped something for it: what was given up is asked for at once. If they have only come by
-   * (`tapped` is false), a no stays one.
+   * (`tapped` is false), a no stays one. Where two questions wait on their phone already there is no third:
+   * their answer to one of these brings the next (`#late`).
    */
   userIsThere(tapped: boolean): void {
-    if (this.#open === undefined && (tapped || !this.#refused)) {
+    const now = this.#d.now();
+    this.#lying = this.#lying.filter((at) => now - at < QUESTION_SECONDS);
+    if (tapped) {
+      this.#hurried = false;
+    }
+    if (this.#open === undefined && (tapped || !this.#refused) && this.#lying.length < LYING) {
       this.#there = true;
     }
   }

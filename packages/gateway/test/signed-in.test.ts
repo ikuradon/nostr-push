@@ -4,6 +4,7 @@ import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ConfigInput } from "../src/config.ts";
 import type { GatewayOptions } from "../src/gateway.ts";
+import { KeySigner } from "../src/signer.ts";
 import { note, sleep, waitFor } from "./support/harness.ts";
 import { asked, listOf, mention, on } from "./support/outside.ts";
 import { personalWorld, pk, sk } from "./support/person.ts";
@@ -400,6 +401,25 @@ describe("a relay that asks too much", () => {
     ahead = 660;
     await becomes(p, r, "dm", "quiet");
     expect(signer.asked).toHaveLength(7);
+  });
+
+  it("one that ends each connection after a minute is read all the time with a key, which nobody has to tap", async () => {
+    const r = await relay();
+    await world.h.start(settings({ timing: { probeIntervalSeconds: 3600 } }), {
+      ...options(),
+      signer: new KeySigner(sk),
+    });
+    const p = await me([], [r]);
+    await becomes(p, r, "dm", "quiet");
+    for (let minute = 1; minute <= 9; minute++) {
+      ahead += 60;
+      r.dropConnections();
+      await waitFor(() => r.auths === minute + 1, 3000, `sign-in ${minute + 1}`);
+    }
+    await becomes(p, r, "dm", "quiet");
+    const message = wrap();
+    r.publish(message);
+    await waitFor(() => told(p).includes(message.id));
   });
 
   it("one that does not take the sign-in is not asked the same again and again", async () => {

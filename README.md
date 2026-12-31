@@ -15,6 +15,9 @@ Packages (pnpm workspace, TypeScript, Node LTS):
 
 `fixtures/native` holds what an app behind a bridge meets, as JSON files its tests can use.
 
+For somebody who wants a gateway of their own, `packages/gateway/examples/personal` says how to run one, on a machine
+with Docker or at a hosting platform. `docs/hosting-for-others.md` is for whoever runs them for other people.
+
 Spec ambiguities found while implementing are tracked in `docs/spec-notes.md`.
 
 ## Development

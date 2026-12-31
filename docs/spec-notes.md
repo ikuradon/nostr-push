@@ -609,9 +609,10 @@ The draft was read once more before this was written: PR #2194 still stands at `
 ## The sign-in
 
 The state table of a connection that may sign in (`packages/gateway/src/relay/connection.ts`, `#onChallenge` to
-`#forgetSignIn`). It is on paper because a mistake here costs messages or signs too much, and it is to be
-checked by somebody who did not write it. "Own" is the gateway's own key at an attached relay; "user" is
-a personal gateway at an outside relay, whose signer may be asked only now and then (105).
+`#forgetSignIn`). It is on paper because a mistake here costs messages or signs too much. Somebody who did
+not write it has checked it against the code, state by state, and found one fault (105); a change is to
+be checked in the same way. "Own" is the gateway's own key at an attached relay; "user" is a personal
+gateway at an outside relay, whose signer may be asked only now and then (105).
 
 | State | `authPending` | What the relay sends on it counts |
 | --- | --- | --- |
@@ -627,6 +628,8 @@ a personal gateway at an outside relay, whose signer may be asked only now and t
 | The same challenge again | does not happen | nothing | nothing | nothing | nothing |
 | The signer answers, and the check holds | | sent | an answer to a dropped question: thrown away | as before it | as before it |
 | It is silent for 20 s, says no, or the check fails | | failed | | | |
+| It answers after these 20 s | | | | | the answer is not sent. user: signed, it may be asked again at once (112); a no counts as one |
+| No relay of a remote signer is there | nothing | failed after 20 s | nothing | nothing | user: not asked until one is back |
 | `OK` true for our event | | | signed in; every REQ goes out anew | | |
 | `OK` false for our event | | | failed | | |
 | `CLOSED auth-required:` to a REQ, or an `EOSE` that says there is more after a sign-in | the REQ waits for a challenge | it is sent anew once signed in | the same | user: asking, with the challenge that was kept or the next new one. own: the REQ waits for a challenge | it waits |
@@ -660,8 +663,10 @@ a personal gateway at an outside relay, whose signer may be asked only now and t
      holds for hours or days. One that ends every connection after a minute, or refuses again after each
      sign-in, gets six answers at once and then one in ten minutes: 150 a day at most, for this relay
      alone. A signer that does not answer is asked again after 5, 10, 20 minutes and so on up to 6 hours,
-     that is 10 times on the first day and 4 on each day after it. A no is not asked again until the
-     person taps, pairs again, or the gateway is started anew: it is not written down.
+     that is 10 times on the first day and 4 on each day after it. A challenge that comes meanwhile may
+     end the wait after five minutes, but not one that comes because we connected again: at a relay that
+     hangs up on whoever does not sign in, each wait would be five minutes long. A no is not asked
+     again until the person taps or pairs again. It is written down, so an update does not ask either.
 106. **The user is there** when they tap "Send a test notification", which needs their device's token.
      It asks once more at every relay that waits for the signer, also after a no.
 107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted, since the
@@ -673,3 +678,30 @@ a personal gateway at an outside relay, whose signer may be asked only now and t
 109. **Both connections bring a post** where the relay shows some of it to everybody: the seen ids sort that
      out. If the signed-in one is first, the event is asked for by its id on the anonymous one, and rings
      with name and text if it is there.
+110. **A client of our own for NIP-46.** `nostr-tools` has one. It opens sockets without looking where a name
+     leads, numbers its questions in a row, and asks into the void when no relay is there. Its
+     encryption and its writer of `nostrconnect://` addresses are used, the rest is written here.
+111. **What a signer allows cannot be read.** NIP-46 has no answer that lists it. So "not more than was asked"
+     is kept on our side: five methods have a name in the program (`connect`, `get_public_key`,
+     `sign_event`, `switch_relays`, `logout`), `sign_event` is only sent for a sign-in, and nothing about
+     permissions is stored.
+112. **A late answer.** The question to a phone lives for five minutes, of which the relay's side waits for
+     20 seconds. What comes after that cannot be sent any more, but somebody has just looked at their phone:
+     the next question follows at once, and they can say "always". Only once until a sign-in worked, or a
+     signer that needs 25 seconds each time would be asked without end.
+113. **Two for one relay** can lie on a phone if its owner taps "Send a test notification" within five minutes
+     of a question they did not see. Else the one before has run out (`expiration`, NIP-40), for signers and
+     relays that look at it. Relays are not expected to keep such events at all.
+114. **A signer whose relays are gone** is not asked, and its silence does not count: nobody has to wait six
+     hours after an outage of one hour. The diagnostics say that it cannot be reached.
+115. **Relays of a signer that want a sign-in themselves** cannot be used. The key the gateway has for its
+     signer could do that and tell them nothing new, but it would be a third key that signs in
+     somewhere. Whoever pairs finds out at once, and takes another relay.
+116. **The key of a pairing is sealed with the gateway's key**, as private mutes are, so a copy of the database
+     alone cannot ask the signer anything. A new gateway key therefore ends the pairing, without a
+     `logout`: the old session stays in the signer's list until its owner takes it out.
+117. **Any error is a no.** Signers have their own words for "not allowed", "locked" and "I do not know you",
+     and none of them is better asked again by itself.
+118. **An end at the signer** is noticed at the next question. To ask now and then whether it still holds would
+     wake a phone for nothing, so what is signed in lasts until its connection ends. Whoever wants it to
+     end at once does it here.

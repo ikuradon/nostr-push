@@ -4,7 +4,7 @@
  * in its database. Whoever can do that has the machine.
  */
 import { existsSync } from "node:fs";
-import { DEFAULT_DB_PATH } from "./config.ts";
+import { DEFAULT_DB_PATH, originOf } from "./config.ts";
 import { Store } from "./db.ts";
 import { cookieName, SETUP_PATH } from "./http/setup.ts";
 import { qrText } from "./qr.ts";
@@ -177,7 +177,7 @@ export const runSetup = async (
     err(`no database at ${db}: start the gateway first`);
     return 2;
   }
-  const { origin } = new URL(env.GATEWAY_ORIGIN);
+  const origin = originOf(env);
   const now = Math.floor(Date.now() / 1000);
   const store = new Store(db);
   const session = openSession(store, now, SESSION);

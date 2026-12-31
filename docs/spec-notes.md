@@ -737,3 +737,12 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 127. **`403` before `404`.** The NIP answers `404` for a subscription of somebody else. At a personal gateway
      everybody but its user is somebody else, whatever they ask for, so every request another key signed is
      `403 closed`. Requests with a bearer token are answered as everywhere: only the user's devices have one.
+128. **Metrics of one person.** Counters of a gateway for many say how it is; those of a gateway for one say
+     when that person gets a message. So a personal gateway answers `401` at `/metrics` until there is a
+     `METRICS_TOKEN`. A proxy of one's own would not pass `/metrics` on, a hosting platform passes everything.
+129. **An address nobody knows beforehand.** Platforms give a service its address when they make it, and say it
+     in a variable of their own. `GATEWAY_ORIGIN` may therefore name another variable (`$NAME`), for the
+     program and for its commands alike. The program knows no platform by name.
+130. **Who the client is, behind somebody else's proxy.** With `TRUST_PROXY=1` it is the last address in
+     `X-Forwarded-For`. On some platforms that one is the platform's own, so all clients would share the five
+     tries for a code (121). There `TRUST_PROXY` takes the name of the header that has the client.

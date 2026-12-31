@@ -110,8 +110,8 @@ export interface ServerOptions {
   logger: Logger;
   /** Requests per minute per client (IPv4 address or IPv6 /64). */
   rateLimitPerMinute?: number;
-  /** Take the client address from the last `X-Forwarded-For` hop (behind a proxy). */
-  trustProxy?: boolean;
+  /** Behind a proxy: take the client address from the last `X-Forwarded-For` hop, or this header. */
+  trustProxy?: boolean | string;
   /**
    * Called once per answered request with the registered route (`unmatched` for none), the
    * method (`other` for an unusual one) and the status. Never the raw path: ids stay out.
@@ -241,12 +241,13 @@ export const createServer = (opts: ServerOptions): http.Server => {
           headers: { Allow: [...m.route.methods.keys(), ...(own ? [] : ["OPTIONS"])].join(", ") },
         };
       }
-      const forwarded = req.headers["x-forwarded-for"];
+      const { trustProxy } = opts;
+      const forwarded = req.headers[trustProxy === true ? "x-forwarded-for" : trustProxy || ""];
       const hops = (Array.isArray(forwarded) ? forwarded.join(",") : (forwarded ?? ""))
         .split(",")
         .map((h) => h.trim())
         .filter(Boolean);
-      const ip = (opts.trustProxy ? hops.at(-1) : undefined) ?? req.socket.remoteAddress ?? "";
+      const ip = hops.at(-1) ?? req.socket.remoteAddress ?? "";
       const countClient = () => {
         if (!allow(clientKey(ip))) {
           throw new ApiError(429, "rate", "rate limited", {}, 60);

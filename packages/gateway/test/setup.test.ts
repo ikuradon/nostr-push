@@ -73,6 +73,26 @@ describe("who gets in", () => {
     expect(await from("198.51.100.1", code)).toBe(303);
   });
 
+  it("counts them by the header in which a hosting platform names the client", async () => {
+    // As Fly.io does it: the last address in X-Forwarded-For is its own.
+    const code = await start({ trustProxy: "fly-client-ip" });
+    const from = async (ip: string, typed: string | undefined) => {
+      const { port } = world.h.gateway;
+      const headers = {
+        Origin: ORIGIN,
+        "X-Forwarded-For": `${ip}, 192.0.2.1`,
+        "Fly-Client-IP": ip,
+      };
+      const body = new URLSearchParams({ code: typed ?? "" });
+      const init = { method: "POST", headers, body, redirect: "manual" } as const;
+      return (await fetch(`http://127.0.0.1:${port}/setup/enter`, init)).status;
+    };
+    for (let i = 0; i < 6; i++) {
+      expect(await from("203.0.113.1", "a guess")).toBe(i < 5 ? 403 : 429);
+    }
+    expect(await from("198.51.100.1", code)).toBe(303);
+  });
+
   it("the first code ends with the pairing, also for later starts; whoever is in stays in", async () => {
     const { signer, line } = await phone();
     const code = await start();
@@ -290,6 +310,21 @@ describe("the end", () => {
     expect(await start()).toBeDefined();
     expect(world.h.gateway.store.listSubscriptions()).toEqual([]);
   });
+});
+
+it("the counters, which say when a message came, are shown to nobody without the token", async () => {
+  const token = "a token for this test";
+  const ask = async (given: string) => {
+    const headers = { Authorization: `Bearer ${given}` };
+    const res = await fetch(`http://127.0.0.1:${world.h.gateway.port}/metrics`, { headers });
+    return [res.status, (await res.text()).includes("nostr_push_")];
+  };
+  await start();
+  expect(await ask(token)).toEqual([401, false]);
+  await world.h.gateway.stop();
+  await start({ metricsToken: token });
+  expect(await ask("another one")).toEqual([401, false]);
+  expect(await ask(token)).toEqual([200, true]);
 });
 
 it("no public answer names the owner, and everybody else is told it is closed, whatever they ask", async () => {

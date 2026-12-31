@@ -103,7 +103,7 @@ ${body}
 </html>
 `;
 
-const COMMAND = "docker compose exec gateway node dist/admin-main.js setup-code";
+const COMMAND = "node dist/admin-main.js setup-code";
 
 /** Before anybody has shown who they are: nothing here says whose gateway it is. */
 export const enterPage = (name: string, problem?: string): string =>
@@ -118,10 +118,11 @@ ${problem === undefined ? "" : `<p class="said bad" role="alert">${escaped(probl
 </form>
 <h3>Where the code is</h3>
 <p>The server prints it when it starts, until a signer is paired. With Docker you see it with
-<code>docker compose logs gateway</code>.</p>
+<code>docker compose logs gateway</code>, at a hosting platform in the log of the service.</p>
 <p>Later, or if it does not work any more, ask for a new one on the machine the server runs on. It is good
 for one hour and for one time:</p>
-<p><code>${COMMAND}</code></p>
+<p><code>docker compose exec gateway ${COMMAND}</code></p>
+<p>At a hosting platform that is <code>${COMMAND}</code> in the shell of the service.</p>
 <h3>Without a code</h3>
 <p>If this browser has a signer with your key (an extension, for example), sign in with that.</p>
 <button id="signer" class="plain" type="button" hidden>Sign in with my signer</button>

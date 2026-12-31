@@ -95,6 +95,11 @@ describe("with the gateway", () => {
     expect(await browser.reads()).toContain(npub);
   });
 
+  it("knows the address that a hosting platform has put into a variable", async () => {
+    const env = { GATEWAY_ORIGIN: "$HOSTED_AT", HOSTED_AT: "https://push.example.com" };
+    expect((await run(["status"], env)).said).toContain("Address:  https://push.example.com\n");
+  });
+
   it("is of no use for another mode, or without the settings", async () => {
     expect((await run(["status"], { MODE: "" })).code).toBe(2);
     expect((await run(["status"], { DB_PATH: `${world.h.dbPath}.not` })).said).toContain(

@@ -62,6 +62,16 @@ describe("MODE=personal", () => {
     expect(() => load({ ACCESS: "closed", WATCH_EXTERNAL: "1" })).not.toThrow();
   });
 
+  it("takes the address from a variable of the platform it runs at", () => {
+    const at = (GATEWAY_ORIGIN: string, over: Record<string, string> = {}) =>
+      load({ GATEWAY_ORIGIN, ...over }).origin;
+    expect(at("$RENDER_EXTERNAL_URL", { RENDER_EXTERNAL_URL: "https://mine.example.com" })).toBe(
+      "https://mine.example.com",
+    );
+    expect(at("https://$APP.example.com", { APP: "mine" })).toBe("https://mine.example.com");
+    expect(() => at("https://$APP.example.com")).toThrow("APP is required");
+  });
+
   it("an owner without the mode, or a mode nobody knows, is a mistake and not ignored", () => {
     expect(() => load({ MODE: "" })).toThrow("OWNER needs MODE=personal");
     expect(() => load({ MODE: "general" })).toThrow("MODE takes personal");

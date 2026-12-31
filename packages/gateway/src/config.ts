@@ -77,7 +77,8 @@ export interface GatewayConfig {
   privateMutes: boolean;
   /**
    * `METRICS_TOKEN`: when set, `GET /metrics` needs `Authorization: Bearer <token>`. Required
-   * with private mutes: delivery counters on a quiet gateway can reveal a mute decision.
+   * with private mutes: delivery counters on a quiet gateway can reveal a mute decision. A personal
+   * gateway shows none without it: its counters say when its one person gets something.
    */
   metricsToken: string | null;
   /**
@@ -152,8 +153,11 @@ export interface GatewayConfig {
    * private addresses. Never logged.
    */
   relayDialUrls: Record<string, string>;
-  /** Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop. */
-  trustProxy: boolean;
+  /**
+   * Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop, or from the
+   * header of this name (in lower case).
+   */
+  trustProxy: boolean | string;
   timing: GatewayTiming;
   reqPlanning: ReqPlanning;
 }
@@ -783,10 +787,22 @@ const ownerOf = (env: Record<string, string | undefined>): string | undefined =>
   return ownerPubkey(required(env, "OWNER"));
 };
 
+/**
+ * `GATEWAY_ORIGIN`. `$NAME` in it stands for that variable: a hosting platform chooses the address when
+ * it makes the service, and tells the program so.
+ */
+export const originOf = (env: Record<string, string | undefined>): string =>
+  new URL(
+    required(env, "GATEWAY_ORIGIN").replace(/\$(\w+)/g, (_, name: string) => required(env, name)),
+  ).origin;
+
+/** `TRUST_PROXY`: 1, or the header in which a platform names the client. */
+const trusted = (v = ""): boolean | string => (v.includes("-") ? v.toLowerCase() : v === "1");
+
 /** `OPERATOR_CONTACT` where only a link will do, else the page that shows it. */
 const contactLink = (env: Record<string, string | undefined>): string =>
   [env.OPERATOR_CONTACT, env.GATEWAY_CONTACT].find((c) => c && /^(mailto:|https:)/.test(c)) ??
-  required(env, "GATEWAY_ORIGIN");
+  originOf(env);
 
 /** Whether anything can bring direct messages: an attached relay, one that calls, or outside ones. */
 export const offersDm = (c: Pick<GatewayConfig, "dm" | "externalDm">): boolean =>
@@ -817,7 +833,7 @@ export const loadConfig = (
     );
   }
   return makeConfig({
-    origin: required(env, "GATEWAY_ORIGIN"),
+    origin: originOf(env),
     apiPath: env.GATEWAY_API_PATH ?? "/v1",
     listenHost: env.LISTEN_HOST ?? "0.0.0.0",
     port: int(env.PORT, 8080),
@@ -881,7 +897,7 @@ export const loadConfig = (
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",
     allowPrivateRelays: env.ALLOW_PRIVATE_RELAYS === "1",
     relayDialUrls: parseDialUrls(env.RELAY_DIAL_URLS),
-    trustProxy: env.TRUST_PROXY === "1",
+    trustProxy: trusted(env.TRUST_PROXY),
     reqPlanning: {
       batchWindowMs: int(env.REQ_BATCH_WINDOW_MS, DEFAULT_REQ_PLANNING.batchWindowMs),
       maxPubkeysPerFilter: int(

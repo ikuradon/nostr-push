@@ -480,7 +480,8 @@ available in CI.
 - **Rate limit.** `RATE_LIMIT_PER_MINUTE` (default 600) per client address on every route (CORS
   preflights, unknown routes and wrong methods are not counted);
   over it, `429 rate` with `Retry-After: 60`. Behind a reverse proxy set `TRUST_PROXY=1`, or
-  every client shares the proxy's address.
+  every client shares the proxy's address. The client is then the last address in `X-Forwarded-For`.
+  Where a hosting platform names it in a header of its own, give that name: `TRUST_PROXY=fly-client-ip`.
 - **Health, metrics, and what a monitor outside asks.** Three addresses answer without a
   signature, each for somebody else. Behind a reverse proxy pass on only the first and the API
   (`/v1/`, or `GATEWAY_API_PATH`), with `WATCH_EXTERNAL=1` also the page at `/`; a proxy that refuses
@@ -490,7 +491,7 @@ available in CI.
   | --- | --- | --- |
   | `/.well-known/nostr-push.json` | everybody: clients read it first, and so can a monitor outside | `200` with the public description: name, certificate, proxy and process work. It stays `200` when a relay is away |
   | `/healthz` | the machine itself: the image's health check, an orchestrator, a monitor in the same network | `200`, or `503` while posts from an attached relay do not arrive (without one: while the database cannot be written). Restarting the gateway does not bring a relay back |
-  | `/metrics` | a Prometheus in the same network, with `METRICS_TOKEN` if anybody else reaches the port | counters and gauges. On a small gateway they show when somebody got a notification |
+  | `/metrics` | a Prometheus in the same network, with `METRICS_TOKEN` if anybody else reaches the port | counters and gauges. On a small gateway they show when somebody got a notification, so one for one person never shows them without the token |
 
   `HEAD` works where `GET` does. To see from outside whether posts arrive, register a device of
   your own and ask for its diagnostics with its token (`GET /v1/subscriptions/<id>/relays`):
@@ -498,7 +499,8 @@ available in CI.
 - **Metrics access.** `GET /metrics` is open unless `METRICS_TOKEN` is set (at least 16
   characters): then it needs `Authorization: Bearer <token>` (compared in constant time, `401`
   otherwise). `PRIVATE_MUTES=1` refuses to start without it, because on a quiet gateway the
-  delivery counters can show whether one event was muted.
+  delivery counters can show whether one event was muted. With `MODE=personal` it is closed without it:
+  the counters would tell anybody when this one person gets a message.
 - **HTTP metrics.** `nostr_push_http_requests_total{route,method,status}`: the route is the
   registered pattern (`/v1/subscriptions/:id`, never an id; `unmatched` for none), so `429`s
   from the rate limit and from limits show per route.

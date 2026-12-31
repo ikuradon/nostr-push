@@ -442,7 +442,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
   /** `METRICS_TOKEN`, compared as SHA-256 digests (constant time, any length). */
   const metricsAllowed = (req: Request): boolean => {
     if (config.metricsToken === null) {
-      return true;
+      // With one person they say when that person gets a message.
+      return config.owner === undefined;
     }
     const given = createHash("sha256")
       .update(bearerToken(req) ?? "")

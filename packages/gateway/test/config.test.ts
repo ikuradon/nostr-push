@@ -33,7 +33,7 @@ describe("bridges nobody listed", () => {
 
   it("POSTS has to be turned on too, and is offered only where a relay is read", () => {
     const offered = (over: Parameters<typeof make>[0]) => optInCategories(make(over)());
-    expect(make({})()).toMatchObject({ posts: false, maxAuthorsTotal: 5000 });
+    expect(make({})()).toMatchObject({ posts: false, maxAuthorsTotal: 10_000 });
     expect(offered({ posts: true })).toEqual(["quote", "post"]);
     expect(offered({ posts: true, attachedRelays: [], acceptNip9a: true })).toEqual(["quote"]);
     expect(make({ maxAuthorsTotal: -1 })).toThrow("MAX_AUTHORS_TOTAL");

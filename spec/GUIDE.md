@@ -298,7 +298,7 @@ Non-normative; how the reference gateway does `post`. It is the only category th
 - **An article** (`kind:30023`) is a new event each time it is corrected. Judge its age by `published_at` where it has one, so that a correction a week later is no new post. The earlier of its two dates counts: `published_at` is only what the author says.
 - **A thousand pushes for one post.** Judge it for one registration after the other, in the order the posts came, from a queue of its own beside the relay's: the relay's next events, which may answer somebody, do not wait until the last of the thousand had their turn. Check signature and words once (§1.3, §1.14).
 - **Bounds**: `max_authors` names for each registration, a cap for all names together, and `PUT …/authors` a few times a minute. Whoever names fifty bots gets three posts and one summary a minute (§1.8).
-- **The list is worth protecting.** No public event says whom somebody wants to hear of. Keep it only while `post` is on; when it goes, empty a write-ahead log beside the database as well. No name in a log, a metric, an error or an answer, not even hashed: whoever knows a pubkey knows its hash.
+- **The list is worth protecting.** No public event says whom somebody wants to hear of. Keep it only while `post` is on; when it goes, empty a write-ahead log beside the database as well. No name in a log, a metric, an error or an answer, not even hashed: whoever knows a pubkey knows its hash. Nor in a number: anybody can register, name one person and look what changes. So count somebody on two lists twice, for the cap and in a metric; how many different people there are is for the operator alone.
 
 ## 2. Relay operators
 

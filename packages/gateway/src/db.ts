@@ -831,10 +831,13 @@ export class Store {
     return Number(this.db.prepare("DELETE FROM authors").run().changes);
   }
 
-  /** People named by all registrations together, each once. */
+  /**
+   * Names on the lists of all registrations together. Somebody on two lists counts twice: each once,
+   * the number would tell whoever adds a name whether others have it (GUIDE §1.16).
+   */
   countAuthors(): number {
     const r = this.db
-      .prepare("SELECT COUNT(DISTINCT n.key) AS n FROM authors, json_each(authors.names) AS n")
+      .prepare("SELECT COUNT(*) AS n FROM authors, json_each(authors.names)")
       .get() as { n: number };
     return r.n;
   }

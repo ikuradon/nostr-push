@@ -196,10 +196,11 @@ of the database have it. Say in your terms that you can see it.
   the diagnostics then have `not-covered` for `post`, and answers and messages come as before. Raise its limit for the
   gateway if it is yours.
 - **How much**: 50 people for each registration (`limits.max_authors`), ten changes of the list a minute, and
-  `MAX_AUTHORS_TOTAL` (5000) different people in all; a list that brings more gets `503 capacity`. Five
-  thousand people take about six questions of 64 KiB.
-- **Metrics**: `nostr_push_post_authors` (people named, each once) and `nostr_push_post_authors_waiting` (those a relay
-  has no room for, added up over the relays). `outcome="queued"` of `nostr_push_events_evaluated_total` counts these
+  `MAX_AUTHORS_TOTAL` (10000) names on all lists together; a list that brings more gets `503 capacity`. Somebody on
+  two lists counts twice, or whoever adds a name could find out whether others have it. A relay is asked for each
+  person once: five thousand of them take about six questions of 64 KiB.
+- **Metrics**: `nostr_push_post_authors` (names on all lists) and, only with a `METRICS_TOKEN`,
+  `nostr_push_post_authors_waiting` (people a relay has no room for, added up over the relays). `outcome="queued"` of `nostr_push_events_evaluated_total` counts these
   pushes with all others. A post that many want is judged in a queue of its own, so an answer that comes after it does
   not wait for it. They do not count for `/healthz`, and a relay that lags behind with them is in no `cursor_lag`.
 

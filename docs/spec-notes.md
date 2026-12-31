@@ -924,9 +924,10 @@ does not know, and nothing else changes.
 163. **Not the relay's words.** The NIP has the relay's own text in `message`. For `post` it is always the
      gateway's, because a relay may repeat the question it refuses, and an error in an answer names people. A `NOTICE` belongs to no
      question and can end up with every user of the relay: keys are taken out of it.
-164. **How many.** 50 for each registration, 5000 different people for all together (`MAX_AUTHORS_TOTAL`), and ten changes
+164. **How many.** 50 for each registration, 10000 names on all lists together (`MAX_AUTHORS_TOTAL`), and ten changes
      a minute for each registration (`429 rate`). Over the cap for all: `503 capacity`, as for registrations, for the
-     client can do nothing about it. Somebody whom others named already costs nothing and is always taken.
+     client can do nothing about it. Somebody whom others named already counts again, though relays are asked for them
+     once: at the cap, or by a metric that everybody may read, a stranger could otherwise learn whom somebody here named.
 165. **Where nobody else is, it ends.** A relay that is open only because somebody else wants it is hung up when they leave,
      and how far it was read for `post` goes with it. Opened again, it is read from then on: the posts of the weeks
      between are no news. The lists of a user who has only `post` on are read at such a relay as at their others.

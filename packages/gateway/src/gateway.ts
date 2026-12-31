@@ -839,16 +839,19 @@ export class Gateway {
       gauges.push({
         name: "nostr_push_post_authors",
         value: this.store.countAuthors(),
-        help: "People whose new posts registrations want to hear of, each once (cap: MAX_AUTHORS_TOTAL)",
+        help: "Names on the lists of people whose new posts ring, over all registrations (cap: MAX_AUTHORS_TOTAL)",
       });
-      gauges.push({
-        name: "nostr_push_post_authors_waiting",
-        value: [...this.watchers, ...this.relays.outside].reduce(
-          (n, w) => n + w.planning().waitingAuthors,
-          0,
-        ),
-        help: "Those of them that relays have no room to be asked for, added up over the relays",
-      });
+      if (this.config.metricsToken !== null) {
+        // Not for everybody: a name that others have as well does not add to it.
+        gauges.push({
+          name: "nostr_push_post_authors_waiting",
+          value: [...this.watchers, ...this.relays.outside].reduce(
+            (n, w) => n + w.planning().waitingAuthors,
+            0,
+          ),
+          help: "People on them whom relays have no room to be asked for, each once, added up over the relays",
+        });
+      }
     }
     // One cursor per REQ: where it would resume now. The privileged REQ on a relay that has
     // challenged resumes from its verified checkpoint, or else from its first baseline's

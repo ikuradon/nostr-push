@@ -55,7 +55,7 @@ export interface GatewayConfig {
    * users name (NIP-WP "Posts of chosen people"). Off by default, but for a personal gateway.
    */
   posts: boolean;
-  /** `MAX_AUTHORS_TOTAL`: people named for `post` by all registrations together (0: no cap). */
+  /** `MAX_AUTHORS_TOTAL`: names on the lists for `post` of all registrations together (0: no cap). */
   maxAuthorsTotal: number;
   /** Hosts, each with all below it, whose endpoints are refused unless `pushOrigins` names them. */
   refusedHosts: string[];
@@ -666,7 +666,7 @@ export const makeConfig = (
     maxPubkeys: 0,
     ...c.capacity,
   };
-  const maxAuthorsTotal = c.maxAuthorsTotal ?? 5000;
+  const maxAuthorsTotal = c.maxAuthorsTotal ?? 10_000;
   const privateMutes = c.privateMutes ?? false;
   const metricsToken = c.metricsToken || null;
   if (metricsToken !== null && metricsToken.length < 16) {

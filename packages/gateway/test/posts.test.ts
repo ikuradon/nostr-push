@@ -359,8 +359,14 @@ describe("at the gateway's own relay", () => {
     expect(full).toMatchObject({ status: 503, body: { error: "capacity" } });
     expect(full.headers.get("retry-after")).toBe("3600");
     expect(await settings(two)).toMatchObject({ author_count: 0 });
-    // Somebody who is asked for already costs nobody anything.
-    expect((await name(two, [B, others[0] as string])).status).toBe(204);
+    // The same for somebody whom another has named, or a stranger could ask whether anybody did.
+    expect(await name(two, [B, others[0] as string])).toMatchObject({ status: 503 });
+    const openMetrics = async () =>
+      (await fetch(`http://127.0.0.1:${h.gateway.port}/metrics`)).text();
+    expect(await openMetrics()).toContain("nostr_push_post_authors 2\n");
+    expect((await name(two, [B])).status).toBe(204);
+    expect(await openMetrics()).toContain("nostr_push_post_authors 3\n");
+    expect(await openMetrics()).not.toContain("nostr_push_post_authors_waiting");
 
     const codes = [];
     for (let i = 0; i < 11; i++) {
@@ -433,6 +439,7 @@ describe("at the gateway's own relay", () => {
     h.relay.maxSubs = 4;
     await start({
       dm: false,
+      metricsToken: "a-token-for-this-test",
       reqPlanning: { limits: { [h.relay.url]: { max_subscriptions: 4 } } },
     });
     const p = await phone("phone", { categories: ["mention", "post"] });

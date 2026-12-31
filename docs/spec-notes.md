@@ -628,7 +628,8 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 | The same challenge again | does not happen | nothing | nothing | nothing | nothing |
 | The signer answers, and the check holds | | sent | an answer to a dropped question: thrown away | as before it | as before it |
 | It is silent for 20 s, says no, or the check fails | | failed | | | |
-| It answers after these 20 s | | | | | the answer is not sent. user: signed, it may be asked again at once (112); a no counts as one |
+| It answers after these 20 s | | | | | the answer is not sent. user: signed, it may be asked again at once (112); a no counts as one. If they have said the opposite to a newer question, neither (113) |
+| user: they tap for it (106) | the next question needs no wait | the question goes to the signer once more | as in open | as in open | asking. While two questions have no answer (113), the newer one goes to the signer once more |
 | No relay of a remote signer is there | nothing | failed after 20 s | nothing | nothing | user: not asked until one is back |
 | `OK` true for our event | | | signed in; every REQ goes out anew | | |
 | `OK` false for our event | | | failed | | |
@@ -680,7 +681,8 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      which is enough for such a relay. A no is not asked again until the person taps or pairs again. It is
      written down, so an update does not ask either.
 106. **The user is there** when they tap "Send a test notification", which needs their device's token.
-     It asks once more at every relay that waits for the signer, also after a no.
+     It asks once more at every relay that waits for the signer. A no is taken back by such a tap or by a
+     yes, and by nothing else: that another question has no answer does not make it a maybe.
 107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted,
      since the relay may have refused it for hours. For messages from the moment there is a signer: what lay
      there before is taken for read, as with every first question for gift wraps (75). Between that moment
@@ -712,7 +714,11 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      again", or opens the setup page, within five minutes of a question they did not see. However often they
      do, there is no third: they answer one of the two, and the one that can still be used follows (112).
      Without them the one before has run out (`expiration`, NIP-40), for signers and relays that look at it.
-     Relays are not expected to keep such events at all.
+     Relays are not expected to keep such events at all, so for a signer that was closed both may be lost, and
+     nobody here can know. A tap therefore sends the newer one again: the same question with the same id, by
+     which a signer that has it knows it, in an event of its own that is good for a minute, since a relay
+     may pass the same event on only once. If two were answered, the newer one counts. Whoever approves
+     that and then clears the other one away with a no has signed in, and has not refused.
 114. **A signer whose relays are gone** is not asked, and its silence does not count: nobody has to wait six
      hours after an outage of one hour. The diagnostics say that it cannot be reached.
 115. **Relays of a signer that want a sign-in themselves** cannot be used. The key the gateway has for its

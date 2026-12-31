@@ -28,6 +28,11 @@ export interface AuthSigner {
   readonly tireless?: boolean;
   /** Its person is at their device now. */
   userIsThere?(): void;
+  /**
+   * Sends the newest question about a relay that has no answer yet once more, for a signer that was not there
+   * to hear it. Absent: this one always hears.
+   */
+  remind?(relay: string): void;
 }
 
 /** The person behind the signer said no. They are not asked again until they are there. */

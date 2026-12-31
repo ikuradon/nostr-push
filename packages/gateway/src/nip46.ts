@@ -35,6 +35,8 @@ export type Method = "connect" | "get_public_key" | "sign_event" | "switch_relay
 
 /** The subscription at each relay. */
 const LISTEN = "signer";
+/** A question that is sent once more is for a signer that is there now, and no pile for one that sleeps. */
+const REMINDER_SECONDS = 60;
 /** An address that a person could open. */
 const LONGEST_PAGE = 2048;
 
@@ -54,6 +56,12 @@ interface Contact {
 }
 
 interface Question {
+  /** As it is sent, before it is sealed. */
+  text: string;
+  /** What it is about, if it may have to be sent again. */
+  about: string | undefined;
+  /** When it is of no use any more (unix seconds). */
+  until: number;
   resolve: (result: string) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
@@ -143,40 +151,59 @@ export class SignerLine {
   /**
    * Asks the signer. Rejects with `SignerRefused` if it answers with an error; any other failure is no
    * answer. The question says until when it is of use: relays that keep such events for a phone that
-   * sleeps have no pile of old ones for it.
+   * sleeps have no pile of old ones for it. `about`: for `remind`.
    */
-  ask(method: Method, params: readonly string[], forMs: number): Promise<string> {
+  ask(method: Method, params: readonly string[], forMs: number, about?: string): Promise<string> {
     return new Promise((resolve, reject) => {
-      const to = this.#signer;
-      const up = this.#up();
-      if (!to || up.length === 0) {
+      if (!this.#signer || !this.reachable) {
         reject(new Error("the signer cannot be reached"));
         return;
       }
       const id = randomBytes(16).toString("hex");
-      const now = unixNow();
-      const event = finalizeEvent(
-        {
-          kind: NOSTR_CONNECT,
-          created_at: now,
-          tags: [
-            ["p", to.pubkey],
-            ["expiration", String(now + Math.ceil(forMs / 1000))],
-          ],
-          content: encrypt(JSON.stringify({ id, method, params }), to.key),
-        },
-        this.#clientKey,
-      );
       const timer = setTimeout(
         () => this.#settle(id, (q) => q.reject(new Error("no answer"))),
         forMs,
       );
       timer.unref();
-      this.#questions.set(id, { resolve, reject, timer, page: undefined });
-      for (const { conn } of up) {
-        conn.send(["EVENT", event]);
-      }
+      const text = JSON.stringify({ id, method, params });
+      const until = unixNow() + Math.ceil(forMs / 1000);
+      const question = { text, about, until, resolve, reject, timer, page: undefined };
+      this.#questions.set(id, question);
+      this.#send(question);
     });
+  }
+
+  /**
+   * Sends the newest open question about something once more. It keeps its number, by which a signer that has
+   * it already knows it, but it is another event: some relays pass the same one on only once.
+   */
+  remind(about: string): void {
+    const question = [...this.#questions.values()].findLast((q) => q.about === about);
+    if (question) {
+      this.#send({ ...question, until: Math.min(question.until, unixNow() + REMINDER_SECONDS) });
+    }
+  }
+
+  #send({ text, until }: Pick<Question, "text" | "until">): void {
+    const to = this.#signer;
+    if (!to) {
+      return;
+    }
+    const event = finalizeEvent(
+      {
+        kind: NOSTR_CONNECT,
+        created_at: unixNow(),
+        tags: [
+          ["p", to.pubkey],
+          ["expiration", String(until)],
+        ],
+        content: encrypt(text, to.key),
+      },
+      this.#clientKey,
+    );
+    for (const { conn } of this.#up()) {
+      conn.send(["EVENT", event]);
+    }
   }
 
   /** The signer that answers with this secret, whoever it is; the secret is good for one. */

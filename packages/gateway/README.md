@@ -785,8 +785,10 @@ shows a `gap`.
 server no signer", "your signer did not answer", "your signer cannot be reached" (none of its relays answers),
 "your signer refused", or what the relay said. The setup page calls that "needs you". Posts that need no
 sign-in go on ringing. "Send a test notification" and "Ask my signer again" on the page try at once: have the
-signer open when you tap, an answer counts for 20 seconds. By itself the gateway tries after 5 minutes, then twice as long each time, up to 6 hours, and after a "no"
-never. `nostr_push_signer_questions_total` counts how it went.
+signer open when you tap, an answer counts for 20 seconds. If it missed two questions about a relay within
+the last five minutes, it gets the newer of them once more in place of a third. That one is too old to
+sign in with, so another follows your answer at once. By itself the gateway tries after 5 minutes, then
+twice as long each time, up to 6 hours, and after a "no" never. `nostr_push_signer_questions_total` counts how it went.
 
 **To end it** with a signer, end the pairing, on the page or with `unpair`: the key it knew the gateway by is
 deleted, and what was signed in closes at once, also while the signer is away. If the gateway does not run,

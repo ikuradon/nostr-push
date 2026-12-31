@@ -440,7 +440,8 @@ describe("a phone that sleeps, or says no", () => {
     await signer.wake(line);
     // Whichever they answer, the one that can still be used follows at once.
     await becomes(p, r, "dm", "quiet");
-    expect(signer.of("sign_event")).toHaveLength(3);
+    // The second was sent again with each tap, in case nobody had heard it, and is the same question still.
+    expect(new Set(signer.of("sign_event").map((a) => a.id)).size).toBe(3);
     signer.sleep();
     r.dropConnections();
     await waitFor(() => questions("silent") === 3);
@@ -449,6 +450,38 @@ describe("a phone that sleeps, or says no", () => {
     await waitFor(() => questions("silent") === 4);
     world.h.gateway.setup?.askAgain();
     await waitFor(() => questions("silent") === 5);
+  });
+
+  it("is asked when they tap, though two questions got lost while its app was closed", async () => {
+    const r = await relay();
+    await paired(quick);
+    signer.sleep();
+    const p = await me([], [r]);
+    await waitFor(() => questions("silent") === 1);
+    // They look why nothing rings, which asks a second time.
+    world.h.gateway.setup?.cameBy();
+    await waitFor(() => questions("silent") === 2);
+    // Most relays do not keep such events for anybody.
+    line.events.length = 0;
+    await signer.wake(line);
+    world.h.gateway.setup?.askAgain();
+    await becomes(p, r, "dm", "quiet");
+    // The one that could still be answered, but not in time, and the one that followed.
+    expect(signer.of("sign_event")).toHaveLength(2);
+  });
+
+  it("is asked when they tap, though it opened its app a moment after the question", async () => {
+    const r = await relay();
+    await paired();
+    signer.sleep();
+    const p = await me([], [r]);
+    await waitFor(() => line.events.some((e) => e.tags.some(([, to]) => to === signer.pubkey)));
+    await sleep(100);
+    line.events.length = 0;
+    await signer.wake(line);
+    await test(p);
+    await becomes(p, r, "dm", "quiet");
+    expect(signer.of("sign_event")).toHaveLength(1);
   });
 
   it("a relay that keeps silent is noticed, and the connection made anew", async () => {

@@ -169,8 +169,11 @@ export class PersonSignIn implements SignIn {
   #until = 0;
   #refused: boolean;
   #there = false;
-  /** When those questions were asked that had no answer in time. */
-  #lying: number[] = [];
+  #asked = 0;
+  /** By their number, when those questions were asked that had no answer in time. */
+  readonly #lying = new Map<number, number>();
+  /** The newest question they have answered, and what they said. */
+  #said = { question: 0, yes: false };
   /** An answer came too late, and was followed by another question at once. */
   #hurried = false;
   #why = "";
@@ -180,11 +183,13 @@ export class PersonSignIn implements SignIn {
     this.#d = deps;
     this.#filledAt = deps.now();
     this.#refused = deps.refused;
-    this.#why = deps.refused ? REFUSED : "";
   }
 
   get message(): string {
-    return this.#signer.reachable === false ? UNREACHABLE : this.#why || TOO_OFTEN;
+    if (this.#signer.reachable === false) {
+      return UNREACHABLE;
+    }
+    return this.#refused ? REFUSED : this.#why || TOO_OFTEN;
   }
 
   may(fresh: boolean): boolean {
@@ -225,19 +230,20 @@ export class PersonSignIn implements SignIn {
     this.#left = Math.max(0, this.#left - 1);
     const askedAt = this.#d.now();
     this.#askedAt = askedAt;
+    const number = ++this.#asked;
     const { timeoutMs } = this.#d;
     const question = askSigner(this.#signer, relay, challenge, timeoutMs, (result) => {
-      this.#lying = this.#lying.filter((at) => at !== askedAt);
-      this.#late(result);
+      this.#lying.delete(number);
+      this.#late(number, result);
     });
     this.#open = question.then(
-      () => this.#ended("signed"),
+      () => this.#ended(number, "signed"),
       (e: unknown) => {
         const { reason, message } = e as SignInFailed;
         if (reason === "silent") {
-          this.#lying.push(askedAt);
+          this.#lying.set(number, askedAt);
         }
-        this.#ended(reason);
+        this.#ended(number, reason);
         this.#failed(message);
       },
     );
@@ -256,36 +262,59 @@ export class PersonSignIn implements SignIn {
   }
 
   /**
-   * They tapped something for it: what was given up is asked for at once. If they have only come by
-   * (`tapped` is false), a no stays one. Where two questions wait on their phone already there is no third:
-   * their answer to one of these brings the next (`#late`).
+   * They tapped something for it: what was given up is asked for at once, and a no is taken back. If they
+   * have only come by (`tapped` is false), a no stays one. Where two questions may wait on their phone
+   * already there is no third. Whether they are there nobody knows: a relay need not keep them for an app
+   * that was closed. So the newest is sent once more, and the answer to it brings the next (`#late`).
    */
   userIsThere(tapped: boolean): void {
     const now = this.#d.now();
-    this.#lying = this.#lying.filter((at) => now - at < QUESTION_SECONDS);
+    for (const [number, at] of this.#lying) {
+      if (now - at >= QUESTION_SECONDS) {
+        this.#lying.delete(number);
+      }
+    }
     if (tapped) {
       this.#hurried = false;
+      this.#setRefused(false);
     }
-    if (this.#open === undefined && (tapped || !this.#refused) && this.#lying.length < LYING) {
+    if (this.#refused) {
+      return;
+    }
+    if (this.#open === undefined && this.#lying.size < LYING) {
       this.#there = true;
+    } else if (tapped) {
+      this.#d.remind();
     }
   }
 
-  #ended(result: "signed" | SignInFailed["reason"]): void {
+  #ended(question: number, result: "signed" | SignInFailed["reason"]): void {
     this.#open = undefined;
-    this.#setRefused(result === "refused");
+    if (result === "signed" || result === "refused") {
+      this.#answered(question, result === "signed");
+    }
     this.#d.onQuestion(result);
+  }
+
+  /**
+   * What they said to a question. False if it does not count: they have said something else to a newer one,
+   * and only clear the older one away.
+   */
+  #answered(question: number, yes: boolean): boolean {
+    if (question < this.#said.question && yes !== this.#said.yes) {
+      return false;
+    }
+    this.#said = { question: Math.max(question, this.#said.question), yes };
+    this.#setRefused(!yes);
+    return true;
   }
 
   /**
    * An answer to a question that was given up. Its person has found their phone, so they are asked anew at
    * once, once: a signer that is always late would be asked in a circle. A no is a no.
    */
-  #late(result: "signed" | "refused"): void {
-    if (result === "refused") {
-      this.#setRefused(true);
-      this.#why = REFUSED;
-    } else if (!this.#hurried) {
+  #late(question: number, result: "signed" | "refused"): void {
+    if (this.#answered(question, result === "signed") && result === "signed" && !this.#hurried) {
       this.#hurried = true;
       this.#until = 0;
     }
@@ -317,6 +346,8 @@ interface PersonDeps extends SignInDeps {
   /** They said no here before the last start. */
   refused: boolean;
   onRefused: (refused: boolean) => void;
+  /** Sends the newest question about this relay to the signer once more. */
+  remind: () => void;
 }
 
 /** Where people said no, so that no start of the gateway asks them once more. */
@@ -376,6 +407,7 @@ export class SignIns {
         ...this.#d,
         refused: refusals.signInRefused(pubkey, relay),
         onRefused: (refused) => refusals.setSignInRefused(pubkey, relay, refused),
+        remind: () => person.signer.remind?.(relay),
       });
       person.at.set(relay, known);
     }

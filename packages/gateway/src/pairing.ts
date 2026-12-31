@@ -118,9 +118,13 @@ class RemoteSigner implements AuthSigner {
     this.#line.wake();
   }
 
+  remind(relay: string): void {
+    this.#line.remind(relay);
+  }
+
   async signIn(relay: string, challenge: string): Promise<unknown> {
     const template = JSON.stringify(signInTemplate(relay, challenge));
-    const answer = await this.#line.ask("sign_event", [template], OPEN_MS);
+    const answer = await this.#line.ask("sign_event", [template], OPEN_MS, relay);
     // It is awake.
     void this.askForRelays();
     try {

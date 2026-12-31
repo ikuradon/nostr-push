@@ -705,3 +705,35 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 118. **An end at the signer** is noticed at the next question. To ask now and then whether it still holds would
      wake a phone for nothing, so what is signed in lasts until its connection ends. Whoever wants it to
      end at once does it here.
+
+## Setting up a personal gateway
+
+119. **The first code is printed, not logged.** The log has no secrets, and is what people send to somebody who
+     helps them. The code goes to the standard output beside it, where `docker logs` shows both. It opens a
+     page that shows its owner's relays and can end a pairing, but cannot give the right to sign in to
+     anybody else: only a signer of `OWNER` can be paired.
+120. **A code for each start, until a signer is paired.** Only its hash is stored, so the second start cannot
+     print the first one again. It prints a new one, and the one before is worth nothing. After the first
+     pairing no start prints any, also when that pairing was ended: an old log should open nothing.
+121. **Five codes a minute from one client**, not from all together. Nobody guesses 128 bits either way, but
+     with one limit for all a stranger could keep the owner out.
+122. **Whoever can write to the database can open the page.** The commands of the admin tool make themselves a
+     session of a minute there and then use the page's own addresses on the loopback. A second door, a
+     socket or a port, would need its own lock. They have the machine already.
+123. **The commands ask the running gateway** (`LISTEN_HOST` and `PORT`). `unpair` works without it: it deletes the
+     pairing in the database, says that the signer has not been told, and a gateway that runs all the
+     same notices within a minute and does the rest.
+124. **No relay of ours for `nostrconnect://`.** Whoever pairs with an address of the gateway has to name a relay
+     that their signer uses, or the operator names some (`SIGNER_RELAYS`). A default in the program would
+     send everybody's first contact to one stranger who never agreed. An address of the signer
+     (`bunker://`) brings its relays along.
+125. **"Delete everything"** ends the pairing, stops, and deletes the database and the file with the keys. Then
+     the program ends. If something starts it again it is a new gateway with a new code. What the
+     operator has set by hand (keys in the environment, `OWNER_KEY_FILE`) it cannot delete, and says so.
+126. **Keys made by the gateway itself** are for this mode only. A gateway for many has an operator who backs up
+     its keys apart from the database; the person who runs one for themselves loses the paper they are
+     written on. The price: a copy of the whole volume holds the key and what is sealed with it, so it
+     is as good as the pairing. A copy of the database alone is not.
+127. **`403` before `404`.** The NIP answers `404` for a subscription of somebody else. At a personal gateway
+     everybody but its user is somebody else, whatever they ask for, so every request another key signed is
+     `403 closed`. Requests with a bearer token are answered as everywhere: only the user's devices have one.

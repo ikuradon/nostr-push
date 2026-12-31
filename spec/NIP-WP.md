@@ -264,6 +264,7 @@ Most relays give a gift wrap only to its recipient, after a NIP-42 sign-in, and 
 - It MUST ask the signer for nothing but `kind:22242`, and MUST check the answer before it sends it: the user's `pubkey`, id and signature, the kind, empty `content`, a `created_at` close to now, and exactly two tags, `relay` with the URL it connected to and `challenge` with the challenge open on that connection. A challenge that names another relay is signed for the relay it came from.
 - With a remote signer it asks for the permission `sign_event:22242` and for no other, and MUST NOT use what a signer allows beyond that. It MUST NOT sign in unless `get_public_key` names the user it serves, MUST drop answers that another key signed, and MUST treat the signer's relays as addresses that a stranger gave it.
 - The user can end it at any time, at the gateway or at the signer. Ended at the gateway, it MUST close at once what it opened as the user. Ended at the signer, there are no new sign-ins, and those that stand last as long as their connections.
+- Whose gateway it is concerns nobody else. What it answers to somebody who has not shown to be its user, the metadata, pages and errors included, MUST NOT name that user, and a request that another key signed gets `403 closed`, whatever it asks for.
 
 A connection that is signed in this way counts in Diagnostics as one with the read grant. What arrives on it was readable for the user, which does not make it anonymously readable: `from` and `preview` stay out unless the public may read the event too.
 

@@ -33,6 +33,7 @@ import { Inbox } from "./inbox.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
+import { ownerSigner } from "./owner-key.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { Asker } from "./relay/asker.ts";
@@ -71,6 +72,20 @@ export interface GatewayOptions {
   signer?: AuthSigner;
 }
 
+/** What signs in as the owner of a personal gateway. Two ways would hide which one was used. */
+const signerOf = (
+  { owner, ownerKeyFile }: GatewayConfig,
+  signer: AuthSigner | undefined,
+): AuthSigner | undefined => {
+  if (owner === undefined || ownerKeyFile === undefined) {
+    return signer;
+  }
+  if (signer) {
+    throw new Error("OWNER_KEY_FILE and a signer are both given: take the file away");
+  }
+  return ownerSigner(ownerKeyFile, owner);
+};
+
 export class Gateway {
   readonly config: GatewayConfig;
   readonly store: Store;
@@ -103,6 +118,8 @@ export class Gateway {
   #maintenance: NodeJS.Timeout | undefined;
 
   constructor(config: GatewayConfig, opts: GatewayOptions = {}) {
+    // First of all: a key that others can read stops everything.
+    const signer = signerOf(config, opts.signer);
     this.config = config;
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
     this.startedAt = this.now();
@@ -181,8 +198,8 @@ export class Gateway {
       doors,
       signIns: this.signIns,
     });
-    if (opts.signer) {
-      this.signIns.set(opts.signer);
+    if (signer) {
+      this.signIns.set(signer);
     }
     this.watchers = this.relays.attached;
     const bridge = new BridgeVerifier(

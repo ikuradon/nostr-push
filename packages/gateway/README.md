@@ -3,7 +3,8 @@
 Reference [NIP-WP](../../spec/NIP-WP.md) push gateway. It reads the relays it is **attached** to,
 which know it and let it read. Two switches, both off by default, add other sources, or replace that
 one: relays that call it (`ACCEPT_NIP9A`, see **NIP-9A callbacks**), and relays that do not know it, for
-users who ask for that (`WATCH_EXTERNAL`, see **Outside relays**). It implements the operation table of
+users who ask for that (`WATCH_EXTERNAL`, see **Outside relays**). `MODE=personal` makes it a gateway for
+one person, whose messages it can watch too (see **A gateway for one person**). It implements the operation table of
 the NIP and follows [GUIDE §1–2](../../spec/GUIDE.md).
 
 ```sh
@@ -209,7 +210,8 @@ names (`FALLBACK_RELAYS`), and the relays each user reads (the `kind:10002` thei
 stays exactly as it is. None of these relays has agreed to anything, so (GUIDE §1.14):
 
 - **The gateway never signs in there.** It gets what anybody gets, and what such a relay shows is
-  public: pushes carry names and text.
+  public: pushes carry names and text. (A gateway for one person may sign in as this person, on
+  connections of their own: see below.)
 - **It asks a relay about a user only if that user's registration turned the source on**:
   `relays.fallback` for the operator's list, `relays.nip65_read` for the user's own. Both are off unless
   a client asks. **Registrations that are stored stay as they are** when you turn the switch on or
@@ -648,9 +650,69 @@ app somebody uses, what they turned on beyond "with or without reactions", or wh
 **Gateway and bridge in one hand.** Whoever publishes a phone app may run its bridge as well. Then keep the
 two apart, as "Bridges of phone apps" says: whoever holds both databases can join a person to a phone.
 
+## A gateway for one person
+
+Most relays give a private message only to the one it is for, after a sign-in. A gateway for everybody
+cannot sign in as its users, so it never sees their messages. One that serves **you alone** can: you give
+it the right to sign in as you, and your phone or browser rings for messages and for posts that only
+members of a relay read (GUIDE §1.15).
+
+```sh
+MODE=personal
+OWNER=npub1…                                # your public key
+OPERATOR_CONTACT=mailto:you@example.com     # relays see it, and the page at GATEWAY_ORIGIN shows it
+OWNER_KEY_FILE=/run/secrets/owner.key       # or nothing: then it signs in nowhere
+```
+
+and the keys, `GATEWAY_ORIGIN` and `LOG_SALT` as for every gateway. `ATTACHED_RELAYS`, `PUSH_ORIGINS` and
+the switches of the other modes stay out: the mode turns on what it needs, and does not start with
+settings that say otherwise. Only `OWNER` can register, ten browsers and phones at most. A second account
+is a second gateway, with a database and a `GATEWAY_SECRET_KEY` of its own. In the client turn on the relays
+of your list, those of your messages (`dm_relays`), and up to ten more (`extra`), and direct messages.
+
+**What to sign in with.** A remote signer (NIP-46) is the better way: your key stays where it is, you see what
+is asked for, and you can take the right back. **This version does not speak to one yet.** What there is:
+
+`OWNER_KEY_FILE`, a file with your secret key (`nsec1…` or 64 hex digits). **Whoever gets this file is
+you: they can write as you, read your messages, and nothing you do takes that back, for ever.** So does
+whoever gets into the machine, or into a backup that holds the file. Try it with an account made for that
+first, and think twice before you do it with yours. If you do:
+
+```sh
+umask 077; cat > owner.key      # paste the key, Enter, Ctrl-D: it is in no shell history
+chmod 400 owner.key; sudo chown 1000 owner.key      # the user of the Docker image
+docker run … -v "$PWD/owner.key:/run/secrets/owner.key:ro" …
+```
+
+The gateway does not start with a file that others can read, or with the key of somebody else than `OWNER`.
+It takes no key from the environment, where every program and `docker inspect` shows it. It reads the
+file once, into the part that signs sign-ins (`kind:22242`) and can sign nothing else. The key is not in the
+database, so it is in no backup of that, and in no log.
+
+**Where it signs in**: at the relays of your `kind:10050` when they send a challenge, and at the relays you
+read (`kind:10002` or named by hand) if they refuse posts otherwise. Not at `FALLBACK_RELAYS`, nor at relays that only
+call. At most relays it signs in nowhere, because they show posts to everybody. Each sign-in is on a
+connection that asks for you alone; beside it stays the anonymous one. A post that the public may read
+rings with name and text, any other one without. A message always rings without: the gateway cannot open it.
+
+**How often.** About once a day for each such relay, that is whenever a connection is made anew. A relay
+that never has enough gets six at once, then one in ten minutes.
+
+**When it does not work** the diagnostics of your client say `auth-required` with the reason: "you have given this
+server no signer", "your signer did not answer", or what the relay said. Posts that need no sign-in go on
+ringing. "Send a test notification" tries again at once; by itself the gateway does so after 5 minutes, then
+twice as long each time, up to 6 hours. `nostr_push_signer_questions_total` counts how it went.
+
+**To end it**, take `OWNER_KEY_FILE` out, delete the file and restart: the gateway signs in nowhere, and forgets how far
+it had read as you. It cannot forget the key for whoever has copied it.
+
+**What whoever holds the machine can read**: when you get a message and at which relay, not from whom or what;
+whom you follow and mute, as far as your settings need it; posts of the closed relays you read, as they
+arrive; and with the file all that you can. The relays see your sign-in come from this address.
+
 ## Not yet
 
-`relays.extra`, zaps, words, hashtags and conversations in private mutes, `/suppress`
+Remote signers (NIP-46), zaps, words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

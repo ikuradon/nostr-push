@@ -121,6 +121,11 @@ export interface GatewayConfig {
    * sign in at relays (GUIDE §1.15).
    */
   owner: string | undefined;
+  /**
+   * `OWNER_KEY_FILE`: where the owner's secret key lies, to sign in with. The key itself is in no
+   * setting: `owner-key.ts` alone reads it.
+   */
+  ownerKeyFile: string | undefined;
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -710,6 +715,7 @@ export const makeConfig = (
     guest,
     createsPerHour,
     owner: c.owner,
+    ownerKeyFile: c.ownerKeyFile,
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -755,8 +761,10 @@ const ownerOf = (env: Record<string, string | undefined>): string | undefined =>
     throw new Error("MODE takes personal, or nothing");
   }
   if (!env.MODE) {
-    if (env.OWNER) {
-      throw new Error("OWNER needs MODE=personal");
+    for (const name of ["OWNER", "OWNER_KEY_FILE"]) {
+      if (env[name]) {
+        throw new Error(`${name} needs MODE=personal`);
+      }
     }
     return undefined;
   }
@@ -810,6 +818,7 @@ export const loadConfig = (
     refusedHosts: list(env.REFUSED_HOSTS),
     maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
     ...(owner === undefined ? {} : { owner }),
+    ...(env.OWNER_KEY_FILE ? { ownerKeyFile: env.OWNER_KEY_FILE } : {}),
     ...(owner === undefined || env.ACCESS
       ? { access: env.ACCESS === "closed" ? ("closed" as const) : ("open" as const) }
       : {}),

@@ -543,7 +543,9 @@ available in CI.
   Multi-stage (`pnpm deploy --legacy --prod` after building `@nostr-push/protocol`, whose
   `dist` the deploy copies), runs as the image's `node` user with the application read-only,
   and keeps the database in the `/data` volume (`DB_PATH=/data/gateway.sqlite`: an env file
-  made from `.env.example` must leave `DB_PATH` out). Nothing is
+  made from `.env.example` must leave `DB_PATH` out). Where a host mounts the volume for root alone,
+  start it as root (`--build-arg START_AS=root`, or `-u 0`): it gives `/data` to `node` and goes on
+  as that user before the program begins. Nothing is
   baked in: keys and `LOG_SALT` come from the environment at run time (a personal gateway makes its own), and `.dockerignore`
   keeps `.env` files and databases out of the build context. The health check calls `/healthz`.
 - **Backup.** `sqlite3 gateway.sqlite "VACUUM INTO '/backup/gateway-<date>.sqlite'"` from a

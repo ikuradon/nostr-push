@@ -82,6 +82,25 @@ jobs:
           start
           test "$(keys)" = "$before"
           docker rm -f gateway
+      - name: On a volume that belongs to root it takes the volume over and gives up its rights
+        run: |
+          docker build --build-arg START_AS=root -f packages/gateway/Dockerfile -t started-as-root .
+          # Not empty, or Docker would give it the owner that /data has in the image.
+          docker run --rm -u 0 --entrypoint sh -v rooted:/data nostr-push-gateway \
+            -c 'mkdir /data/lost+found && chown -R root:root /data'
+          docker run -d --name rooted -v rooted:/data -e MODE=personal \
+            -e OWNER=npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul \
+            -e GATEWAY_ORIGIN='https://$NAME.example.com' -e NAME=push \
+            -e OPERATOR_CONTACT=mailto:admin@example.com started-as-root
+          for _ in $(seq 20); do
+            sleep 1
+            docker exec rooted node dist/admin-main.js status && break
+          done
+          docker logs rooted | grep -q 'https://push.example.com/setup'
+          docker exec rooted grep -E '^(Uid|Gid|CapEff|NoNewPrivs)' /proc/1/status | tee status
+          test "$(grep -cE '^[UG]id:(\s+1000){4}$' status)" = 2
+          grep -qE '^CapEff:\s+0+$' status
+          docker rm -f rooted
       - name: Build the bridge image
         run: docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
       - name: Non-root, and the deployed protocol package loads

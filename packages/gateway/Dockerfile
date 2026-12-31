@@ -36,11 +36,15 @@ ENV NODE_ENV=production \
 WORKDIR /app
 # Owned by root and read-only for the runtime user; only /data is writable.
 COPY --from=build /out /app
+COPY packages/gateway/start.sh /app/start.sh
 RUN mkdir /data && chown node:node /data
-USER node
+# `root` only for a host that mounts volumes for root alone, as some platforms do: start.sh then hands
+# /data over and goes on as `node`. An argument, because they pass their settings to the build as well.
+ARG START_AS=node
+USER ${START_AS}
 VOLUME ["/data"]
 EXPOSE 8080
 # /healthz is 503 until every attached relay is subscribed and caught up.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
   CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT}/healthz`).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
-ENTRYPOINT ["node", "dist/main.js"]
+ENTRYPOINT ["sh", "/app/start.sh"]

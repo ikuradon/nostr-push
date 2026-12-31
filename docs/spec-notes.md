@@ -746,3 +746,6 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 130. **Who the client is, behind somebody else's proxy.** With `TRUST_PROXY=1` it is the last address in
      `X-Forwarded-For`. On some platforms that one is the platform's own, so all clients would share the five
      tries for a code (121). There `TRUST_PROXY` takes the name of the header that has the client.
+131. **Started as root, for a moment.** Some platforms mount a volume for root alone, and the image's user could not
+     write to it. Only there the image starts as root (`START_AS`, or the user the platform sets), hands the
+     volume over and gives up its rights before the program begins. By default it never has them.

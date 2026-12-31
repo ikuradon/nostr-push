@@ -178,7 +178,8 @@ const signer = (s: SetupState): string => {
   if (s.signer === "other") {
     return `<p class="good">This server signs in with the key file you gave it (<code>OWNER_KEY_FILE</code>).</p>
 <p>Whoever gets that file is you, for ever. A signer is the better way: take the setting and the file away,
-start the server again, and pair one here.</p>`;
+start the server again, and pair one here. Messages that come before you have paired it do not ring at relays
+that want a sign-in, so have the signer ready.</p>`;
   }
   if (s.signer === "remote") {
     return `<p class="good">Paired since ${time(s.since ?? 0)}.</p>

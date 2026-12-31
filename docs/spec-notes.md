@@ -931,7 +931,9 @@ does not know, and nothing else changes.
      and how far it was read for `post` goes with it. Opened again, it is read from then on: the posts of the weeks
      between are no news. The lists of a user who has only `post` on are read at such a relay as at their others.
 166. **Who gives way.** The NIP says nothing about a relay without room for all questions. Here those for posts end first, before
-     the one for the users' own lists, and stay away for a day where a relay refused them. `not-covered` says so.
+     the one for the users' own lists, and stay away for a day where a relay finds the questions too many. `not-covered`
+     says so. Any other refusal of theirs is heeded for them alone, with the waits of GUIDE §1.14: the relay goes on being read
+     for its users.
 167. **The SDK knows them only where a site hands them in** (`optIn: optInCategories(...)`), as with `relaySources` (87).
      The app keeps the choice, for it has to show it, and is asked before every create and every change. An app that
      cannot tell at that moment changes nothing: what the gateway holds goes along as it is, since `preferences` is

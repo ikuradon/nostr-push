@@ -114,8 +114,6 @@ const WITHOUT_TAPS = without(WITH_TAPS, KIND.repost, KIND.genericRepost, KIND.re
 
 const BOTH: readonly FilterGroup[] = ["public", "dm"];
 
-/** Said in place of a relay's own words about a question for `post`. */
-const FEWER_QUESTIONS = "rate-limited: this relay wants fewer questions";
 /**
  * A NOTICE belongs to no question, and everybody who is read for at a relay is shown why it is left
  * alone: whom somebody else wants to hear of is not for them (GUIDE §1.16).
@@ -789,9 +787,7 @@ export class RelayWatcher {
       onClosed: (subId: string, message: string) => {
         const tooMany = isSubscriptionLimitMessage(message);
         if (PostReader.owns(subId)) {
-          if (message.startsWith("rate-limited:")) {
-            this.#heed(FEWER_QUESTIONS, undefined);
-          }
+          // Not heeded for the whole relay: one user's list of people would end what it does for all.
           this.#posts.onClosed(subId, message, tooMany);
           return;
         }
@@ -816,6 +812,9 @@ export class RelayWatcher {
       },
       onNotice: (message: string) => {
         if (c === "anon" && isSubscriptionLimitMessage(message) && this.#posts.giveWay()) {
+          return;
+        }
+        if (c === "anon" && isRefusal(message) && this.#posts.takeRefusal()) {
           return;
         }
         this.#onNotice(c, message);

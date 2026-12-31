@@ -27,6 +27,8 @@ const NAMED_AFTER_LEAVING = 3600;
 const LOOSE = 2;
 /** So long a relay that found the questions too many is not tried with more of them (seconds). */
 const FEWER = 86400;
+/** So long an outside relay is not asked that ended the connection in place of an answer (seconds). */
+const AFTER_HANGING_UP = 3600;
 
 // The relay's own words are not passed on: they may repeat a question, and that names people.
 const says = (state: string, message: string | null = null): GroupState => ({ state, message });
@@ -376,6 +378,18 @@ export class PostReader {
     return true;
   }
 
+  /**
+   * The relay refused something and did not say what. True if one of these questions is without an
+   * answer: then they are taken to be meant, and wait. If it was another, the relay will say so again.
+   */
+  takeRefusal(): boolean {
+    const open = [...this.#wires.values()].filter((w) => !w.eose || w.page?.id !== undefined);
+    for (const w of open) {
+      this.#failed(w, REFUSED);
+    }
+    return open.length > 0;
+  }
+
   /** Now and then, and when the relay may be asked again. */
   look(): void {
     for (const reg of this.#subs.values()) {
@@ -391,6 +405,7 @@ export class PostReader {
   }
 
   disconnected(): void {
+    const unanswered = [...this.#wires.values()].some((w) => !w.eose);
     for (const w of this.#wires.values()) {
       clearTimeout(w.timer);
       clearTimeout(w.page?.timer);
@@ -399,6 +414,10 @@ export class PostReader {
     this.#asked.clear();
     if (!this.#d.outside) {
       this.#patience = new Patience(true, this.#d.now);
+    } else if (unanswered && !this.#stopped) {
+      // It may have hung up because of the question. Asked at once on each new connection, it would
+      // end them all, and with them what is read for its users.
+      this.#patience.refused(NO_ANSWER, AFTER_HANGING_UP);
     }
   }
 

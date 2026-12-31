@@ -87,7 +87,7 @@ describe("at the gateway's own relay", () => {
     await waitFor(() => h.push.for(p.name).some((x) => x.id === last.id), 8000, "the last post");
     await waitFor(() => h.gateway.store.queueDepth() === 0);
     h.push.deliveries.splice(
-      h.push.deliveries.findIndex((d) => d.payload.id === last.id),
+      h.push.deliveries.findIndex((d) => d.device === p.name && d.payload.id === last.id),
       1,
     );
   };
@@ -638,6 +638,68 @@ describe("at relays of the users", () => {
     expect(why).toBe("rate-limited: too many questions for ...");
     expect(world.h.logs.join("\n")).not.toContain(B);
   });
+
+  it.each<[string, (r: TestRelay) => void]>([
+    [
+      "with CLOSED",
+      (r) => {
+        r.refuseReq = (id) =>
+          id.startsWith("po:") ? "rate-limited: too many authors in one filter" : undefined;
+      },
+    ],
+    [
+      "with a NOTICE",
+      (r) => {
+        r.holdReqs = (id) => {
+          const isForPosts = id.startsWith("po:");
+          if (isForPosts) {
+            r.notice("rate-limited: too many authors in one filter");
+          }
+          return isForPosts;
+        };
+      },
+    ],
+    [
+      "by hanging up",
+      (r) => {
+        r.holdReqs = (id) => {
+          const isForPosts = id.startsWith("po:");
+          if (isForPosts) {
+            r.dropConnections();
+          }
+          return isForPosts;
+        };
+      },
+    ],
+  ])(
+    "a relay that refuses the question for posts (%s) is read for its users as before",
+    async (_, refuse) => {
+      const r = await relay();
+      await world.h.start(on({ posts: true }));
+      const p = await person([r], {
+        preferences: { categories: ["mention", "post"], public_mute_list: false },
+      });
+      await world.covered(p, r);
+      refuse(r);
+      await name(p, [B]);
+      await waitFor(() => r.reqs.some((q) => q.subId.startsWith("po:")), 8000, "asked for posts");
+      // Nobody else is made to wait for it: neither who comes now, nor after the next lost connection.
+      const newcomer = await person([r]);
+      await world.covered(newcomer, r);
+      r.dropConnections();
+      await sleep(100);
+      await world.covered(p, r);
+      await world.covered(newcomer, r);
+      const events = [p, newcomer].map((o) => note(carol, [["p", o.pk]], "hello"));
+      for (const e of events) {
+        r.publish(e);
+      }
+      await waitFor(() => told(p).length + told(newcomer).length === 2, 8000, "both told");
+      expect((await diagnostics(p)).readiness.post).toBe("none");
+      expect(r.reqs.filter((q) => q.subId.startsWith("po:"))).toHaveLength(1);
+    },
+    20000,
+  );
 
   it("a relay that wants a sign-in first gets none for posts", async () => {
     const r = await relay();

@@ -8,6 +8,7 @@ import {
 } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { deliveryClass } from "../src/intake.ts";
 import { isForAnother, ZapKeys, zapDocumentOf } from "../src/zap-keys.ts";
 import { readInvoice } from "../src/zap-receipt.ts";
 import { createHarness, type Harness, note, waitFor } from "./support/harness.ts";
@@ -108,7 +109,8 @@ describe("zaps", () => {
     });
     expect(sub.pushOf(second)).toMatchObject({ from: B, amount: 100_000 });
     expect(sub.pushOf(second)).not.toHaveProperty("preview");
-    expect(h.push.deliveries[0]?.headers).toMatchObject({ urgency: "normal", ttl: "86400" });
+    expect(deliveryClass("zap")).toEqual({ ttl: 86400, urgency: "normal" });
+    expect(h.push.deliveries[0]?.headers).toMatchObject({ urgency: "normal" });
     expect(server.asked).toEqual(["/.well-known/lnurlp/alice"]);
   });
 

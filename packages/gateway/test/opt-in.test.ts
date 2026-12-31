@@ -2,6 +2,7 @@
 import type { NostrEvent } from "@nostr-push/protocol";
 import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { deliveryClass } from "../src/intake.ts";
 import { createHarness, type Harness, note, waitFor } from "./support/harness.ts";
 
 const { alice, bob } = TEST_SECRET_KEYS;
@@ -65,9 +66,8 @@ describe("quotes", () => {
     expect(both.said()).toEqual({ [quote.id]: "quote", [mention.id]: "mention" });
     expect(only.said()).toEqual({ [quote.id]: "quote" });
     expect(follows.said()).toEqual({ [mention.id]: "mention" });
-    const urgencies = new Set(
-      h.push.deliveries.map((d) => `${d.headers.urgency}/${d.headers.ttl}`),
-    );
-    expect([...urgencies]).toEqual(["high/86400"]);
+    // A second that a push waited is taken off its TTL, so that is looked at where it comes from.
+    expect(deliveryClass("quote")).toEqual({ ttl: 86400, urgency: "high" });
+    expect(new Set(h.push.deliveries.map((d) => d.headers.urgency))).toEqual(new Set(["high"]));
   });
 });

@@ -103,7 +103,7 @@ ${body}
 </html>
 `;
 
-const COMMAND = "node dist/admin-main.js setup-code";
+const COMMAND = "node /app/dist/admin-main.js setup-code";
 
 /** Before anybody has shown who they are: nothing here says whose gateway it is. */
 export const enterPage = (name: string, problem?: string): string =>

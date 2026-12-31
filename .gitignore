@@ -5,6 +5,7 @@ coverage/
 *.sqlite
 *.sqlite-*
 *.keys
+*.tar
 *.db
 .env
 *.env

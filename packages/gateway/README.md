@@ -680,6 +680,11 @@ not start with settings that say otherwise. `ATTACHED_RELAYS` and `PUSH_ORIGINS`
 can register, ten browsers and phones at most, in a database that nobody else is in. A second account is
 a second gateway, with a database and keys of its own.
 
+**Where to run it.** [`examples/personal`](examples/personal) has a compose file with a proxy that gets its
+certificate by itself (three lines to fill in), files for two hosting platforms, and what to do behind a home
+connection, for an update, a backup and a move. Whoever wants to run gateways for others, one for each,
+reads [this page](../../docs/hosting-for-others.md) first.
+
 **Setting it up.** The program prints a code when it starts (`docker logs`). Open `/setup` at your address and
 enter it. The page pairs your signer, shows your relays with what each of them does, and has the address of
 the gateway to scan with your phone. A proxy in front has to pass on `/setup` and what is below it, beside

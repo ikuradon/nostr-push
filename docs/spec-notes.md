@@ -749,3 +749,9 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 131. **Started as root, for a moment.** Some platforms mount a volume for root alone, and the image's user could not
      write to it. Only there the image starts as root (`START_AS`, or the user the platform sets), hands the
      volume over and gives up its rights before the program begins. By default it never has them.
+132. **Two volumes in the compose file**, one of them worth keeping. In one alone the proxy, which faces the
+     Internet, could read the gateway's keys. The other has the certificate, and the proxy gets a new one
+     without it.
+133. **No secret key at a platform.** Whoever runs the platform can read what a program there reads, also a file
+     that is called a secret. A pairing can be ended, a key cannot be taken back, so the files for
+     platforms do not ask for one, and the page for hosts says never to take one.

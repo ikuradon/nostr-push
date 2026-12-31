@@ -1,0 +1,68 @@
+# A gateway for one person: the gateway, and a proxy that gets its certificate by itself. README.md
+# beside this file says how to set it up, update it, back it up and move it.
+#
+#   cp .env.example .env     fill in three lines, and never commit it
+#   docker compose up -d --build
+#   docker compose logs gateway     has the code for https://<your address>/setup
+name: nostr-push
+services:
+  gateway:
+    build:
+      context: ../../../..
+      dockerfile: packages/gateway/Dockerfile
+    environment:
+      MODE: personal
+      OWNER: ${OWNER:?your public key, npub1…, goes into the file .env}
+      GATEWAY_ORIGIN: https://${DOMAIN:?the name of your server goes into the file .env}
+      OPERATOR_CONTACT: ${CONTACT:?an address for the operators of relays goes into the file .env}
+      SIGNER_RELAYS: ${SIGNER_RELAYS:-}
+      # Only the proxy below reaches it, and hands the client's address on.
+      TRUST_PROXY: "1"
+    # Everything worth keeping: the registrations, the pairing with your signer, the gateway's keys.
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # It takes about 100 MB.
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  proxy:
+    image: caddy:2
+    environment:
+      DOMAIN: ${DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # The certificate alone, away from the gateway's keys. Lost, the proxy gets another one.
+      - certificate:/data
+    depends_on:
+      - gateway
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+
+volumes:
+  data:
+  certificate:

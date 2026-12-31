@@ -101,6 +101,31 @@ jobs:
           test "$(grep -cE '^[UG]id:(\s+1000){4}$' status)" = 2
           grep -qE '^CapEff:\s+0+$' status
           docker rm -f rooted
+      - name: The compose file for one person serves the setup page over TLS, and its volume can be moved
+        working-directory: packages/gateway/examples/personal
+        run: |
+          # For this name Caddy makes a certificate itself, and asks nobody.
+          sed -e 's/^DOMAIN=.*/DOMAIN=localhost/' \
+            -e 's/^OWNER=.*/OWNER=npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/' \
+            .env.example > .env
+          up() {
+            docker compose up -d --build
+            curl -ksS --retry 20 --retry-delay 1 --retry-all-errors --fail https://localhost/.well-known/nostr-push.json
+          }
+          status() { curl -ks -o /dev/null -w '%{http_code}' "https://localhost$1"; }
+          up | grep -q user_auth || { docker compose logs; exit 1; }
+          test "$(status /setup)" = 200
+          test "$(status /healthz)$(status /metrics)" = 404404
+          docker compose exec -T gateway node dist/admin-main.js status
+          before=$(docker compose exec -T gateway sha256sum /data/gateway.sqlite.keys)
+          # As its README says.
+          docker compose stop gateway
+          docker compose run --rm --no-deps -T --entrypoint tar gateway -c -f - -C /data . > gateway.tar
+          docker compose down -v
+          docker compose run --rm --no-deps -T --entrypoint tar gateway -x -f - -C /data < gateway.tar
+          up | grep -q user_auth || { docker compose logs; exit 1; }
+          test "$(docker compose exec -T gateway sha256sum /data/gateway.sqlite.keys)" = "$before"
+          docker compose down -v
       - name: Build the bridge image
         run: docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
       - name: Non-root, and the deployed protocol package loads

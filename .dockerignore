@@ -11,5 +11,7 @@
 **/*.sqlite
 **/*.sqlite-*
 **/*.keys
+# A copy of a volume, as examples/personal/README.md makes it.
+**/*.tar
 **/*.db
 smoke/test-results

@@ -1,0 +1,33 @@
+# A gateway for one person at Render. packages/gateway/examples/personal/README.md says how. Render reads this
+# file, asks for the two values below that it cannot know, and makes the service.
+services:
+  - type: web
+    name: my-push-server
+    runtime: docker
+    dockerfilePath: ./packages/gateway/Dockerfile
+    dockerContext: .
+    # Not the free plan: that one sleeps after 15 minutes and has no disk.
+    plan: 0.5c-512mb
+    healthCheckPath: /healthz
+    # You decide when it is updated, not whoever writes to the repository.
+    autoDeployTrigger: "off"
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      # Your public key, npub1…, never the secret one.
+      - key: OWNER
+        sync: false
+      # Whom the operator of a relay can write to: mailto: or https:. It is public.
+      - key: OPERATOR_CONTACT
+        sync: false
+      - key: MODE
+        value: personal
+      - key: GATEWAY_ORIGIN
+        value: $RENDER_EXTERNAL_URL
+      - key: TRUST_PROXY
+        value: "1"
+      # Only to take over the disk: the program runs as a user without rights.
+      - key: START_AS
+        value: root

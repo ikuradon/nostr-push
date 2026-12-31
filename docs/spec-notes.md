@@ -605,3 +605,46 @@ The draft was read once more before this was written: PR #2194 still stands at `
     encrypted for the user's own device, so a personal gateway could put the name and text of a
     members' post in it and tell nobody new, except where a bridge or a Service Worker keeps
     more than it should. Nothing is built; it needs a rule in the NIP first, and a word on lock screens.
+
+## The sign-in
+
+The state table of a connection that may sign in (`packages/gateway/src/relay/connection.ts`, `#onChallenge` to
+`#forgetSignIn`). It is on paper because a mistake here costs messages or signs too much, and it is to be
+checked by somebody who did not write it. "Own" is the gateway's own key at an attached relay; "user" is
+a personal gateway at an outside relay, whose signer may be asked only now and then.
+
+| State | `authPending` | What the relay sends on it counts |
+| --- | --- | --- |
+| **open**: no challenge yet | no | as `unverified` |
+| **asking**: the signer has the newest challenge | yes | not |
+| **sent**: `AUTH` is out, `OK` is not in | yes | not |
+| **signed in** | no | as verified |
+| **failed**: the newest challenge has no answer the relay took | no | not |
+
+| What happens | open | asking | sent | signed in | failed |
+| --- | --- | --- | --- | --- | --- |
+| A new challenge | asking, or failed if the signer may not be asked | the open question is dropped; asking with the new one, once the signer is done with the old | as in asking; the late `OK` is ignored | own: asking. user: kept, nothing else happens | asking, or failed |
+| The same challenge again | does not happen | nothing | nothing | nothing | nothing |
+| The signer answers, and the check holds | | sent | an answer to a dropped question: thrown away | as before it | as before it |
+| It is silent for 20 s, says no, or the check fails | | failed | | | |
+| `OK` true for our event | | | signed in; every REQ goes out anew | | |
+| `OK` false for our event | | | failed | | |
+| `CLOSED auth-required:` to a REQ | the REQ waits for a challenge | it is sent anew once signed in | the same | user, with a challenge kept: asking. Otherwise the REQ waits | it waits |
+| Time passes until the signer may be asked | | | | | user: asking. own: nothing |
+| The socket closes | ends | the question is dropped | ends | ends | ends |
+
+- An answer is used only if the question is still the connection's: each question has a token of its own,
+  and a new challenge, a new socket and the end of a connection drop it. So nothing signed for one socket is
+  sent on another, and nothing for a challenge that is not good any more.
+- Every new question makes a new epoch. A REQ from an earlier epoch never moves a checkpoint.
+- A relay that takes `AUTH` and never says `OK` leaves it at "sent": nothing counts, until the socket closes.
+
+100. **A challenge that names another relay.** It is a text like any other. The `relay` tag is the address we
+     connected to, so what is signed is worth nothing at the relay it names, unless that one does not look
+     at the tag. NIP-42 tells relays to look.
+101. **A second challenge on a connection that is signed in.** NIP-42 says a sign-in holds for as long as the
+     connection. The gateway's own key answers all the same, as ever; it costs nothing. A user's signer is
+     asked only once the relay refuses something, or a relay with a new challenge each minute would ask it
+     1,440 times a day.
+102. **The check is the same for both keys**, with the relay and the challenge as the only two tags, in this
+     order. A signer that sorts them or adds one has not signed what it was asked to.

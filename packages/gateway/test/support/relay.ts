@@ -98,6 +98,7 @@ export class TestRelay {
   challengePerReq = false;
   /** AUTH events received so far. */
   auths = 0;
+  readonly authEvents: NostrEvent[] = [];
   /** Never send an AUTH challenge and serve every event to everyone (an open relay). */
   noChallenge = false;
   /** Send challenges but never answer an AUTH event (the challenge stays outstanding). */
@@ -283,10 +284,15 @@ export class TestRelay {
     }
   }
 
+  /** The challenge of each open connection. */
+  get challenges(): string[] {
+    return [...this.#clients].map((c) => c.challenge);
+  }
+
   /** Sends a fresh AUTH challenge on every open connection (an earlier AUTH still stands). */
-  rechallenge(): void {
+  rechallenge(challenge?: string): void {
     for (const c of this.#clients) {
-      c.challenge = randomBytes(16).toString("hex");
+      c.challenge = challenge ?? randomBytes(16).toString("hex");
       c.ws.send(JSON.stringify(["AUTH", c.challenge]));
     }
   }
@@ -440,6 +446,7 @@ export class TestRelay {
         c.subs.delete(rest[0] as string);
       } else if (type === "AUTH") {
         this.auths++;
+        this.authEvents.push(rest[0] as NostrEvent);
         if (this.ignoreAuth) {
           return;
         }

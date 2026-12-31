@@ -1,6 +1,6 @@
 /**
- * One WebSocket connection to a relay (NIP-01), optionally authenticating with NIP-42 as
- * the gateway key. Reconnects with backoff.
+ * One WebSocket connection to a relay (NIP-01), optionally signed in with NIP-42: as the gateway
+ * at a relay it belongs to, or as the user of a personal gateway. Reconnects with backoff.
  *
  * NIP-42 handling follows rx-nostr (penpenpng/rx-nostr, MIT: its `AuthProxy` and
  * `SubscribeProxy`): REQs go out as soon as the socket opens, with no wait for a challenge;
@@ -12,6 +12,11 @@
  * already answered on the socket is not answered again: relays such as khatru repeat the
  * same challenge with every REQ they refuse with `auth-required:`, and N refused REQs must
  * not cost N signatures and N re-send rounds.
+ *
+ * The answer may take its time (`sign-in.ts`), since a user's signer may wait for them. It belongs to the
+ * socket and the challenge it was asked for: where either is another by then, it is thrown away. With
+ * a user's signer the sign-in is sparing: see `SignIn.sparing` and the state table in
+ * `docs/spec-notes.md`.
  *
  * Network policy (as for push endpoints): `wss:` only, and the socket connects to an address
  * resolved and checked against the private ranges. `allowPrivate` is the operator's explicit
@@ -30,7 +35,7 @@
  * `Patience`, how many connections one host gets to `Doors`, and how much is read to `Inflow`.
  */
 import { isIP } from "node:net";
-import { type EventTemplate, KIND, type NostrEvent, unixNow } from "@nostr-push/protocol";
+import { unixNow } from "@nostr-push/protocol";
 import WebSocket from "ws";
 import type { Logger } from "../log.ts";
 import {
@@ -44,6 +49,7 @@ import {
 import { Crowded, type Doors, type Entry } from "./doors.ts";
 import type { Inflow } from "./inflow.ts";
 import { FLOOD, isRefusal, type Patience } from "./patience.ts";
+import type { SignIn } from "./sign-in.ts";
 import type { GroupState } from "./watcher.ts";
 
 export type Filter = Record<string, unknown>;
@@ -52,7 +58,7 @@ export interface ConnectionHandlers {
   onOpen(): void;
   /** The socket is open: REQs may be sent (privileged ones may be answered unauthenticated). */
   onReady(): void;
-  /** An AUTH challenge arrived and was answered (privileged connections). */
+  /** An AUTH challenge arrived, and is answered as soon as it is signed (privileged connections). */
   onChallenge?(): void;
   /** The relay accepted the AUTH for the latest challenge: re-send the REQs. */
   onAuthenticated?(): void;
@@ -83,8 +89,8 @@ export interface Guest {
 
 export interface ConnectionOptions {
   url: string;
-  /** Signs the NIP-42 AUTH event; absent for anonymous connections. */
-  signAuth?: (t: EventTemplate) => NostrEvent;
+  /** Answers NIP-42 challenges; absent for anonymous connections. */
+  signIn?: SignIn;
   /** Absent for relays that users name: the log does not say which those are. */
   logger?: Logger;
   label: "anon" | "priv";
@@ -168,7 +174,7 @@ export const withheldReason = (message: string): string => {
 };
 
 /** Challenge strings remembered per socket (repeats of these are not answered again). */
-const MAX_ANSWERED = 16;
+const MAX_HEARD = 16;
 /** Questions remembered whose answer has not ended. */
 const MAX_UNFINISHED = 1000;
 /** How often a guest looks whether its wait is over (ms). */
@@ -199,7 +205,7 @@ export class RelayConnection {
   challenged = false;
   /** An AUTH challenge arrived on the current socket, which is anonymous: it gets no answer. */
   unanswered = false;
-  /** A challenge was answered and its `OK` has not arrived yet. */
+  /** A challenge is being signed, or was answered and its `OK` has not arrived yet. */
   authPending = false;
   /** Characters the relay may still send before it is hung up on; no limit when absent. */
   allowance: number | undefined;
@@ -214,8 +220,12 @@ export class RelayConnection {
   #stopped = false;
   #timer: NodeJS.Timeout | undefined;
   #authEventId: string | undefined;
-  /** Challenge strings answered on the current socket. */
-  #answered = new Set<string>();
+  /** Challenge strings heard on the current socket. */
+  #heard = new Set<string>();
+  /** The newest challenge while it has no answer: only this one is still good (NIP-42). */
+  #open: string | undefined;
+  /** The question to the signer that has no answer yet. */
+  #asking: AbortController | undefined;
   /**
    * At an outside relay: questions whose answer has not ended, and whether we closed them. The rest of
    * such an answer is on its way already, and is no flood.
@@ -251,7 +261,7 @@ export class RelayConnection {
     clearTimeout(this.#timer);
     this.#ready = false;
     this.state = "disconnected";
-    this.authPending = false;
+    this.#forgetSignIn();
     try {
       if (abrupt) {
         this.#ws?.terminate();
@@ -390,11 +400,10 @@ export class RelayConnection {
       this.state = "open";
       this.challenged = false;
       this.unanswered = false;
-      this.authPending = false;
+      this.#forgetSignIn();
       this.authEpoch = 0;
       this.authMessage = null;
-      this.#authEventId = undefined;
-      this.#answered.clear();
+      this.#heard.clear();
       this.#unfinished.clear();
       this.#handlers.onOpen();
       // As in rx-nostr, REQs are not held back waiting for a challenge.
@@ -429,7 +438,7 @@ export class RelayConnection {
       this.#ws = undefined;
       this.#ready = false;
       this.state = "disconnected";
-      this.authPending = false;
+      this.#forgetSignIn();
       clearTimeout(this.#timer);
       this.#handlers.onDisconnect();
       this.#scheduleReconnect();
@@ -529,6 +538,9 @@ export class RelayConnection {
             patience?.answered();
           }
           this.#handlers.onClosed(a, this.#relayText(reason));
+          if (reason.startsWith("auth-required:")) {
+            this.#refusedToUs();
+          }
         }
         break;
       case "NOTICE":
@@ -545,15 +557,15 @@ export class RelayConnection {
         // Only the OK for the AUTH answering the latest challenge settles it.
         if (this.#authEventId !== undefined && a === this.#authEventId) {
           this.#authEventId = undefined;
-          this.authPending = false;
+          this.#opts.signIn?.settled(b === true);
           if (b === true) {
+            this.#open = undefined;
+            this.authPending = false;
             this.state = "authenticated";
             this.authMessage = null;
             this.#handlers.onAuthenticated?.();
           } else {
-            this.state = "auth-failed";
-            this.authMessage = typeof c === "string" ? this.#relayText(c) : "auth failed";
-            this.#handlers.onAuthFailed(this.authMessage);
+            this.#signInFailed(typeof c === "string" ? this.#relayText(c) : "auth failed");
           }
         }
         break;
@@ -569,36 +581,93 @@ export class RelayConnection {
   }
 
   #onChallenge(challenge: string): void {
-    const sign = this.#opts.signAuth;
-    if (!sign) {
+    const { signIn } = this.#opts;
+    if (!signIn) {
       // Anonymous connection: never answer AUTH.
       this.unanswered = true;
       return;
     }
-    if (this.#answered.has(challenge)) {
-      // A repeat of a challenge already answered (pending, accepted or refused): its OK
+    if (this.#heard.has(challenge)) {
+      // A repeat of a challenge already heard (pending, accepted or refused): its OK
       // settles it, and an accepted AUTH still stands.
       return;
     }
-    if (this.#answered.size >= MAX_ANSWERED) {
+    if (this.#heard.size >= MAX_HEARD) {
       // Bounded: a relay that keeps changing its challenge gets the oldest ones answered again.
-      this.#answered.delete(this.#answered.values().next().value as string);
+      this.#heard.delete(this.#heard.values().next().value as string);
     }
-    this.#answered.add(challenge);
+    this.#heard.add(challenge);
     this.challenged = true;
+    this.#open = challenge;
+    if (!(signIn.sparing && this.state === "authenticated" && !this.authPending)) {
+      this.#signIn(signIn, true);
+    }
+  }
+
+  /** A sparing sign-in that held until now is not enough any more: the challenge that came since is. */
+  #refusedToUs(): void {
+    const { signIn } = this.#opts;
+    if (signIn?.sparing && this.state === "authenticated" && !this.authPending) {
+      this.#signIn(signIn, true);
+    }
+  }
+
+  /** Asks a person's signer once more about a challenge it left without an answer, when it is time. */
+  retrySignIn(): void {
+    const { signIn } = this.#opts;
+    if (signIn?.sparing && this.#ready && this.state === "auth-failed" && signIn.may(false)) {
+      this.#signIn(signIn, false);
+    }
+  }
+
+  /** Asks the signer about the open challenge, if it may be asked now. */
+  #signIn(signIn: SignIn, fresh: boolean): void {
+    const challenge = this.#open;
+    if (challenge === undefined) {
+      return;
+    }
+    // Whatever was asked before was for a challenge that is not good any more.
+    this.#forgetSignIn();
+    this.#open = challenge;
     this.authPending = true;
     this.authEpoch++;
     this.#handlers.onChallenge?.();
-    const ev = sign({
-      kind: KIND.clientAuth,
-      created_at: unixNow(),
-      tags: [
-        ["relay", this.url],
-        ["challenge", challenge],
-      ],
-      content: "",
-    });
-    this.#authEventId = ev.id;
-    this.send(["AUTH", ev]);
+    if (!signIn.may(fresh)) {
+      this.#signInFailed(signIn.message);
+      return;
+    }
+    const asking = new AbortController();
+    this.#asking = asking;
+    signIn.answer(this.url, challenge, asking.signal).then(
+      (event) => {
+        if (this.#asking === asking) {
+          this.#asking = undefined;
+          this.#authEventId = event.id;
+          this.send(["AUTH", event]);
+        }
+      },
+      (e: unknown) => {
+        if (this.#asking === asking) {
+          this.#asking = undefined;
+          this.#signInFailed(e instanceof Error ? e.message : "auth failed");
+        }
+      },
+    );
+  }
+
+  #signInFailed(message: string): void {
+    this.authPending = false;
+    this.state = "auth-failed";
+    this.authMessage = message;
+    this.#handlers.onAuthFailed(message);
+  }
+
+  /** What belonged to the socket, or to an older challenge: an answer to it is thrown away. */
+  #forgetSignIn(): void {
+    this.#asking?.abort();
+    this.#asking = undefined;
+    this.#open = undefined;
+    this.#authEventId = undefined;
+    this.authPending = false;
   }
 }

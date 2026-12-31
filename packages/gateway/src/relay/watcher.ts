@@ -41,7 +41,6 @@ import {
   type Category,
   DM_KINDS,
   type FilterGroup,
-  finalizeEvent,
   isEventShape,
   KIND,
   LIST_KINDS,
@@ -54,6 +53,7 @@ import type { ConnRole, Store, SubscriptionRow } from "../db.ts";
 import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
+import { KeySigner } from "../signer.ts";
 import type { Verifier } from "../verified.ts";
 import { type Guest, RelayConnection } from "./connection.ts";
 import type { Doors } from "./doors.ts";
@@ -78,10 +78,13 @@ import {
   victimOrder,
   wireUnits,
 } from "./planner.ts";
+import { OwnSignIn } from "./sign-in.ts";
 
 const TWO_DAYS = 2 * 86400;
 /** NIP-11 is fetched again on a reconnect when older than this (seconds). */
 const RELAY_INFO_MAX_AGE = 3600;
+/** So long the gateway waits for its own signature (ms). */
+const SIGNER_MS = 20_000;
 /** Merged wires kept for a late truncation cap while NIP-11 is outstanding (a bound). */
 const MAX_CAP_EVIDENCE = 4096;
 /** No question for lists for this long after the relay found our questions too many (seconds). */
@@ -423,9 +426,7 @@ export class RelayWatcher {
     this.#messages = new Patience(true, deps.now);
     const named = outside?.fallback === false;
     this.#label = named ? "external" : url;
-    const signAuth = (t: Parameters<typeof finalizeEvent>[0]) =>
-      finalizeEvent(t, deps.config.secretKey);
-    const { userAgent } = deps.config;
+    const { userAgent, secretKey } = deps.config;
     const common = { url, allowPrivate: this.#allowPrivate, ...this.#dial, userAgent };
     this.anon = new RelayConnection(
       {
@@ -438,7 +439,13 @@ export class RelayWatcher {
     );
     this.priv = new RelayConnection(
       // Never opened at an outside relay, and without a key there.
-      { ...common, label: "priv", ...(this.#outside ? {} : { signAuth, logger: deps.logger }) },
+      {
+        ...common,
+        label: "priv",
+        ...(outside
+          ? {}
+          : { signIn: new OwnSignIn(new KeySigner(secretKey), SIGNER_MS), logger: deps.logger }),
+      },
       this.#handlers("priv"),
     );
     this.privileged = !outside && (deps.config.dm || deps.config.privilegedPublicKinds.length > 0);

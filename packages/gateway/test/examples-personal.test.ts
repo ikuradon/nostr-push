@@ -63,6 +63,6 @@ it("render.yaml, with the two values it asks for", () => {
   expect(started(made)).toMatchObject({
     owner: pk,
     origin: "https://mine.example.com",
-    trustProxy: true,
+    trustProxy: "cf-connecting-ip",
   });
 });

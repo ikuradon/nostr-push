@@ -709,14 +709,24 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      no knowledge whether a relay shows all, some or nothing without one. If the sign-in is faster than that
      first answer, what is not seen yet may be either, and is a `gap` if the relay was last read more than a
      minute before. One that is being read when the signer comes was read until then, though its checkpoint
-     may be ten minutes old (86).
+     may be ten minutes old (86). If the right was gone for more than a minute and is given again, a message
+     that came meanwhile to a relay that refuses everybody without a sign-in is told as a `gap` too (108).
 108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
      them, and who takes the right away should not find it in the database. That holds for each of their
      registrations, also one that is `gone` or has messages turned off, and if nothing runs when the right
-     goes, it is done at the next start. Where the relay has also answered without the sign-in, it is asked
-     so from then on, and that goes on where the reading was; the time stands for the anonymous question
-     then, and moves on with it. A registration that is not read keeps only how far the relay was read
-     without the sign-in. Another signer for the same person goes on where the one before was.
+     goes, it is done at the next start. Each relay is asked without the sign-in from then on, and what it
+     shows so rings if it is new. Whether a relay answers so is not known before: the first question for a
+     device that comes while the relay is signed in goes out signed in, and a slow answer may come after the
+     sign-in. But no time is needed to tell what is new. Everything that was read is among the seen ids, and
+     these go back four days, of which a gift wrap's date takes two. So the anonymous question goes on from a
+     day before the right went, or from the first question if that was later, or from how far the relay was
+     last read without the sign-in. A relay that never answers without one leaves only that in the database:
+     when the right went, and since when somebody was read, but not until when. If they had not been read for
+     more than a day by then, because the gateway stood still or the relay was away, that much can be seen: the
+     question goes on from two days before, as far as the seen ids can tell, and the rest is told as a `gap`. A
+     registration that is not read just then keeps only how far the relay was read without the sign-in. Where
+     that never was, it begins anew when it comes back, and what came meanwhile is taken for read without a
+     word. Another signer for the same person goes on where the one before was.
 109. **Both connections bring a post** where the relay shows some of it to everybody: the seen ids sort that
      out. If the signed-in one is first, the event is asked for by its id on the anonymous one, and rings
      with name and text if it is there.

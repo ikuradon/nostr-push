@@ -33,6 +33,7 @@ const TURN_SECONDS = 60;
 const TICK_MS = 250;
 
 const HOUR = 3600;
+const DAY = 24 * HOUR;
 /** Relays without a place whose refusals and failures are remembered. */
 const MAX_REMEMBERED = 5000;
 
@@ -405,10 +406,9 @@ export class WatchSet {
         const here = wishes.filter((w) => w.url === url && w.groups.includes(g));
         const read = (conn: ConnRole) => this.#store.getCheckpoint(id, url, g, conn);
         if (!here.some((w) => w.person !== undefined)) {
-          const openly = g === "dm" ? read("priv-u") : undefined;
-          if (openly !== undefined) {
-            const until = Math.max(openly, read("priv") ?? openly);
-            this.#store.advanceCheckpoint(id, url, g, "anon", until);
+          const from = g === "dm" ? this.#withoutSignIn(read) : undefined;
+          if (from !== undefined) {
+            this.#store.advanceCheckpoint(id, url, g, "anon", from);
           }
           this.#store.dropCheckpoints(id, url, g, "priv");
         }
@@ -423,6 +423,24 @@ export class WatchSet {
         }
       }
     }
+  }
+
+  /**
+   * From where on somebody's messages are read without the sign-in that is gone; `undefined` if nothing was
+   * read here. Whether the relay shows them so is not known before it answers, and if it never does, this
+   * stays in the database: so it must not say until when they were read as the person. It need not. All that
+   * was read is among the seen ids, which are kept for four days, and whatever else the relay shows is new.
+   * With the two days that a date may be too early, a day back leaves one for the relay to answer. If they
+   * were read longer ago than that, it is two days: too far for the seen ids, which is told as a `gap`. It is
+   * never before the first question, since what lay there earlier was not asked for.
+   */
+  #withoutSignIn(read: (conn: ConnRole) => number | undefined): number | undefined {
+    const [asThem, openly, first] = [read("priv"), read("priv-u"), read("priv-b")];
+    if (asThem === undefined) {
+      return openly;
+    }
+    const aDayAgo = this.#d.now() - DAY;
+    return Math.max(asThem < aDayAgo ? aDayAgo - DAY : aDayAgo, openly ?? 0, first ?? 0);
   }
 
   /**

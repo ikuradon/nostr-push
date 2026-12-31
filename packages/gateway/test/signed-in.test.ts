@@ -435,6 +435,23 @@ it.each(["the pairing ends", "it starts without the key file"])(
   },
 );
 
+it("nor does the way it goes on say so, at a relay that shows messages to nobody else", async () => {
+  const r = await membersOnly();
+  await start({ timing: { probeIntervalSeconds: 0.1 } });
+  const p = await me([], [r]);
+  await becomes(p, r, "dm", "quiet");
+  const times = () => world.h.gateway.store.allCheckpoints().map((c) => c.checkpoint);
+  ahead = 5 * 86400;
+  const read = unixNow() + ahead;
+  await waitFor(() => times().some((t) => t >= read));
+  await world.h.gateway.stop();
+  ahead += 7200;
+  await world.h.start(settings(), unpaired());
+  await becomes(p, r, "dm", "auth-required");
+  expect(times().filter((t) => Math.abs(t - read) < 3600)).toEqual([]);
+  expect((await diagnostics(p)).gap).toBeNull();
+});
+
 describe("a relay that sends a challenge and shows messages to everybody", () => {
   const quick = { timing: { signerTimeoutSeconds: 0.2 } };
   /** Dated nearly two days too early, as may be. */
@@ -471,6 +488,55 @@ describe("a relay that sends a challenge and shows messages to everybody", () =>
     await waitFor(() => told(p).includes(meanwhile.id));
     expect(told(p)).toEqual([before.id, meanwhile.id]);
     expect((await diagnostics(p)).gap).toBeNull();
+  });
+
+  // No question for such a device was ever answered without the sign-in, so nobody knows that the relay does.
+  it.each([
+    ["was registered while the relay was signed in, and the gateway stopped", 0, "stopped"],
+    ["was registered while the relay was signed in, and the connection was lost", 0, "lost"],
+    ["had its first answer only after the sign-in, and the gateway stopped", 300, "stopped"],
+  ])("rings for what came while the signer went, on a device that %s", async (_, late, how) => {
+    const r = await open();
+    r.eoseDelayMs = late;
+    await startWith(true);
+    const first = await me([], [r]);
+    await becomes(first, r, "dm", "quiet");
+    const p = late > 0 ? first : await me([], [r]);
+    await becomes(p, r, "dm", "quiet");
+    const [before, meanwhile] = [wrap(), blurred()];
+    r.publish(before);
+    await waitFor(() => told(p).includes(before.id));
+    if (how === "lost") {
+      r.refuse = { status: 503 };
+      r.dropConnections();
+      r.store(meanwhile);
+      world.h.gateway.signIns.remove(pk);
+      await sleep(300);
+      r.refuse = undefined;
+    } else {
+      await world.h.gateway.stop();
+      r.store(meanwhile);
+      ahead = 7200;
+      await startWith(false);
+    }
+    await waitFor(() => told(p).includes(meanwhile.id));
+    expect(told(p)).toEqual([before.id, meanwhile.id]);
+    expect((await diagnostics(p)).gap).toBeNull();
+  });
+
+  it("tells of a gap if the gateway stood still for days before it started without the signer", async () => {
+    const r = await open();
+    r.eoseDelayMs = 300;
+    await startWith(true);
+    const p = await me([], [r]);
+    await becomes(p, r, "dm", "quiet");
+    await world.h.gateway.stop();
+    // It came on the first of three days, and is dated two days before that.
+    r.store(blurred());
+    ahead = 3 * 86400;
+    await startWith(false);
+    await becomes(p, r, "dm", "auth-required");
+    expect((await diagnostics(p)).gap).not.toBeNull();
   });
 
   it("tells of a gap if the sign-in was faster than what it shows without one", async () => {

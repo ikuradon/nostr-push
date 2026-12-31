@@ -1,6 +1,7 @@
 /** One relay's registration (`kind:30390`): what it says, what it covers, what may be shown of it. */
 import {
   CATEGORY_KINDS,
+  type Category,
   type EventTemplate,
   FILTER_GROUPS,
   type FilterGroup,
@@ -15,14 +16,27 @@ import type { PublicCategory } from "../manager/types.ts";
 /** The kinds a relay has to send, for each group that is enabled. */
 export type Wanted = Partial<Record<FilterGroup, number[]>>;
 
-export const wantedOf = (p: { categories: readonly PublicCategory[]; dm: boolean }): Wanted => {
+/** `quotes` apart: the manager does not know that category, and leaves it out of its settings. */
+export const wantedOf = (
+  p: { categories: readonly PublicCategory[]; dm: boolean },
+  quotes: boolean,
+): Wanted => {
   const kinds = new Map<FilterGroup, Set<number>>();
-  for (const c of [...p.categories, ...(p.dm ? (["dm"] as const) : [])]) {
+  const on = [
+    ...p.categories,
+    ...(quotes ? ["quote" as const] : []),
+    ...(p.dm ? ["dm" as const] : []),
+  ];
+  for (const c of on) {
     const group = groupOfCategory(c);
     kinds.set(group, new Set([...(kinds.get(group) ?? []), ...CATEGORY_KINDS[c]]));
   }
   return Object.fromEntries([...kinds].map(([g, set]) => [g, [...set].sort((a, b) => a - b)]));
 };
+
+/** Whether the settings a gateway holds have quotes on. */
+export const hasQuotes = (p: { categories: readonly Category[] } | undefined): boolean =>
+  p?.categories.includes("quote") === true;
 
 export const groupsOf = (wanted: Wanted): FilterGroup[] => FILTER_GROUPS.filter((g) => wanted[g]);
 

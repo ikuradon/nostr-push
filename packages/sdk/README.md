@@ -419,7 +419,9 @@ export const ring = (account: string, pubkey: string, on: boolean) => {
   `{ dm: "…", reply: "…", mention: "…", repost: "…", reaction: "…", zap: "…", quote: "New quote", post: "New post" }`.
 - **Clicks.** `click.target` is the quote or the post itself, and for a repost the note it brings. A post of
   somebody who is not on the list opens the generic page.
-- **Relays that call the push server** (below) never bring a `post`, and a `quote` only while replies or mentions are on.
+- **Relays that call the push server** (below) never bring a `post`. For `zap` and `quote` they need a new
+  registration like for any other category that is turned on: `confirmSignatures` is asked, and until a relay
+  has it, `state.nip9a` shows the group as `pending` there. For `quote` nothing is asked while mentions are on.
 - After `switchGateway` (low-level) call `updateAuthors` for each account: the list does not move by itself.
 - It is an option of `/manager/core` and `/nip9a`, about 1.5 KB for a site that uses it; `/manager` does not
   know it.

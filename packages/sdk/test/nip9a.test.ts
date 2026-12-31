@@ -12,7 +12,12 @@ import {
   type TestNip9aPush,
 } from "@nostr-push/sdk/testing";
 import { describe, expect, it } from "vitest";
-import { createNostrPush, NIP9A_STATEMENTS } from "../src/nip9a/index.ts";
+import {
+  createNostrPush,
+  NIP9A_STATEMENTS,
+  type OptInCategory,
+  optInCategories,
+} from "../src/nip9a/index.ts";
 import { verifyEvent } from "../src/verify.ts";
 
 const A = "wss://a.example.net/";
@@ -467,6 +472,64 @@ describe("changed categories", () => {
       relays: [{ covers: ["public", "dm"] }],
     });
     expect(tagValues(registered(t, A), "filter")).toHaveLength(2);
+  });
+
+  it("quotes count: a relay sends them only when its registration has their kinds", async () => {
+    const gateway = createFakeGateway({ metadata: { accepts_nip9a: true } });
+    gateway.meta.preferences = { ...gateway.meta.preferences, opt_in_categories: ["quote"] };
+    let categories: OptInCategory[] = [];
+    const options = { optIn: optInCategories(() => ({ categories })) };
+    const t = await enabled({ [A]: calls() }, { gateway, options });
+    const kinds = () => JSON.parse(firstTag(registered(t, A), "filter")?.[1] ?? "").kinds;
+    await t.push.setCategories(["reaction"]);
+    await t.push.connectRelays();
+    expect(kinds()).toEqual([7]);
+
+    t.agree = false;
+    categories = ["quote"];
+    expect((await t.push.setCategories(["reaction"])).ok).toBe(true);
+    await rested(t);
+    expect(t.asks.at(-1)).toEqual({ signatures: 1, relays: [A], reason: "categories" });
+    const waiting = {
+      status: "incomplete",
+      signatures: 1,
+      relays: [{ url: A, state: "on", covers: [], pending: ["public"] }],
+    };
+    expect(t.push.state.nip9a).toMatchObject(waiting);
+    // A page opened later says the same.
+    const { store, relays, signer } = t;
+    const later = createTestNip9aPush({
+      gateway,
+      store,
+      relays,
+      signer,
+      options: { ...options, relays: [A] },
+    });
+    await later.push.start();
+    await later.push.setAccount(signer.pubkey);
+    await rested(later);
+    expect(later.push.state.nip9a).toMatchObject(waiting);
+    later.push.dispose();
+
+    t.agree = true;
+    await t.push.connectRelays();
+    expect(kinds()).toEqual([1, 7, 1111, 30023]);
+    expect(t.push.state.nip9a).toMatchObject({ status: "on", relays: [{ covers: ["public"] }] });
+  });
+
+  it("quotes turned on elsewhere: once the settings are read, the relay is not covered", async () => {
+    const gateway = createFakeGateway({ metadata: { accepts_nip9a: true } });
+    gateway.meta.preferences = { ...gateway.meta.preferences, opt_in_categories: ["quote"] };
+    const t = await enabled({ [A]: calls() }, { gateway });
+    await t.push.setCategories(["reaction"]);
+    await t.push.connectRelays();
+    expect(t.push.state.nip9a?.status).toBe("on");
+    for (const { settings } of gateway.subs.values()) {
+      settings.preferences.categories.push("quote");
+    }
+    expect((await t.push.refresh()).ok).toBe(true);
+    await rested(t);
+    expect(t.push.state.nip9a).toMatchObject({ status: "incomplete", signatures: 1 });
   });
 
   it("without connected relays an edit asks nothing", async () => {

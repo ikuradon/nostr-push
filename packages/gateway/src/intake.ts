@@ -100,6 +100,7 @@ export const deliveryClass = (
     case "dm":
     case "reply":
     case "mention":
+    case "quote":
       return { ttl: 86400, urgency: "high" };
     case "zap":
       return { ttl: 86400, urgency: "normal" };
@@ -177,7 +178,7 @@ export class Intake {
     if (store.isSeen(sub.id, event.id)) {
       return "duplicate";
     }
-    const category = classifyEvent(event, sub.pubkey);
+    const category = classifyEvent(event, sub.pubkey, sub.preferences.categories);
     if (!category || groupOfCategory(category) !== ctx.group) {
       this.#commitSeen(ctx, event.id);
       return "not-candidate";

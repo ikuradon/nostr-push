@@ -25,7 +25,8 @@ export const KIND = {
 } as const;
 
 export const CATEGORIES = ["dm", "reply", "mention", "repost", "reaction", "zap"] as const;
-export type Category = (typeof CATEGORIES)[number];
+/** `quote` stands apart from the list: a gateway tells it only to whom asks for it by name. */
+export type Category = (typeof CATEGORIES)[number] | "quote";
 
 /**
  * Categories a gateway offers in `opt_in_categories` alone, so that only who names one gets it. In
@@ -70,6 +71,7 @@ export const CATEGORY_KINDS: Record<Category, readonly number[]> = {
   dm: [KIND.sealedGiftWrap, KIND.dm],
   reply: [KIND.note, KIND.comment],
   mention: [KIND.note, KIND.comment, KIND.longForm],
+  quote: [KIND.note, KIND.comment, KIND.longForm],
   repost: [KIND.repost, KIND.genericRepost],
   reaction: [KIND.reaction],
   zap: [KIND.zapReceipt],

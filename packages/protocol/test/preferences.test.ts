@@ -8,6 +8,7 @@ import {
   fromFor,
   matchPushOrigin,
   offeredRelays,
+  type PreferencesInput,
   sameEndpointOrigin,
   unsupportedSources,
 } from "../src/index.ts";
@@ -68,8 +69,7 @@ describe("preference defaults", () => {
 
   it("a category that has to be named is taken by its name and is on for nobody else", () => {
     const offers = { ...adv, opt_in_categories: ["quote"] };
-    // The types get the names with the code that judges them.
-    const named = { categories: ["reply", "quote"], from: { quote: "follows" } } as never;
+    const named: PreferencesInput = { categories: ["reply", "quote"], from: { quote: "follows" } };
     expect(checkPreferences(named, undefined, offers, limits)).toBeUndefined();
     expect(fillPreferences(named, offers).categories).toEqual(["reply", "quote"]);
     expect(fillPreferences(undefined, offers)).toEqual(fillPreferences(undefined, adv));

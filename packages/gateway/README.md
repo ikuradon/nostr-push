@@ -50,7 +50,8 @@ node --env-file=.env packages/gateway/dist/main.js
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
   timeouts deny without marking the event seen (a later copy is evaluated again).
-- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, mutes
+- **Intake** (`src/intake.ts`): classification (GUIDE §1.3; a quote of a user's post is a `quote` for whoever
+  named that category, and the `mention` it always was for the others), preferences, `follows`, mutes
   (people, words, hashtags and conversations, from the registration and the public `kind:10000`:
   `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
@@ -810,7 +811,7 @@ when, but not what.
 
 ## Not yet
 
-Zaps, quotes as a category of their own and posts of chosen people (the NIP's `opt_in_categories`; the metadata
+Zaps and posts of chosen people (`zap` and `post` of the NIP's `opt_in_categories`; the metadata
 name each of them once this gateway can judge it), words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than

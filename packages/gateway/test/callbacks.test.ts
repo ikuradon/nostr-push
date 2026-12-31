@@ -101,6 +101,7 @@ describe("a gateway without the switch", () => {
         },
         preferences: {
           categories: ["dm", "reply", "mention", "repost", "reaction"],
+          opt_in_categories: ["quote"],
           from: ["all", "follows"],
           mutes: ["pubkeys", "words", "threads", "hashtags"],
           private_mutes: false,

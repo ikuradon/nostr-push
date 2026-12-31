@@ -822,8 +822,8 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 
 ## Categories that have to be named (`opt_in_categories`)
 
-A proposal: the text stands before the program. The reference gateway advertises none of the three until it can
-judge it, and without one its metadata have no such field, so they are to the byte what they were.
+A proposal. The reference gateway advertises each of the three from the version on that can judge it: `quote` always,
+for it needs nothing but the event. A client from before finds a field it does not know, and nothing else changes.
 
 134. **Why a second field.** A create without `categories` means "all advertised but `dm`", and the SDK in use offers
      its users what it finds in `categories` and knows by name, `zap` among them. A new name there would ring on
@@ -877,3 +877,7 @@ judge it, and without one its metadata have no such field, so they are to the by
      API (`relaySources: { dmRelays: true }`) sends it where `watches_external` is on and `dm` is offered. That is
      exact for a personal gateway. One that gets messages from its own relays alone, and watches outside relays for
      posts, answers `unsupported`; nothing is stored, and the next change of the settings brings the source again.
+150. **What a `q` tag says.** Where it names an address, the author in the address counts, and not a fourth element
+     that says otherwise: the address is what the quoted post is found by. With several `q` tags one that names a post
+     of the user is enough. Neither the author nor the quoted post is looked up, so whoever writes a false author makes a
+     mention look like a quote, as they could already make one look like a reply. The two are told alike.

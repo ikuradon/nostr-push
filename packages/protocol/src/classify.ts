@@ -1,7 +1,7 @@
 /**
- * Category classification (NIP-WP "Preferences") with the reference reply-versus-mention
- * rule of GUIDE §1.3. The NIP leaves reply/mention to each gateway; clients check only the
- * kind class (`reply` and `mention` count as one class).
+ * Category classification (NIP-WP "Preferences") with the reference rules of GUIDE §1.3 for
+ * reply, mention and quote. The NIP leaves these to each gateway; clients check only the
+ * kind class (the three count as one).
  */
 import { CATEGORY_KINDS, type Category, KIND } from "./constants.ts";
 import type { NostrEvent } from "./event.ts";
@@ -58,13 +58,36 @@ const replyOrMention = (
   return ps.size === 1 && ps.has(recipient) ? "reply" : "mention";
 };
 
+/** Whether a `q` tag (NIP-18) names a post of `recipient`, as far as the tags say. */
+const quotes = (e: TaggedEvent, recipient: string): boolean =>
+  e.tags.some((t) => {
+    if (t[0] !== "q" || !t[1]) {
+      return false;
+    }
+    // An address (`kind:pubkey:d`) says itself whose it is.
+    const author = t[1].split(":")[1] || t[3];
+    return author ? author === recipient : pTags(e).every((p) => p === recipient);
+  });
+
 /**
  * The category an event has for `recipient`, or `undefined` if it is no candidate.
  * Events authored by the recipient never notify. Zap receipts are returned as `zap`
  * candidates; full NIP-57 validation is the caller's job. Give the `content` too: without it a
- * dislike cannot be told from a reaction.
+ * dislike cannot be told from a reaction. `on`: the recipient's categories. Only with `quote` among
+ * them is a quote one, otherwise it is the mention it is for everybody else.
  */
 export const classifyEvent = (
+  e: TaggedEvent & Partial<Pick<NostrEvent, "content">>,
+  recipient: string,
+  on: readonly string[] = [],
+): Category | undefined => {
+  const category = classify(e, recipient);
+  return category === "mention" && on.includes("quote") && quotes(e, recipient)
+    ? "quote"
+    : category;
+};
+
+const classify = (
   e: TaggedEvent & Partial<Pick<NostrEvent, "content">>,
   recipient: string,
 ): Category | undefined => {
@@ -97,11 +120,9 @@ export const classifyEvent = (
   }
 };
 
-/** Client-side check after fetching: does `kind` belong to `category` (reply ≡ mention)? */
+/** Client-side check after fetching: does `kind` belong to `category` (reply ≡ mention ≡ quote)? */
 export const kindMatchesCategory = (kind: number, category: string): boolean => {
-  if (category === "reply" || category === "mention") {
-    return CATEGORY_KINDS.reply.includes(kind) || CATEGORY_KINDS.mention.includes(kind);
-  }
-  const kinds = (CATEGORY_KINDS as Record<string, readonly number[] | undefined>)[category];
-  return kinds?.includes(kind) ?? false;
+  const kinds: Record<string, readonly number[] | undefined> = CATEGORY_KINDS;
+  // A mention can have every kind that the other two have.
+  return kinds[category === "reply" ? "mention" : category]?.includes(kind) ?? false;
 };

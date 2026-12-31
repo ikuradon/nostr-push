@@ -17,7 +17,10 @@ import type {
   RelaysInput,
 } from "./types.ts";
 
-/** Fills defaults: categories = all advertised except `dm`; from `all`; no mutes; public list on. */
+/**
+ * Fills defaults: categories = all advertised in `categories` except `dm`, and never one of
+ * `opt_in_categories`; from `all`; no mutes; public list on.
+ */
 export const fillPreferences = (
   input: PreferencesInput | undefined,
   advertised: AdvertisedPreferences,
@@ -93,9 +96,10 @@ export const checkPreferences = (
   advertised: AdvertisedPreferences,
   limits: GatewayLimits,
 ): PreferenceProblem | undefined => {
+  const offered = [...advertised.categories, ...(advertised.opt_in_categories ?? [])];
   if (prefs?.categories) {
     for (const c of prefs.categories) {
-      if (!advertised.categories.includes(c)) {
+      if (!offered.includes(c)) {
         return { error: "preference", message: "category not advertised" };
       }
     }
@@ -107,7 +111,7 @@ export const checkPreferences = (
       if (typeof v !== "string" || (v !== LEGACY_FROM_OFF && !advertised.from.includes(v))) {
         return { error: "preference", message: "from value not advertised" };
       }
-      if (cat !== "*" && !advertised.categories.includes(cat as string)) {
+      if (cat !== "*" && !offered.includes(cat as string)) {
         return { error: "preference", message: "category not advertised" };
       }
     }

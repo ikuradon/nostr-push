@@ -388,6 +388,7 @@ export const metadataSchema = withDefs("metadata", {
       required: ["categories", "from", "mutes"],
       properties: {
         categories: { type: "array", items: { type: "string" } },
+        opt_in_categories: { type: "array", items: { type: "string" } },
         from: { type: "array", items: { type: "string" } },
         mutes: { type: "array", items: { type: "string" } },
         private_mutes: { type: "boolean" },

@@ -66,6 +66,18 @@ describe("preference defaults", () => {
     ).toBeUndefined();
   });
 
+  it("a category that has to be named is taken by its name and is on for nobody else", () => {
+    const offers = { ...adv, opt_in_categories: ["quote"] };
+    // The types get the names with the code that judges them.
+    const named = { categories: ["reply", "quote"], from: { quote: "follows" } } as never;
+    expect(checkPreferences(named, undefined, offers, limits)).toBeUndefined();
+    expect(fillPreferences(named, offers).categories).toEqual(["reply", "quote"]);
+    expect(fillPreferences(undefined, offers)).toEqual(fillPreferences(undefined, adv));
+    for (const prefs of [{ categories: ["post"] }, { from: { post: "all" } }] as never[]) {
+      expect(checkPreferences(prefs, undefined, offers, limits)?.error).toBe("preference");
+    }
+  });
+
   it("accepts the legacy from none without advertising it and stores the category as off", () => {
     // Older clients send it; the types no longer have it.
     const none = "none" as never;

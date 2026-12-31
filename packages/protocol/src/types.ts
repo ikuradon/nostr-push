@@ -52,6 +52,8 @@ export interface GatewayLimits {
 
 export interface AdvertisedPreferences {
   categories: string[];
+  /** Offered too, but on only where a client names them. Missing: the gateway has none. */
+  opt_in_categories?: string[];
   from: string[];
   mutes: string[];
   private_mutes: boolean;

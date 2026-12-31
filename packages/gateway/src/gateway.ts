@@ -43,6 +43,7 @@ import { keysFileOf } from "./instance-keys.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
+import { optInCategories } from "./opt-in.ts";
 import { ownerSigner } from "./owner-key.ts";
 import { Pairings } from "./pairing.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
@@ -479,6 +480,7 @@ export class Gateway {
   metadata(): GatewayMetadata {
     const c = this.config;
     const { max_nip9a_relays, max_read_relays, ...limits } = c.limits;
+    const optIn = optInCategories(c);
     return {
       version: WIRE_VERSION,
       name: c.name,
@@ -508,6 +510,7 @@ export class Gateway {
           "repost",
           "reaction",
         ],
+        ...(optIn.length > 0 ? { opt_in_categories: optIn } : {}),
         from: ["all", "follows"],
         mutes: [...MUTE_TYPES],
         private_mutes: c.privateMutes,

@@ -27,6 +27,13 @@ export const KIND = {
 export const CATEGORIES = ["dm", "reply", "mention", "repost", "reaction", "zap"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
+/**
+ * Categories a gateway offers in `opt_in_categories` alone, so that only who names one gets it. In
+ * `categories` it would turn itself on for every create that names none, and for clients in use.
+ */
+export const OPT_IN_CATEGORIES = ["zap", "quote", "post"] as const;
+export type OptInCategory = (typeof OPT_IN_CATEGORIES)[number];
+
 /** Payload-only category value (exempt from the advertised vocabulary). */
 export const TEST_CATEGORY = "test";
 

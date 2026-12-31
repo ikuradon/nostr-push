@@ -162,6 +162,11 @@ export class WatchSet {
 
   start(): void {
     this.#running = true;
+    const { owner } = this.#config;
+    if (owner !== undefined) {
+      // The key file was taken out, or the pairing deleted while nothing ran.
+      this.#forgetSignIns(owner);
+    }
     for (const w of this.attached) {
       w.start();
     }
@@ -259,7 +264,18 @@ export class WatchSet {
           this.#set(sub, false);
         }
       }
+      this.#forgetSignIns(pubkey);
     });
+  }
+
+  /**
+   * Without a signer nothing says any more until when somebody was read as them. Those who are watched have
+   * been seen to (`#dropSides`): this is for registrations that rest, and for what was turned off meanwhile.
+   */
+  #forgetSignIns(pubkey: string): void {
+    if (!this.#d.signIns.has(pubkey)) {
+      this.#store.dropSignedIn(pubkey, this.#config.attachedRelays);
+    }
   }
 
   /**

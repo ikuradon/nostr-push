@@ -404,6 +404,37 @@ describe("a signer that does not do what it should", () => {
   });
 });
 
+it.each(["the pairing ends", "it starts without the key file"])(
+  "%s: until when somebody was read as them is in the database no more, for no device",
+  async (how) => {
+    const r = await relay();
+    await start();
+    const [rings, off, gone] = [await me([r], [r]), await me([r], [r]), await me([r], [r])];
+    for (const p of [rings, off, gone]) {
+      await becomes(p, r, "dm", "quiet");
+    }
+    await world.h.nip98(sk, "PATCH", `/subscriptions/${off.id}`, {
+      generation: 2,
+      preferences: { categories: ["mention"], public_mute_list: false },
+    });
+    world.h.push.status.set(gone.device, 410);
+    r.publish(mention(gone));
+    const { store } = world.h.gateway;
+    await waitFor(() => store.getSubscription(gone.id)?.status === "gone");
+    const asThem = () =>
+      world.h.gateway.store.allCheckpoints().filter((c) => c.conn.startsWith("priv"));
+    expect(new Set(asThem().map((c) => c.sub_id))).toEqual(new Set([rings.id, off.id, gone.id]));
+
+    if (how === "the pairing ends") {
+      world.h.gateway.signIns.remove(pk);
+    } else {
+      await world.h.restart(settings(), unpaired());
+    }
+    expect(asThem()).toEqual([]);
+    await becomes(rings, r, "dm", "auth-required");
+  },
+);
+
 describe("a relay that sends a challenge and shows messages to everybody", () => {
   const quick = { timing: { signerTimeoutSeconds: 0.2 } };
   /** Dated nearly two days too early, as may be. */

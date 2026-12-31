@@ -711,10 +711,12 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      minute before. One that is being read when the signer comes was read until then, though its checkpoint
      may be ten minutes old (86).
 108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
-     them, and who takes the right away should not find it in the database. Where the relay has also
-     answered without the sign-in, it is asked so from then on, and that goes on where the reading was; the
-     time stands for the anonymous question then, and moves on with it. Another signer for the same
-     person goes on where the one before was.
+     them, and who takes the right away should not find it in the database. That holds for each of their
+     registrations, also one that is `gone` or has messages turned off, and if nothing runs when the right
+     goes, it is done at the next start. Where the relay has also answered without the sign-in, it is asked
+     so from then on, and that goes on where the reading was; the time stands for the anonymous question
+     then, and moves on with it. A registration that is not read keeps only how far the relay was read
+     without the sign-in. Another signer for the same person goes on where the one before was.
 109. **Both connections bring a post** where the relay shows some of it to everybody: the seen ids sort that
      out. If the signed-in one is first, the event is asked for by its id on the anonymous one, and rings
      with name and text if it is there.

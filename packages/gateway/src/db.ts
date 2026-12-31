@@ -897,6 +897,26 @@ export class Store {
       .run(subId, relay, grp, JSON.stringify(roles));
   }
 
+  /**
+   * Forgets until when somebody's registrations were read signed in as them, whatever their state. How far
+   * messages were shown without that stays, for the anonymous question. An attached relay is none of
+   * theirs: the gateway signs in there itself.
+   */
+  dropSignedIn(pubkey: string, attached: readonly string[]): void {
+    const theirs = `relay NOT IN (SELECT value FROM json_each(?))
+      AND sub_id IN (SELECT id FROM subscriptions WHERE pubkey = ?)`;
+    const which = [JSON.stringify(attached), pubkey];
+    this.db
+      .prepare(
+        `UPDATE OR IGNORE checkpoints SET conn = 'anon'
+         WHERE conn = 'priv-u' AND grp = 'dm' AND ${theirs}`,
+      )
+      .run(...which);
+    this.db
+      .prepare(`DELETE FROM checkpoints WHERE conn IN ('priv', 'priv-u', 'priv-b') AND ${theirs}`)
+      .run(...which);
+  }
+
   /** Relays that have answered a question for a registration's posts or messages. */
   answeredRelays(): string[] {
     const rows = this.db

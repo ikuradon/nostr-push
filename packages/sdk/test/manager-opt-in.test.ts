@@ -24,6 +24,7 @@ import {
   type NotificationClick,
   type OptInChoice,
   optInCategories,
+  type PublicCategory,
   updateAuthors,
 } from "../src/manager/core-index.ts";
 import { createNostrPush as createWithNip9a } from "../src/nip9a/index.ts";
@@ -231,6 +232,33 @@ describe("optIn", () => {
     expect((await t.push.repair()).ok).toBe(true);
     expect(t.push.state.attention).toBeNull();
     expect(listAt(t)).toEqual(list(B));
+  });
+
+  it("a change counts although the gateway does not take the people, who are left over", async () => {
+    const limits = { ...sampleMetadata.limits, max_authors: 1 };
+    const log: string[] = [];
+    const t = await page({ categories: ["post"], authors: list(B) }, gatewayWith(ALL, { limits }), {
+      options: { log: (op, summary) => log.push(`${op}: ${summary}`) },
+    });
+    await t.push.enable({ categories: ["reply"] });
+    t.site.choice = { categories: ["post"], authors: list(B, C) };
+    for (const categories of [["reply", "mention"], ["mention"]] as PublicCategory[][]) {
+      expect((await t.push.setCategories(categories)).ok).toBe(true);
+      expect(stored(t).preferences.categories).toEqual([...categories, "post"]);
+      expect(t.push.state).toMatchObject({ applied: { categories }, attention: "pending" });
+    }
+    expect(log).toContain("optIn: refused gateway 400 too_many");
+    // Where the people are all there is to do, the answer is about them.
+    expect(await t.push.repair()).toMatchObject({
+      ok: false,
+      reason: "refused",
+      gateway: { code: "too_many" },
+    });
+    expect(t.push.state.attention).toBe("pending");
+    limits.max_authors = 2;
+    expect((await t.push.repair()).ok).toBe(true);
+    expect(t.push.state.attention).toBeNull();
+    expect(listAt(t)).toEqual(list(B, C));
   });
 
   it("a bell in a profile needs no signature", async () => {

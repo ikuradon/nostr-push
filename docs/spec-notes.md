@@ -943,8 +943,9 @@ does not know, and nothing else changes.
      to whoever has `quote` off, and a user who keeps strangers out of their mentions would let them back in by
      turning on a switch that sounds like less. An app that wants two values uses the low-level API.
 169. **When the list of people is sent again**: after every create, whatever `author_count` says, for a registration that was
-     taken over may hold as many other people; otherwise when the number differs. A list that does not arrive after a
-     create counts as a change left over (`pending`), because the user was told that these people ring.
+     taken over may hold as many other people; otherwise when the number differs. A list that does not arrive with a
+     create or a change counts as a change left over (`pending`), because the user was told that these people ring. The
+     create or the change itself stands: reported as failed, it would be signed for again and again while a list is refused.
 170. **A gateway without `post` is not asked** by `updateAuthors`. One from before answers `404` for a path it does not
      know, which a client reads as "this registration is gone". The SDK answers `400 preference` itself, as a gateway
      does while `post` is off, and nobody learns the names who has no use for them.

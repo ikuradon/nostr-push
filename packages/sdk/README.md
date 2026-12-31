@@ -413,7 +413,8 @@ export const ring = (account: string, pubkey: string, on: boolean) => {
   more is `refused` with `gateway.code` `too_many`, and the list stays as it was; take the name back in
   what you keep.
 - **The list is sent again** after every create, and when the server holds another number of people. When it
-  did not arrive after a create, `state.attention` is `pending`; `repair()` or the next change brings it.
+  did not arrive with a create or a change, that counts all the same (`ok`), and `state.attention` is
+  `pending`; `repair()` or the next change brings the list, and `repair()` says why if the server refuses it.
 - **Titles.** The Service Worker has no text of its own for `quote` and `post`: without yours it says "New
   notification". `texts.categoryTitles` replaces all of them, so name the others too:
   `{ dm: "…", reply: "…", mention: "…", repost: "…", reaction: "…", zap: "…", quote: "New quote", post: "New post" }`.

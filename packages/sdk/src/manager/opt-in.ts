@@ -78,12 +78,16 @@ const same = (a: Preferences, b: Preferences): boolean => {
   return key(a) === key(b);
 };
 
-/** Makes `client` carry `account`'s choice, and its list of people to where `post` is on. */
+/**
+ * Makes `client` carry `account`'s choice, and its list of people to where `post` is on. `leftOver`: a
+ * change was made, and the list did not arrive with it.
+ */
 const carry = (
   client: NostrPushClient,
   meta: GatewayMetadata,
   choiceOf: () => Promise<OptInChoice | undefined>,
   log: (e: unknown) => void,
+  leftOver: () => void,
 ): NostrPushClient => {
   const create = client.create.bind(client);
   const modify = client.modify.bind(client);
@@ -133,6 +137,7 @@ const carry = (
   client.modify = async (id, edit, ...rest) => {
     const c = await choiceOf();
     modifying = true;
+    let changed = false;
     let settings: Settings;
     try {
       settings = await modify(
@@ -147,14 +152,26 @@ const carry = (
             c ?? held(now),
             meta,
           );
-          return asked || !same(next, now) ? { ...change, preferences: next } : change;
+          const all = asked || !same(next, now) ? { ...change, preferences: next } : change;
+          changed = all !== undefined;
+          return all;
         },
         ...rest,
       );
     } finally {
       modifying = false;
     }
-    await sendAuthors(c, settings);
+    try {
+      await sendAuthors(c, settings);
+    } catch (error) {
+      if (!changed) {
+        throw error;
+      }
+      // The gateway has the change. Reported as failed, it would be asked for and signed again, and so
+      // would every other one for as long as the list is refused.
+      log(error);
+      leftOver();
+    }
     return settings;
   };
 
@@ -211,6 +228,26 @@ const attach = (m: Manager, source: OptInSource, log: NostrPushOptions["log"]): 
     return gw;
   };
 
+  /** Accounts whose list did not arrive with a change that is not written down yet. */
+  const owing = new Set<string>();
+  const commit = m.commit.bind(m);
+  m.commit = (account, epoch, mode, patch, device) => {
+    const owes = owing.delete(account);
+    return commit(
+      account,
+      epoch,
+      mode,
+      (cur) => {
+        const next = patch(cur);
+        // As after a create: `pending` until `repair()` or the next change brings the list.
+        return owes && !next.pending
+          ? { ...next, pending: { kind: "followUp", fields: [] } }
+          : next;
+      },
+      device,
+    );
+  };
+
   const plain = m.client.bind(m);
   m.client = (signer, gw, account) => {
     const client = plain(signer, gw, account);
@@ -222,6 +259,7 @@ const attach = (m: Manager, source: OptInSource, log: NostrPushOptions["log"]): 
           gw.meta,
           () => choiceOf(account),
           (e) => note(safeSummary(classifyError(e))),
+          () => owing.add(account),
         );
   };
 

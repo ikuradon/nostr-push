@@ -26,7 +26,10 @@ export interface SignIn {
    * could not be answered is tried again later (`RelayConnection.retrySignIn`).
    */
   readonly sparing: boolean;
-  /** Whether the signer may be asked now; `fresh`: about a challenge that has just come. */
+  /**
+   * Whether the signer may be asked now; `fresh`: about a challenge that has just come, and not because we
+   * have connected.
+   */
   may(fresh: boolean): boolean;
   /** Why not, or what went wrong the last time. */
   readonly message: string;

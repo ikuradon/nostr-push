@@ -36,7 +36,8 @@
  * The first privileged REQ also records its send time (`priv-b`): a REQ with no `priv`
  * checkpoint replays from there (less the margin) once authenticated, so a late challenge
  * loses nothing that can be dated. Gift wraps cannot be dated, so a DM replay from a
- * boundary older than the margin reports the window as a `gap`.
+ * boundary older than the margin reports the window as a `gap`. Signed in as a person, whose first
+ * sign-in may take an hour, one that is dated after the boundary rings, and any other is a `gap` (`#missed`).
  */
 import {
   CATEGORY_KINDS,
@@ -107,6 +108,9 @@ const WITHOUT_TAPS = WITH_TAPS.filter(
 
 const BOTH: readonly FilterGroup[] = ["public", "dm"];
 
+/** A first sign-in that took longer than this may have cost messages (seconds). */
+const A_MOMENT = 60;
+
 const NO_ROOM = "this server has no room for more people at this relay";
 const NO_SIGN_IN = "the relay asks for a sign-in, and this server signs in at its own relays only";
 const NO_SIGNER = "the relay asks for a sign-in, and you have given this server no signer";
@@ -169,6 +173,8 @@ interface ReqState {
   eoseReceived: boolean;
   /** dm: an event of the group was delivered on this connection. */
   delivered: boolean;
+  /** dm, signed in as a person: a message that may have been new was taken for read, and a `gap` says so. */
+  missed: boolean;
   /** An event of this attempt failed to commit: never advance its checkpoint. */
   failed: boolean;
   /**
@@ -377,6 +383,11 @@ export class RelayWatcher {
   readonly #groups = new Map<string, readonly FilterGroup[]>();
   /** Outside: logical REQs that were sent before, which newcomers must not push out. */
   readonly #placed = new Set<string>();
+  /**
+   * Of a person: questions for messages that the relay has answered without a sign-in. What it shows that way
+   * was taken for read then, so what it shows that way later is new.
+   */
+  readonly #openly = new Set<string>();
   /** Current attempt per logical key. */
   readonly #reqs = new Map<string, ReqState>();
   /** Open (and relay-closed, until dropped) wires by wire id. */
@@ -937,6 +948,7 @@ export class RelayWatcher {
         this.#noAnswer.delete(key);
         this.#pending[c].delete(key);
         this.#placed.delete(key);
+        this.#openly.delete(key);
       }
     }
     // A wire left with no live member is closed at once.
@@ -1466,7 +1478,13 @@ export class RelayWatcher {
         since = floor;
       }
     }
-    if (boundary !== undefined && group === "dm" && (claimed || boundary < now - M)) {
+    if (
+      boundary !== undefined &&
+      group === "dm" &&
+      // There it is told message by message (`#missed`).
+      !this.#outside?.person &&
+      (claimed || boundary < now - M)
+    ) {
       // Gift wraps the relay withheld since the boundary (a challenge that came late, failed
       // or was never answered, or a REQ that never reached EOSE) cannot be told from older
       // ones (their dates are randomised): the window is not covered. Reported when the
@@ -1843,6 +1861,7 @@ export class RelayWatcher {
       eose: false,
       eoseReceived: false,
       delivered: p.delivered,
+      missed: false,
       failed: m ? m.failed : false,
       covered: false,
       advanced: false,
@@ -2013,15 +2032,10 @@ export class RelayWatcher {
       r.delivered = true;
     }
     // Phase as of arrival: events before EOSE, and older ones asked on for, belong to the replay;
-    // what the wire brings meanwhile is new. Replaying from a first
-    // baseline boundary, what predates its cutoff (and every gift wrap, which cannot be
-    // dated) is baseline.
+    // what the wire brings meanwhile is new. Replaying from a first baseline boundary, what may
+    // predate its cutoff is baseline.
     let phase: Phase = replay ? r.phase : "live";
-    if (
-      phase === "catchup" &&
-      r.boundary !== undefined &&
-      (event.kind === KIND.sealedGiftWrap || event.created_at < r.boundary)
-    ) {
+    if (phase === "catchup" && this.#mayPredate(r, event)) {
       phase = "baseline";
     }
     const subId = r.subId;
@@ -2058,14 +2072,55 @@ export class RelayWatcher {
         }
       };
       try {
-        if ((await this.#d.intake.process(ctx, event)) === "deferred") {
+        const outcome = await this.#d.intake.process(ctx, event);
+        if (outcome === "deferred") {
           fail();
+        } else if (outcome === "baseline" && person) {
+          this.#missed(r, event);
         }
       } catch (e) {
         fail();
         throw e;
       }
     });
+  }
+
+  /**
+   * Whether an event of a replay from a first baseline boundary may have been there before it. A gift
+   * wrap may be dated two days too early, never too late. Elsewhere than on a person's connection each
+   * one is taken for old: the boundary is a moment ago there, or a `gap` says otherwise.
+   */
+  #mayPredate(r: ReqState, event: NostrEvent): boolean {
+    if (r.boundary === undefined) {
+      return false;
+    }
+    if (event.kind === KIND.sealedGiftWrap) {
+      if (!this.#outside?.person) {
+        return true;
+      }
+      if (r.trust !== "auth" && this.#openly.has(r.key)) {
+        return false;
+      }
+    }
+    return event.created_at < r.boundary;
+  }
+
+  /**
+   * A person's message was taken for read, for its date does not say whether it was there before they gave us
+   * their signer. If their first sign-in was not a matter of a moment, it may have come meanwhile.
+   */
+  #missed(r: ReqState, event: NostrEvent): void {
+    const from = r.boundary;
+    if (
+      !r.missed &&
+      event.kind === KIND.sealedGiftWrap &&
+      from !== undefined &&
+      r.sentAt - from > A_MOMENT &&
+      event.created_at >= from - TWO_DAYS
+    ) {
+      r.missed = true;
+      this.#d.store.setGap(r.subId, from, r.sentAt);
+    }
   }
 
   #onEose(conn: Role, reqId: string): void {
@@ -2324,6 +2379,9 @@ export class RelayWatcher {
           }
           r.eose = true;
           r.phase = "live";
+          if (this.#outside?.person && r.group === "dm" && r.trust !== "auth" && !r.failed) {
+            this.#openly.add(r.key);
+          }
         }
         // The wire may now be movable: place what waited for room.
         const conn = due[0]?.r.conn;

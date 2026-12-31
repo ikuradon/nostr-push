@@ -103,6 +103,8 @@ export class TestRelay {
   readonly authEvents: NostrEvent[] = [];
   /** Never send an AUTH challenge and serve every event to everyone (an open relay). */
   noChallenge = false;
+  /** Challenge everyone, and serve every event to everyone all the same. */
+  servesAnyway = false;
   /** Send challenges but never answer an AUTH event (the challenge stays outstanding). */
   ignoreAuth = false;
   /** Send the AUTH challenge only after this many ms (0: at once). */
@@ -309,7 +311,7 @@ export class TestRelay {
   }
 
   #mayRead(c: Client, e: NostrEvent): boolean {
-    if (this.noChallenge || !isRestricted(e)) {
+    if (this.noChallenge || this.servesAnyway || !isRestricted(e)) {
       return true;
     }
     if (c.authed && this.privilegedReaders.has(c.authed)) {

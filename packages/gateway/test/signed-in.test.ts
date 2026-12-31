@@ -247,6 +247,78 @@ describe("a signer that does not do what it should", () => {
     await waitFor(() => questions("silent") === 3);
   });
 
+  it.each(["hold", "refuse"] as const)(
+    "%s: a relay that shows messages to everybody goes on ringing, over a lost connection too",
+    async (does) => {
+      const r = await relay();
+      r.servesAnyway = true;
+      signer.does = does;
+      await start(quick);
+      const p = await me([], [r]);
+      await waitFor(() => questions("silent") + questions("refused") === 1);
+      const [before, meanwhile, after] = [wrap(), wrap(), wrap()];
+      r.publish(before);
+      await waitFor(() => told(p).includes(before.id));
+      r.dropConnections();
+      r.store(meanwhile);
+      await waitFor(() => told(p).includes(meanwhile.id));
+      r.publish(after);
+      await waitFor(() => told(p).includes(after.id));
+      expect(signer.asked).toHaveLength(1);
+      expect((await diagnostics(p)).gap).toBeNull();
+    },
+  );
+
+  it("refuses: a relay that shows nothing without a sign-in is left alone, for an hour at a time", async () => {
+    const r = await membersOnly();
+    signer.does = "refuse";
+    await start(quick);
+    const p = await me([], [r]);
+    const why = "your signer refused to sign in at this relay";
+    await they.says(p, r, "dm", why);
+    r.dropConnections();
+    ahead = 600;
+    await sleep(1500);
+    expect(r.connections).toBe(1);
+    expect(await stateAt(p, r, "dm")).toEqual(["auth-required", why]);
+    ahead = 4300;
+    await waitFor(() => r.connections === 2);
+    expect(signer.asked).toHaveLength(1);
+    r.dropConnections();
+    signer.does = "sign";
+    await test(p);
+    ahead = 4400;
+    await becomes(p, r, "dm", "quiet");
+  });
+
+  it("answers after half an hour: what came meanwhile rings if its date says so, or is told as a gap", async () => {
+    const [r, quiet] = [await membersOnly(), await membersOnly()];
+    signer.does = "hold";
+    await start(quick);
+    const p = await me([], [r]);
+    const other = await me([], [quiet]);
+    await waitFor(() => questions("silent") === 2);
+    const began = unixNow();
+    const dated = note(TEST_SECRET_KEYS.bob, [["p", pk]], "sealed", began + 900, 1059);
+    // Its date is blurred, as most are: it may have lain there before.
+    const blurred = wrap();
+    r.store(dated);
+    r.store(blurred);
+    signer.does = "sign";
+    ahead = 1800;
+    await test(p);
+    await waitFor(() => told(p).includes(dated.id));
+    await becomes(p, r, "dm", "caught-up");
+    await becomes(other, quiet, "dm", "quiet");
+    expect(told(p)).not.toContain(blurred.id);
+    const { gap, readiness } = await diagnostics(p);
+    expect(gap?.from).toBeLessThanOrEqual(began);
+    expect(gap?.until).toBeGreaterThanOrEqual(began + 1800);
+    expect(readiness.dm).toBe("degraded");
+    // Nothing came there, so nothing was missed.
+    expect((await diagnostics(other)).gap).toBeNull();
+  });
+
   it("a no holds until the person is there, whatever the relay does", async () => {
     const r = await relay();
     signer.does = "refuse";
@@ -257,9 +329,10 @@ describe("a signer that does not do what it should", () => {
     r.rechallenge();
     r.dropConnections();
     ahead = 86400;
-    await sleep(1500);
+    // Connected again, and as before.
+    await waitFor(() => r.connections > 1);
+    await they.says(p, r, "dm", why);
     expect([signer.asked.length, r.auths]).toEqual([1, 0]);
-    expect(await stateAt(p, r, "dm")).toEqual(["auth-required", why]);
     signer.does = "sign";
     await test(p);
     await becomes(p, r, "dm", "quiet");

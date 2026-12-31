@@ -184,6 +184,8 @@ const LOOK_MS = 250;
 const RELAY_MESSAGES = new Set<unknown>(["EVENT", "EOSE", "CLOSED", "NOTICE", "AUTH", "OK"]);
 /** What stands around an event in a message, at most. */
 const FRAME_BYTES = 200;
+/** So long a relay is left alone that shows nothing without a sign-in, while there can be none (seconds). */
+const TURNED_AWAY = 3600;
 /** Close codes of a relay that does not want us: policy violation, try again later. */
 const REFUSING_CODES = [1008, 1013];
 
@@ -230,6 +232,10 @@ export class RelayConnection {
   #asking: AbortController | undefined;
   /** Signed in, and the relay wants another sign-in all the same: its next challenge is answered. */
   #wanted = false;
+  /** The relay has answered a question on a connection that was not signed in. */
+  #answersAnybody = false;
+  /** When a connection ended on which the relay wanted a sign-in and showed nothing without it. */
+  #turnedAwayAt: number | undefined;
   /**
    * At an outside relay: questions whose answer has not ended, and whether we closed them. The rest of
    * such an answer is on its way already, and is no flood.
@@ -250,13 +256,19 @@ export class RelayConnection {
   }
 
   /**
-   * A person's signer is not to be asked now, so there is nothing to connect for. Each connection brings a
-   * new challenge, but that is our doing: at a relay that hangs up on whoever does not sign in, it would
-   * end every wait after five minutes.
+   * The relay shows nothing without a sign-in, and the person's signer is not to be asked now: there is
+   * nothing to connect for. Not so where it answers anybody, or has never asked for a sign-in: what rings
+   * there needs no signer. The hour is for the case that we have judged by a connection that was cut off.
    */
   get signerWaits(): boolean {
-    const { signIn } = this.#opts;
-    return signIn?.sparing === true && !signIn.may(false);
+    const { signIn, guest } = this.#opts;
+    return (
+      signIn?.sparing === true &&
+      guest !== undefined &&
+      this.#turnedAwayAt !== undefined &&
+      guest.patience.now() - this.#turnedAwayAt < TURNED_AWAY &&
+      !signIn.may(false)
+    );
   }
 
   /** True when REQs may be sent (the socket is open). */
@@ -345,6 +357,7 @@ export class RelayConnection {
       return;
     }
     this.state = "connecting";
+    this.challenged = false;
     this.#ready = false;
     this.generation++;
     const allowPrivate = this.#opts.allowPrivate === true;
@@ -449,6 +462,9 @@ export class RelayConnection {
         const message = reason || `the relay closed the connection (${code})`;
         guest?.onRefused({ state: "rejected", message });
       }
+      const signedIn = this.state === "authenticated";
+      const turnedAway = this.challenged && !signedIn && !this.#answersAnybody;
+      this.#turnedAwayAt = turnedAway ? guest?.patience.now() : undefined;
       this.#ws = undefined;
       this.#ready = false;
       this.state = "disconnected";
@@ -540,6 +556,7 @@ export class RelayConnection {
       case "EOSE":
         if (typeof a === "string") {
           patience?.answered();
+          this.#answersAnybody ||= this.state !== "authenticated";
           this.#unfinished.delete(a);
           this.#handlers.onEose(a);
           if (Array.isArray(b) && b.includes("auth")) {
@@ -611,6 +628,9 @@ export class RelayConnection {
       // settles it, and an accepted AUTH still stands.
       return;
     }
+    // The first one comes because we have connected. If that made a wait for the signer shorter, a relay
+    // that hangs up on whoever does not sign in would end every wait after five minutes.
+    const fresh = this.#heard.size > 0;
     if (this.#heard.size >= MAX_HEARD) {
       // Bounded: a relay that keeps changing its challenge gets the oldest ones answered again.
       this.#heard.delete(this.#heard.values().next().value as string);
@@ -619,7 +639,7 @@ export class RelayConnection {
     this.challenged = true;
     this.#open = challenge;
     if (!signIn.sparing || this.state !== "authenticated" || this.authPending || this.#wanted) {
-      this.#signIn(signIn, true);
+      this.#signIn(signIn, fresh);
     }
   }
 

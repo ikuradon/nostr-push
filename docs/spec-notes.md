@@ -624,7 +624,7 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 
 | What happens | open | asking | sent | signed in | failed |
 | --- | --- | --- | --- | --- | --- |
-| A new challenge | asking, or failed if the signer may not be asked | the open question is dropped; asking with the new one, once the signer is done with the old | as in asking; the late `OK` is ignored | own: asking. user: kept, nothing else happens | asking, or failed |
+| A new challenge | asking, or failed if the signer may not be asked: the first one of a connection makes no wait shorter | the open question is dropped; asking with the new one, once the signer is done with the old | as in asking; the late `OK` is ignored | own: asking. user: kept, nothing else happens | asking, or failed |
 | The same challenge again | does not happen | nothing | nothing | nothing | nothing |
 | The signer answers, and the check holds | | sent | an answer to a dropped question: thrown away | as before it | as before it |
 | It is silent for 20 s, says no, or the check fails | | failed | | | |
@@ -642,6 +642,11 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
   sent on another, and nothing for a challenge that is not good any more.
 - Every new question makes a new epoch. A REQ from an earlier epoch never moves a checkpoint.
 - A relay that takes `AUTH` and never says `OK` leaves it at "sent": nothing counts, until the socket closes.
+- "Counts" is about coverage, and what the diagnostics may claim. A new message that a relay brings without a
+  sign-in rings in every state. So a closed socket is opened again whatever the signer does, with the waiting of
+  any outside relay. One case is left out: the relay sent a challenge, there was no sign-in, and it has never
+  sent an `EOSE` without one. There is nothing to read there, and it waits until the signer may be asked, or
+  for an hour, in case the connection was only cut off too early to tell.
 - "Restricted" is what some relays say to whoever is not signed in ("does not serve kind-4 to unauthenticated
   users"). Taken for a refusal, it ended the connection on which the signer was being asked, each time anew.
   Said after the sign-in, it means the user. Said before any challenge, there is nothing to sign.
@@ -673,9 +678,16 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      again until the person taps or pairs again. It is written down, so an update does not ask either.
 106. **The user is there** when they tap "Send a test notification", which needs their device's token.
      It asks once more at every relay that waits for the signer, also after a no.
-107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted, since the
-     relay may have refused it for hours. For messages from the moment there is a signer: what lay
-     there before is taken for read, as with every first question for gift wraps (75).
+107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted,
+     since the relay may have refused it for hours. For messages from the moment there is a signer: what lay
+     there before is taken for read, as with every first question for gift wraps (75). Between that moment
+     and the first sign-in lies a person who has to find their phone, and not only a connection. Dates are
+     blurred into the past, never into the future: a gift wrap dated after the moment is new, and rings. One
+     dated in the two days before it may be either. It does not ring, and if the first sign-in took more
+     than a minute it is told as a `gap`, without the hour of note 75. Where there is none, nothing was
+     missed, and no `gap` stays for ever. The exception is a relay that shows messages without a sign-in
+     too: what it had was seen when it first answered, so what it shows after a lost connection is new. The
+     gateway knows that until its next start.
 108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
      them, and who takes the right away should not find it in the database. Another signer for the
      same person goes on where the one before was.

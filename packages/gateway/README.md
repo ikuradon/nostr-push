@@ -773,6 +773,11 @@ kind, and you see none of them. A relay that never has enough gets six at once, 
 A signer that is off is asked ten times for each relay on the first day, and four times on each day after
 it. Each question runs out after five minutes, so there is one for each relay at most when it wakes.
 
+**The first time**, have the signer open. Messages count from the moment it is paired, or `dm_relays` is turned
+on. If the first sign-in at a relay takes longer than a minute, a message that came there meanwhile may not
+ring: most are dated up to two days too early, and cannot be told from old ones. Your client then
+shows a `gap`.
+
 **When it does not work** the diagnostics of your client say `auth-required` with the reason: "you have given this
 server no signer", "your signer did not answer", "your signer cannot be reached" (none of its relays answers),
 "your signer refused", or what the relay said. The setup page calls that "needs you". Posts that need no

@@ -410,6 +410,22 @@ describe("a phone that sleeps, or says no", () => {
     expect(questions("signed")).toBe(1);
   });
 
+  it("behind relays that are gone it stops no messages from a relay that wants no sign-in", async () => {
+    const r = await relay();
+    r.noChallenge = true;
+    await paired(quick);
+    const p = await me([], [r]);
+    await becomes(p, r, "dm", "unverified");
+    await line.stop();
+    await waitFor(() => !pairings().state.reachable);
+    r.dropConnections();
+    const message = wrap();
+    r.store(message);
+    await waitFor(() => told(p).includes(message.id));
+    await becomes(p, r, "dm", "caught-up");
+    expect(signer.of("sign_event")).toEqual([]);
+  });
+
   it("a relay that keeps silent is noticed, and the connection made anew", async () => {
     await paired({ timing: { probeIntervalSeconds: 0.1 } });
     await sleep(500);

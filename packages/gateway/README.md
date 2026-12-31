@@ -659,18 +659,23 @@ members of a relay read (GUIDE §1.15).
 
 ```sh
 MODE=personal
-OWNER=npub1…                                # your public key
-OPERATOR_CONTACT=mailto:you@example.com     # relays see it, and the page at GATEWAY_ORIGIN shows it
-OWNER_KEY_FILE=/run/secrets/owner.key       # or nothing: then it signs in nowhere
+# Your public key.
+OWNER=npub1…
+# Relays see it, and the page at GATEWAY_ORIGIN shows it.
+OPERATOR_CONTACT=mailto:you@example.com
+# Or nothing: then it signs in nowhere.
+OWNER_KEY_FILE=/run/secrets/owner.key
 ```
 
-and the keys, `GATEWAY_ORIGIN` and `LOG_SALT` as for every gateway. `ATTACHED_RELAYS`, `PUSH_ORIGINS` and
-the switches of the other modes stay out: the mode turns on what it needs, and does not start with
-settings that say otherwise. Only `OWNER` can register, ten browsers and phones at most. A second account
-is a second gateway, with a database and a `GATEWAY_SECRET_KEY` of its own. The database has to be new, or yours. In the client turn on the relays
-of your list, those of your messages (`dm_relays`), and up to ten more (`extra`), and direct messages. (The
-managed API of the SDK in this repository turns on the relays of your list only; for messages an app needs
-`NostrPushClient` with `relays: { dm_relays: true }`.)
+and the keys, `GATEWAY_ORIGIN` and `LOG_SALT` as for every gateway. The switches of the other modes stay
+out: this one turns on what it needs, and does not start with settings that say otherwise.
+`ATTACHED_RELAYS` and `PUSH_ORIGINS` may stay empty. Only `OWNER` can register, ten browsers and phones at
+most, in a database that nobody else is in. A second account is a second gateway, with a database and a
+`GATEWAY_SECRET_KEY` of its own.
+
+In the client turn on direct messages, the relays of your list, those of your messages (`dm_relays`), and up
+to ten more (`extra`). The managed API of the SDK in this repository turns on the relays of your list only;
+for messages an app needs `NostrPushClient` with `relays: { dm_relays: true }`.
 
 **What to sign in with.** A remote signer (NIP-46) is the better way: your key stays where it is, you see what
 is asked for, and you can take the right back. **This version does not speak to one yet.** What there is:
@@ -692,25 +697,27 @@ file once, into the part that signs sign-ins (`kind:22242`) and can sign nothing
 database, so it is in no backup of that, and in no log.
 
 **Where it signs in**: at the relays of your `kind:10050` when they send a challenge, and at the relays you
-read (`kind:10002` or named by hand) if they refuse posts otherwise. Not at `FALLBACK_RELAYS`, nor at relays that only
-call. At most relays it signs in nowhere, because they show posts to everybody. Each sign-in is on a
-connection that asks for you alone; beside it stays the anonymous one. A post that the public may read
-rings with name and text, any other one without. A message always rings without: the gateway cannot open it.
+read (`kind:10002` or named by hand) if they refuse posts otherwise. Not at `FALLBACK_RELAYS`, nor at
+relays that only call. Most relays show posts to everybody and get no sign-in for them. Each sign-in is on
+a connection that asks for you alone; beside it stays the anonymous one. A post that the public may read
+rings with name and text, any other one without. A message always rings without: the gateway cannot open
+it.
 
-**How often.** About once a day for each such relay, that is whenever a connection is made anew. A relay
-that never has enough gets six at once, then one in ten minutes.
+**How often.** Once for each connection to such a relay, and one holds for as long as both ends are up. A
+relay that never has enough gets six at once, then one in ten minutes.
 
 **When it does not work** the diagnostics of your client say `auth-required` with the reason: "you have given this
 server no signer", "your signer did not answer", or what the relay said. Posts that need no sign-in go on
 ringing. "Send a test notification" tries again at once; by itself the gateway does so after 5 minutes, then
 twice as long each time, up to 6 hours. `nostr_push_signer_questions_total` counts how it went.
 
-**To end it**, take `OWNER_KEY_FILE` out, delete the file and restart: the gateway signs in nowhere, and forgets how far
-it had read as you. It cannot forget the key for whoever has copied it.
+**To end it**, take `OWNER_KEY_FILE` out, delete the file and restart: the gateway signs in nowhere, and
+forgets how far it had read as you. It cannot forget the key for whoever has copied it.
 
-**What whoever holds the machine can read**: when you get a message and at which relay, not from whom or what;
-whom you follow and mute, as far as your settings need it; posts of the closed relays you read, as they
-arrive; and with the file all that you can. The relays see your sign-in come from this address.
+**What whoever holds the machine can read**: when you get a message and at which relay, but not from whom or
+what it says (an old one, `kind:4`, shows from whom); whom you follow and mute, as far as your settings need
+it; posts of the closed relays you read, as they arrive; and with the file all that you can. The relays see
+your sign-in come from this address.
 
 ## Not yet
 

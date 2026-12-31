@@ -1,6 +1,6 @@
 /** A personal gateway that signs in at relays as the one person it is for (GUIDE §1.15). */
 import { type Diagnostics, finalizeEvent, unixNow } from "@nostr-push/protocol";
-import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
+import { TEST_PUBKEYS, TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ConfigInput } from "../src/config.ts";
 import type { GatewayOptions } from "../src/gateway.ts";
@@ -42,6 +42,35 @@ describe("signed in as the person", () => {
     await becomes(p, r, "dm", "caught-up");
     // Once, as them, and never as the gateway.
     expect(r.authEvents.map((e) => e.pubkey)).toEqual([pk]);
+  });
+
+  it("whom they want to hear of no relay learns from their own key", async () => {
+    const r = await relay();
+    await start();
+    const p = await me([r], [r]);
+    await world.h.nip98(sk, "PATCH", `/subscriptions/${p.id}`, {
+      generation: 2,
+      preferences: { categories: ["mention", "dm", "post"], public_mute_list: false },
+    });
+    const bob = TEST_PUBKEYS.bob;
+    const authors = { authors: [bob], replies: true };
+    const { status } = await world.h.bearer(
+      p.token,
+      "PUT",
+      `/subscriptions/${p.id}/authors`,
+      authors,
+    );
+    expect(status).toBe(204);
+    await waitFor(async () => (await diagnostics(p)).readiness.post === "ok");
+    await becomes(p, r, "dm", "quiet");
+    r.publish(note(TEST_SECRET_KEYS.bob, [["acl", pk]], "among us"));
+    const post = note(TEST_SECRET_KEYS.bob, [], "for everybody");
+    r.publish(post);
+    await waitFor(() => told(p).length > 0);
+    await sleep(200);
+    expect(told(p)).toEqual([post.id]);
+    const asking = r.reqs.filter((q) => JSON.stringify(q.filters).includes(bob));
+    expect(asking.map((q) => q.authed)).toEqual([undefined]);
   });
 
   it("only where the relay asks for it, and beside the anonymous connection", async () => {

@@ -52,6 +52,7 @@ the machine.
 | posts of protected relays that name them, in plain text, as they arrive | what they write, and what they read elsewhere |
 | when a message comes for them, and at which relay (an old one, `kind:4`, shows from whom) | |
 | whom they follow and mute, as far as their settings need it | |
+| whose new posts they want to hear of, if they turned that on: it stands in no public list | |
 | the addresses of their devices at the push services, and from where they registered | |
 
 **You could sign in at relays as the customer for as long as the pairing lasts**, and so read what they may read

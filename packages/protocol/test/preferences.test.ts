@@ -8,6 +8,7 @@ import {
   fromFor,
   matchPushOrigin,
   offeredRelays,
+  type PreferencesInput,
   sameEndpointOrigin,
   unsupportedSources,
 } from "../src/index.ts";
@@ -64,6 +65,17 @@ describe("preference defaults", () => {
         limits,
       ),
     ).toBeUndefined();
+  });
+
+  it("a category that has to be named is taken by its name and is on for nobody else", () => {
+    const offers = { ...adv, opt_in_categories: ["quote"] };
+    const named: PreferencesInput = { categories: ["reply", "quote"], from: { quote: "follows" } };
+    expect(checkPreferences(named, undefined, offers, limits)).toBeUndefined();
+    expect(fillPreferences(named, offers).categories).toEqual(["reply", "quote"]);
+    expect(fillPreferences(undefined, offers)).toEqual(fillPreferences(undefined, adv));
+    for (const prefs of [{ categories: ["post"] }, { from: { post: "all" } }] as never[]) {
+      expect(checkPreferences(prefs, undefined, offers, limits)?.error).toBe("preference");
+    }
   });
 
   it("accepts the legacy from none without advertising it and stores the category as off", () => {

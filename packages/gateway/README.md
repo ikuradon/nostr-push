@@ -26,7 +26,7 @@ node --env-file=.env packages/gateway/dist/main.js
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
   Schema 5 keeps the storm counters by class, schema 6 adds the NIP-9A callbacks, schema 8
-  the remote signer and the setup page of a personal gateway. An older gateway does not work on an upgraded
+  the remote signer and the setup page of a personal gateway, schema 9 the people named for `post`. An older gateway does not work on an upgraded
   file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
@@ -50,9 +50,11 @@ node --env-file=.env packages/gateway/dist/main.js
   `deny`. `MAY_READ=p-tag` enables the reference hook; `MAY_READ=command:<path>` runs a
   JSON-lines plugin (`{"id","who","event"}` → `{"id","result":"allow"|"deny"}`). Errors and
   timeouts deny without marking the event seen (a later copy is evaluated again).
-- **Intake** (`src/intake.ts`): classification (GUIDE §1.3), preferences, `follows`, mutes
+- **Intake** (`src/intake.ts`): classification (GUIDE §1.3; a quote of a user's post is a `quote` for whoever
+  named that category, and the `mention` it always was for the others), preferences, `follows`, mutes
   (people, words, hashtags and conversations, from the registration and the public `kind:10000`:
-  `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
+  `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, the
+  receipt of a zap (see **Zaps**), and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). A post can name hundreds of
   registrations: they are judged one after the other, with a turn for sockets, HTTP and the
@@ -89,7 +91,7 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
   against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
   5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules, also those
-  of a bridge nobody listed (see **Bridges of phone apps**).
+  of a bridge nobody listed (see **Bridges of phone apps**), and the documents of lightning addresses.
 
 ## DM notifications
 
@@ -120,6 +122,91 @@ who may read. With DM off:
   message `dm notifications are not offered by this gateway` unless the relay already reported
   one. A PATCH must drop `dm`; the SDK's
   manager does that on the next edit.
+
+## Categories an app has to ask for
+
+Three categories stand apart from the others in the metadata, in `opt_in_categories`. A user gets one only if
+their app knows it and they turned it on there. An app from before sees nothing new, and registrations that
+are stored stay as they are.
+
+| Category | Rings when | Offered | What it means for you |
+| --- | --- | --- | --- |
+| `quote` | somebody quotes a post of the user | always | nothing: it is an event the gateway gets anyway, and a `mention` for whoever has not turned `quote` on |
+| `zap` | somebody pays the user | with `ZAPS=1` | requests to the servers of lightning addresses: see **Zaps** |
+| `post` | somebody whom the user chose writes something | with `POSTS=1` | you see whom they chose, and your relays are asked about people who are not your users: see **Posts of chosen people** |
+
+With `MODE=personal` all three are offered unless you say `ZAPS=0` or `POSTS=0`, and nothing is asked before you turn
+one on in your app.
+
+**Updating a gateway from before them** takes nothing but the update. The first start brings the database to version
+9. The metadata then name `quote`; no relay is asked for more than before, and no push looks different. The other
+two you switch on when you have read their sections and told your users what you can see.
+
+**Going back** to the version right before them works, against the rule for older versions: it runs on the
+upgraded file, and only what they had turned on of these three stays silent for your users. It does not know the
+people named for `post` and leaves them in the file, so run `nostr-push-admin clear-authors` first.
+
+## Zaps
+
+`ZAPS=1` offers the category `zap`: a push for each payment somebody makes for a user's post or profile
+([NIP-57](https://github.com/nostr-protocol/nips/blob/master/57.md)), with the sum, who paid and what they
+wrote. It is off by default, and on with `MODE=personal`.
+
+Anybody can publish a receipt for a payment that never was. So the gateway tells only one that holds (GUIDE §1.3,
+`src/zap-receipt.ts`, `src/zap-keys.ts`): the payer's request in it is signed, the invoice was made for
+this request, and the receipt is signed by the server of the user's lightning address. That server signs for all
+its customers with one key, so a request that names another address there (`lnurl`) does not count; one
+that names none does. Whose key it is stands in a document at this server, which the gateway loads:
+
+- **From where**: the host in the user's profile (`kind:0`, `lud16` or `lud06`), which their client sends along
+  or a relay brings. So **strangers name a host that the gateway asks**: `https:` at its usual port and public
+  addresses only, one `GET` that says nothing of a payment, 64 KiB and ten seconds at most.
+- **How often**: once a day for each address, ahead of any payment, twenty a minute at most. Because of receipts
+  five more at once for one person, then one a minute, 300 a minute for everybody, and never the same
+  address twice in five minutes. The copies are in memory; after a restart they are loaded anew.
+- **When the server is away**, yesterday's copy counts until its day is over. Without one a push waits three
+  seconds, then the zap is dropped, and it does not come later.
+
+Without a profile in its lists a registration gets no zaps, and its diagnostics have `0` in `missing_lists`. One
+whose profile names no lightning address gets none either. `nostr_push_events_evaluated_total` counts what was
+not told: `outcome="zap-invalid"` for a receipt that does not hold, `outcome="zap-unchecked"` for one that nobody
+could check. `nostr_push_zap_documents_total` counts the documents, `result="read"` or `"failed"`. If all of them
+fail, your firewall may keep `https:` in.
+
+**Turned off again**, whoever has `zap` on keeps it in their settings and gets none. No relay is asked for
+receipts then, and no server for documents.
+
+## Posts of chosen people
+
+`POSTS=1` offers the category `post`: a push when somebody whom a user chose writes something new (`kind:1` that
+answers nobody, and articles), and with it what this person answers and reposts if the user wants that too.
+It is off by default, and on with `MODE=personal`. A gateway that reads no relay (only NIP-9A) does not offer it.
+
+**You can then see whom somebody wants to hear of.** A follow list is public, this one is not. It lies in the database
+(`authors`) as long as the category is on, and goes with it, from the log beside the database too. It stands
+in no log of this program, no metric and no answer: Settings say how many people it has (`author_count`). Backups
+of the database have it. Say in your terms that you can see it.
+
+- **Where it is read**: at your relays, and at relays of the users where the gateway is connected anyway. It
+  opens none for these posts and never looks where somebody writes, so a post does not ring if its
+  author writes to none of them. Nobody signs in for them, so what only members may read does not ring either.
+- **What a relay sees**: one question with `authors`, for all registrations together (`src/relay/posts.ts`). Somebody whom a thousand
+  people chose stands there once. It learns that somebody here wants to hear of these people, and with few
+  users it can guess who. If a relay takes only a few subscriptions, these questions wait or end first:
+  the diagnostics then have `not-covered` for `post`, and answers and messages come as before. Raise its limit for the
+  gateway if it is yours.
+- **How much**: 50 people for each registration (`limits.max_authors`), ten changes of the list a minute, and
+  `MAX_AUTHORS_TOTAL` (10000) names on all lists together; a list that brings more gets `503 capacity`. Somebody on
+  two lists counts twice, or whoever adds a name could find out whether others have it. A relay is asked for each
+  person once: five thousand of them take about six questions of 64 KiB.
+- **Metrics**: `nostr_push_post_authors` (names on all lists) and, only with a `METRICS_TOKEN`,
+  `nostr_push_post_authors_waiting` (people a relay has no room for, added up over the relays). `outcome="queued"` of `nostr_push_events_evaluated_total` counts these
+  pushes with all others. A post that many want is judged in a queue of its own, so an answer that comes after it does
+  not wait for it. They do not count for `/healthz`, and a relay that lags behind with them is in no `cursor_lag`.
+
+**Turned off again**, whoever has `post` on keeps it in their settings, their list stays, and no relay is asked for
+anybody. Turned on once more, it begins from then on. `nostr-push-admin clear-authors` deletes the lists; apps send
+them again when they see that the count is not theirs.
 
 ## NIP-9A callbacks
 
@@ -218,9 +305,10 @@ stays exactly as it is. None of these relays has agreed to anything, so (GUIDE �
   a client asks. **Registrations that are stored stay as they are** when you turn the switch on or
   add relays to a list nobody asked for: no connection is opened until a client changes `relays`.
   Whoever has `fallback` on follows the list as you change it.
-- **It tells a relay little.** There are two kinds of questions, with reposts and reactions and
-  without; everything else somebody chose is sorted in the gateway. A relay still sees which keys are
-  watched from this address.
+- **It tells a relay little.** There are three kinds of questions: without reposts and reactions, with them,
+  and with zaps too, for whoever has these on. With `POSTS=1` there is one more, for new posts by the people
+  whom somebody here chose. Everything else is sorted in the gateway. A
+  relay still sees which keys are watched from this address.
 
 How it goes:
 
@@ -507,7 +595,7 @@ available in CI.
 - **Admin CLI** (`nostr-push-admin`, `dist/admin-main.js`; no HTTP admin surface but the setup page of **A
   gateway for one person**, which has commands of its own): `stats`,
   `list [--pubkey <hex>]` (one JSON line each, endpoint origin only), `delete <id>...` or
-  `delete --pubkey <hex>`, and `clear-private-mutes`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
+  `delete --pubkey <hex>`, `clear-private-mutes` and `clear-authors`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
   WAL, busy timeout): a deleted subscription answers `404` at once and is taken off the relays
   at the next maintenance run (60 s). It is gone from the database and from the `-wal` file beside
   it, from the latter a minute later if a backup was just being made. Deleting does not keep anyone out: a client re-creates a
@@ -576,7 +664,7 @@ docker compose exec gateway node dist/admin-main.js stats
 The proxy passes on `/`, `/v1/` and `/.well-known/nostr-push.json`, hands the client's address on
 (`TRUST_PROXY=1`), and keeps no access log. "Running a public gateway" holds here too: metrics, backups,
 the admin tool. If your firewall asks: the gateway needs outbound `wss:` to any public address, and `https:`
-to relays and push services.
+to relays and push services, with `ZAPS=1` also to the servers of lightning addresses.
 
 **Which relays to watch.** `FALLBACK_RELAYS` are read for everybody who turned them on, all the time. So
 take few, three to eight, that many of your users write to: an event has to reach one of them, not all.
@@ -590,14 +678,17 @@ one can send:
 > Hello,
 >
 > we run a push gateway for Nostr at https://push.example.com. It rings people's phones and browsers when
-> somebody replies to them, mentions, reposts or reacts to them, for those who ask for it in their app.
+> somebody replies to them, mentions, reposts or reacts to them, or sends them a zap, for those who ask for it
+> in their app.
 > We would like to add [relay] to the relays it watches for all of them. Is that all right with you?
 >
 > What you would see: one connection from [address], open all the time, with the user agent
 > `nostr-push-gateway/[version] (+https://push.example.com; [contact])`. It has a few subscriptions with up
-> to 1,000 public keys each (`#p`, kinds 1, 6, 7, 16, 1111 and 30023), one empty question a minute to see
+> to 1,000 public keys each (`#p`, kinds 1, 6, 7, 16, 1111, 9735 and 30023), one empty question a minute to see
 > that the connection lives, and once a day a question for these people's public lists. For [number] people
-> that is about [number × 20] events a day. It never signs in and never writes. It keeps to the limits in
+> that is about [number × 20] events a day. [With `POSTS=1`: People can also choose somebody whose new posts
+> ring. For that there are a few more such subscriptions (`authors`, kinds 1, 6, 16, 1111 and 30023), up to 5,000
+> keys in all; they are the first to go where you allow only a few.] It never signs in and never writes. It keeps to the limits in
 > your NIP-11 document and backs off when you answer `rate-limited:`, `429` or `Retry-After`.
 >
 > The gateway is open source: [address of the source]. If you would rather not, or change your mind
@@ -609,6 +700,8 @@ one can send:
 No answer is no yes: leave the relay out of the list. Whoever has it in a list of their own can still turn
 that on for themselves.
 
+If they said yes before you set `POSTS=1`, tell them: it asks about people who are not your users.
+
 **When an operator says no**, or complains: take the relay out of `FALLBACK_RELAYS`, put its host into
 `BLOCKED_RELAYS`, restart, and tell them that it is done. From then on nobody can have it asked, and its
 users see "this relay does not want to be watched". The gateway does not start with a relay in both
@@ -618,7 +711,9 @@ lists. Read what comes to `OPERATOR_CONTACT`: it is the only way to reach you.
 new one on the same volume. Nothing is lost meanwhile: what relays got in between is read after the
 start, and what was already told is not told again. That holds for an outage of up to four days, as
 far as a relay still has the posts. Clients that register or change something in these seconds try
-again later.
+again later. Copy the database first (**Backup**): a new version may upgrade it, and an older one may not
+work with it then. An update turns on nothing that is new; "Categories an app has to ask for" has what
+you may want to add to `gateway.env`.
 
 **What it costs**, measured with 100 fake relays on the same machine (a laptop with an Apple chip;
 each relay answers after 100 ms, without TLS). Each person is watched on two fallback relays and four
@@ -642,7 +737,8 @@ told otherwise. For 10,000 give it 1 GB. The disk matters more than the processo
 written before it is sent.
 
 **What the operator can see**, and should say in the terms: the public keys of those who registered,
-the relays they are watched on, whom they follow and mute as far as their settings need it, the address of
+the relays they are watched on, whom they follow and mute as far as their settings need it, with zaps their
+profile, with posts of chosen people whom they chose, the address of
 their browser or phone at its push service, and when something came for them, with the ids of these
 events for four days. Not what somebody reads or writes elsewhere, and nobody's closed messages. Names and
 texts of public posts pass through and are not kept, but for those waiting to be pushed. The log has
@@ -651,7 +747,9 @@ salted hash for each person. `nostr-push-admin list --pubkey <hex>` shows one pe
 they ask for it.
 
 **What the relays can see**: that this gateway watches these keys. A relay does not learn which
-app somebody uses, what they turned on beyond "with or without reactions", or what they read.
+app somebody uses, what they turned on beyond "with or without reactions" and "with zaps", or what they read. With
+`POSTS=1` it sees that somebody at this gateway wants to hear of certain people; who that is it can guess only
+where a gateway has few users.
 
 **Gateway and bridge in one hand.** Whoever publishes a phone app may run its bridge as well. Then keep the
 two apart, as "Bridges of phone apps" says: whoever holds both databases can join a person to a phone.
@@ -727,8 +825,13 @@ its publisher. Without `PUSH_ORIGINS` every bridge and every browser is taken, o
 a first push. If you set `PUSH_ORIGINS`, name the bridge there or set `ACCEPT_BRIDGES=1`.
 
 In the client turn on direct messages, the relays of your list, those of your messages (`dm_relays`), and up
-to ten more (`extra`). The managed API of the SDK in this repository turns on the relays of your list only;
-for messages an app needs `NostrPushClient` with `relays: { dm_relays: true }`.
+to ten more (`extra`). In the managed API of the SDK in this repository the first two are
+`relaySources: { nip65Read: true, dmRelays: true }`; for `extra` an app needs `NostrPushClient`.
+
+Your client can also offer zaps, quotes and posts of people whom you choose ("Categories an app has to ask for"). For zaps
+the gateway asks the server of your lightning address once a day. For posts it asks your relays about the people
+you chose, without a sign-in, but over the same address and beside questions that name you: a relay can
+tell that you want to hear of them. `POSTS=0` takes the switch away.
 
 **What to sign in with.** There are two ways, and only one of them at a time.
 
@@ -810,6 +913,6 @@ when, but not what.
 
 ## Not yet
 
-Zaps, words, hashtags and conversations in private mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
+Words, hashtags and conversations in private mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

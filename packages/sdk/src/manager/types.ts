@@ -1,5 +1,13 @@
 /** Public types of the managed API (`@nostr-push/sdk/manager`). */
-import type { Category, Nip07Signer, NostrEvent, Relays, Settings } from "@nostr-push/protocol";
+import type {
+  AuthorsBody,
+  Category,
+  Nip07Signer,
+  NostrEvent,
+  OptInCategory,
+  Relays,
+  Settings,
+} from "@nostr-push/protocol";
 import type { RecordStore } from "@nostr-push/sw/store";
 import type { NostrPushClient } from "../client.ts";
 import type { FailOutcome, Outcome } from "../outcome.ts";
@@ -10,8 +18,11 @@ import type { Verifier } from "../verifier.ts";
 import type { WebSocketLike } from "../ws-fetcher.ts";
 import type { DmConsent } from "./consent.ts";
 
-/** A category other than `dm` (DM is changed only with a consent token). */
-export type PublicCategory = Exclude<Category, "dm">;
+/**
+ * A category other than `dm` (DM is changed only with a consent token). `quote` and `post` are none:
+ * a gateway gives them, and `zap`, only to a site that asks for them (`optIn`).
+ */
+export type PublicCategory = Exclude<Category, "dm" | "quote" | "post">;
 
 /**
  * A sender filter value: anyone not muted, or only accounts the user follows. A category is
@@ -56,6 +67,11 @@ export interface GatewayInfo {
    * and signs in to their relays as them: say so before the user turns push on there.
    */
   features: string[];
+  /**
+   * Which of `zap`, `quote` and `post` the gateway offers: the switches to show. Only there with
+   * `optIn: optInCategories(...)`.
+   */
+  optIn?: OptInCategory[];
   /**
    * Attached relays whose NIP-11 back-link was confirmed (`push_gateway` has this origin and the
    * gateway lists the relay). Empty until the check finished; failures mean not confirmed.
@@ -394,6 +410,34 @@ export interface RelaySources {
   nip65Read?: boolean;
   /** The public relays the operator chose (`fallback_relays` in the gateway's metadata). */
   fallback?: boolean;
+  /**
+   * The relays the user gets messages at (their `kind:10050`: pass it to `updateLists`), for as
+   * long as `dm` is on. Few relays show messages without a sign-in, so this is for a gateway of
+   * one's own, whose `features` have `user_auth`. Tell its user first: "This server signs in to
+   * your relays as you."
+   */
+  dmRelays?: boolean;
+}
+
+/** What a user has turned on of the categories a gateway gives only to a site that names them. */
+export interface OptInChoice {
+  /** One the gateway does not offer is not sent (`state.gateway.optIn` has those it does). */
+  categories: readonly OptInCategory[];
+  /** Whose zaps ring. Default `all`. (`quote` has the sender filter of `mention`, `post` has none.) */
+  zapFrom?: FromValue;
+  /** For `post`: the people, and whether their answers and reposts ring as well. */
+  authors?: AuthorsBody;
+}
+
+/** The choice of `account`, kept by the app. `undefined`: not known now, everything stays as it is. */
+export type OptInSource = (
+  account: string,
+) => OptInChoice | undefined | Promise<OptInChoice | undefined>;
+
+/** What `optInCategories` returns. */
+export interface OptInCategories {
+  /** For `createNostrPush` only. */
+  attach(manager: unknown, log: NostrPushOptions["log"]): void;
 }
 
 /** Options of `@nostr-push/sdk/manager/core`'s `createNostrPush`: the verifier is required. */
@@ -401,6 +445,8 @@ export type NostrPushCoreOptions = NostrPushOptions & {
   verifier: Verifier;
   /** Relay sources to turn on, for a gateway with `watches_external`. Default: none is touched. */
   relaySources?: RelaySources;
+  /** `optInCategories(...)`: `zap`, `quote` and `post`. Default: none is touched, or even known. */
+  optIn?: OptInCategories;
 };
 
 export interface NostrPush {

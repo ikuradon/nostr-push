@@ -1,5 +1,5 @@
 /** Step 5 of a gateway switch: the relays that called the old gateway call the new one. */
-import { firstTag, KIND } from "@nostr-push/protocol";
+import { type Category, firstTag, KIND } from "@nostr-push/protocol";
 import {
   createFakeGateway,
   createTestNip9aPush,
@@ -48,11 +48,16 @@ const setup = async (newGateway?: FakeGateway) => {
       return signer.signEvent(e);
     },
   };
-  const move = (opts: { agree?: boolean; hooks?: Partial<Nip9aSwitchOptions>; without?: true }) => {
+  const move = (opts: {
+    agree?: boolean;
+    hooks?: Partial<Nip9aSwitchOptions>;
+    without?: true;
+    categories?: Category[];
+  }) => {
     kinds = [];
     return switchGateway({
       gateway: next.origin,
-      accounts: [{ signer: counted, preferences: { categories: ["reply"] } }],
+      accounts: [{ signer: counted, preferences: { categories: opts.categories ?? ["reply"] } }],
       store: t.store,
       fetch: next.fetch,
       confirm: async () => true,
@@ -110,6 +115,16 @@ describe("switchGateway with relays that call", () => {
     await again.push.connectRelays();
     expect(again.push.state.nip9a?.status).toBe("on");
     expect(again.asks).toEqual([]);
+  });
+
+  it("the relays are asked for quotes too, where the user has them on", async () => {
+    const { next, relays, move } = await setup();
+    next.meta.preferences = { ...next.meta.preferences, opt_in_categories: ["quote"] };
+    expect((await move({ categories: ["reaction", "quote"] })).nip9a?.[0]?.missing).toEqual([]);
+    const { kinds } = JSON.parse(
+      firstTag(relays.registrations(A).at(-1) ?? { tags: [] }, "filter")?.[1] ?? "{}",
+    );
+    expect(kinds).toEqual([1, 7, 1111, 30023]);
   });
 
   it("the account moves without its relays when the user declines, and is told which", async () => {

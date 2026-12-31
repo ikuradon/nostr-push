@@ -208,6 +208,16 @@ export const suppressSchema = withDefs("suppress", {
   properties: { ids: { type: "array", items: { $ref: "#/$defs/hex32" } } },
 });
 
+export const authorsSchema = withDefs("authors", {
+  type: "object",
+  required: ["authors"],
+  properties: {
+    authors: { type: "array", items: { $ref: "#/$defs/hex32" } },
+    replies: { type: "boolean" },
+    reposts: { type: "boolean" },
+  },
+});
+
 export const settingsSchema = withDefs("settings", {
   type: "object",
   required: [
@@ -240,6 +250,7 @@ export const settingsSchema = withDefs("settings", {
     callbacks: { type: "object", additionalProperties: { type: "string" } },
     unsupported: { type: "array", items: { type: "string" } },
     has_private_mutes: { type: "boolean" },
+    author_count: { type: "integer", minimum: 0 },
     lists: {
       type: "array",
       items: {
@@ -304,7 +315,7 @@ export const diagnosticsSchema = withDefs("diagnostics", {
     readiness: {
       type: "object",
       required: ["public", "dm"],
-      properties: { public: readiness, dm: readiness },
+      properties: { public: readiness, dm: readiness, post: readiness },
     },
     missing_lists: { type: "array", items: { type: "integer" } },
     gap: {
@@ -327,7 +338,12 @@ export const diagnosticsSchema = withDefs("diagnostics", {
           sources: { type: "array", items: { type: "string" } },
           state: {
             type: "object",
-            properties: { public: relayState, dm: relayState, callback: relayState },
+            properties: {
+              public: relayState,
+              dm: relayState,
+              post: relayState,
+              callback: relayState,
+            },
           },
           message: { type: ["string", "null"] },
         },
@@ -388,6 +404,7 @@ export const metadataSchema = withDefs("metadata", {
       required: ["categories", "from", "mutes"],
       properties: {
         categories: { type: "array", items: { type: "string" } },
+        opt_in_categories: { type: "array", items: { type: "string" } },
         from: { type: "array", items: { type: "string" } },
         mutes: { type: "array", items: { type: "string" } },
         private_mutes: { type: "boolean" },
@@ -424,6 +441,7 @@ export const schemas = {
   replaceEndpoint: replaceEndpointSchema,
   activate: activateSchema,
   suppress: suppressSchema,
+  authors: authorsSchema,
   settings: settingsSchema,
   entry: entrySchema,
   listResponse: listResponseSchema,

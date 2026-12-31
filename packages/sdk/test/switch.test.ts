@@ -81,6 +81,49 @@ describe("switchGateway", () => {
     expect(await store.getValue(SELECTED_KEY)).toMatchObject({ origin: "https://new.example.com" });
   });
 
+  it("a category asked for by name moves along where it is offered, and is a loss elsewhere", async () => {
+    for (const offered of [["zap"], undefined]) {
+      const { newGw, fetchFn, store } = await setup();
+      newGw.meta.preferences = {
+        ...newGw.meta.preferences,
+        from: ["all", "follows"],
+        ...(offered ? { opt_in_categories: offered } : {}),
+      };
+      const result = await switchGateway({
+        gateway: newGw.origin,
+        accounts: [
+          {
+            signer: alice,
+            preferences: {
+              categories: ["reply", "zap"],
+              from: { reply: "follows", zap: "follows" },
+            },
+          },
+        ],
+        store,
+        fetch: fetchFn,
+        confirm: async () => true,
+        obtainEndpoint: async () => ({
+          subscription: {
+            endpoint: "https://web.push.apple.com/send/new",
+            keys: { p256dh: "BAAA", auth: "AAAA" },
+          },
+        }),
+      });
+      expect(result.losses).toEqual(
+        offered ? [] : [{ pubkey: TEST_PUBKEYS.alice, type: "category", value: "zap" }],
+      );
+      // Refused here, the account would be at neither gateway: the endpoint is given up by then.
+      expect(result.failed).toEqual([]);
+      const { categories, from } = result.created[0]?.result.settings.preferences ?? {};
+      expect({ categories, from }).toEqual(
+        offered
+          ? { categories: ["reply", "zap"], from: { reply: "follows", zap: "follows" } }
+          : { categories: ["reply"], from: { reply: "follows" } },
+      );
+    }
+  });
+
   it("does nothing when the user declines", async () => {
     const { oldGw, fetchFn, store } = await setup();
     let obtained = false;

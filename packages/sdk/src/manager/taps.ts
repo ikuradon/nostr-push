@@ -4,21 +4,20 @@
  * approved relays, every candidate is verified by the SDK, and `checkTappedEvent` is the final
  * gate. Control, test, wake and DM clicks are never fetched.
  */
-import { isLowerHex } from "@nostr-push/protocol";
+import { isLowerHex, type NostrEvent } from "@nostr-push/protocol";
 import { type NotificationRouting, TAP_TTL_SECONDS, tapKey } from "@nostr-push/sw/store";
 import { queryVerified } from "../relays.ts";
 import {
-  checkTappedEventWith,
+  type checkTappedEventWith,
   type StoredTap,
   TAP_FRAGMENT_PARAM,
+  type TapTarget,
   takeNotificationTap,
   tapIdFromHash,
-  tapTarget,
 } from "../tap.ts";
 import type { Verifier } from "../verifier.ts";
 import { withTimeout } from "./platform.ts";
 import { approvedRelays, type RelayCtx } from "./relay-source.ts";
-import { isPublicCategory } from "./state.ts";
 import type { NotificationClick, RelaySource } from "./types.ts";
 
 export interface TapCtx extends RelayCtx {
@@ -29,6 +28,10 @@ export interface TapCtx extends RelayCtx {
   /** Resolves once the active account is `account`, or after `ms`. */
   whenAccount(account: string, ms: number): Promise<void>;
   sync(account: string): void;
+  /** The categories whose clicks are fetched, what their events have to pass, and where they lead. */
+  tapTakes(category: unknown): category is string;
+  tapCheck: typeof checkTappedEventWith;
+  tapTarget(event: NostrEvent, category: string): TapTarget | undefined;
 }
 
 const TYPES: readonly string[] = ["event", "test", "wake", "activation", "expiring", "generic"];
@@ -61,7 +64,7 @@ export const runTap = async (
   if (type !== "event" || category === "dm") {
     return click();
   }
-  if (!to || !isLowerHex(id, 32) || !Number.isSafeInteger(kind) || !isPublicCategory(category)) {
+  if (!to || !isLowerHex(id, 32) || !Number.isSafeInteger(kind) || !ctx.tapTakes(category)) {
     return failed("invalid");
   }
   const t = ctx.tapTimeouts;
@@ -89,7 +92,7 @@ export const runTap = async (
   const check =
     found &&
     (await withTimeout(
-      checkTappedEventWith(
+      ctx.tapCheck(
         { id, to, kind: kind as number, category },
         found.event,
         { fetchedFrom: found.relay, approvedRelays: relays },
@@ -104,7 +107,7 @@ export const runTap = async (
   if (!check.ok) {
     return failed("invalid");
   }
-  const target = tapTarget(found.event, category);
+  const target = ctx.tapTarget(found.event, category);
   return click({ verified: found, ...(target ? { target } : {}) });
 };
 

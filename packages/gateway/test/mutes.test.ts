@@ -66,6 +66,7 @@ describe("mutes of words, hashtags and conversations", () => {
     const res = await fetch(`http://127.0.0.1:${h.gateway.port}/.well-known/nostr-push.json`);
     expect(((await res.json()) as Record<string, unknown>).preferences).toEqual({
       categories: ["dm", "reply", "mention", "repost", "reaction"],
+      opt_in_categories: ["quote"],
       from: ["all", "follows"],
       mutes: ["pubkeys", "words", "threads", "hashtags"],
       private_mutes: false,

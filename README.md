@@ -13,7 +13,8 @@ Packages (pnpm workspace, TypeScript, Node LTS):
 - `packages/gateway` — reference gateway (HTTP API, SQLite, NIP-42 privileged reader of attached relays, NIP-9A callbacks, optional reading of outside relays, a mode for one person that signs in to their relays as them, Web Push delivery) with integration tests against an in-process relay.
 - `packages/bridge` — blind Web Push → APNs bridge for whoever publishes an app: one instance for one app, for every gateway (handles bound to a gateway VAPID key, device-possession check, `bridge_proof`, response mapping, notes for the notification extension).
 
-`fixtures/native` holds what an app behind a bridge meets, as JSON files its tests can use.
+`fixtures/native` holds what an app behind a bridge meets, as JSON files its tests can use. `fixtures/sdk-before-opt-in`
+holds an earlier SDK with what it got from the gateway of its time: a test runs it against the gateway of today.
 
 For somebody who wants a gateway of their own, `packages/gateway/examples/personal` says how to run one, on a machine
 with Docker or at a hosting platform. `docs/hosting-for-others.md` is for whoever runs them for other people.

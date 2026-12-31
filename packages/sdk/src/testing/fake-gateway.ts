@@ -3,6 +3,7 @@
  * Just enough of the NIP's registration API to exercise a client. Test-framework-agnostic.
  */
 import {
+  type AuthorsBody,
   answerChallenge,
   type CreateBody,
   checkPreferences,
@@ -33,6 +34,8 @@ interface Sub {
   privateMutes?: string;
   /** The secret addresses relays call (NIP-9A), by normalised relay URL. */
   callbacks?: Map<string, Callback>;
+  /** Whose posts ring (`PUT /authors`), while `post` is on. */
+  authors?: Required<AuthorsBody>;
 }
 
 interface Callback {
@@ -298,6 +301,43 @@ export class FakeGateway {
       .sort((a, b) => a.kind - b.kind)
       .map((l) => ({ kind: l.kind, id: l.id, created_at: l.created_at }));
     return true;
+  }
+
+  /** Whose posts ring for a subscription (`PUT /authors`); `undefined` until a list came. */
+  authors(id: string): Required<AuthorsBody> | undefined {
+    return this.subs.get(id)?.authors;
+  }
+
+  /** The list and its count are there only while `post` is on. */
+  #countAuthors(sub: Sub): void {
+    if (sub.settings.preferences.categories.includes("post")) {
+      sub.settings.author_count = sub.authors?.authors.length ?? 0;
+    } else {
+      delete sub.authors;
+      delete sub.settings.author_count;
+    }
+  }
+
+  #setAuthors(sub: Sub, body: Partial<AuthorsBody> | undefined): Response {
+    const { authors, replies = false, reposts = false } = body ?? {};
+    if (
+      !Array.isArray(authors) ||
+      !authors.every((a) => /^[0-9a-f]{64}$/.test(a)) ||
+      typeof replies !== "boolean" ||
+      typeof reposts !== "boolean"
+    ) {
+      return this.#json(400, { error: "bad_request" });
+    }
+    if (sub.settings.author_count === undefined) {
+      return this.#json(400, { error: "preference" });
+    }
+    const named = [...new Set(authors)];
+    if (named.length > (this.meta.limits?.max_authors ?? 50)) {
+      return this.#json(400, { error: "too_many" });
+    }
+    sub.authors = { authors: named, replies, reposts };
+    this.#countAuthors(sub);
+    return new Response(null, { status: 204 });
   }
 
   /** The push service reported the endpoint gone (of one subscription, or of all). */
@@ -573,6 +613,7 @@ export class FakeGateway {
           sub.settings.preferences = dropLegacyOff(
             fillPreferences(parsed.preferences, this.meta.preferences),
           );
+          this.#countAuthors(sub);
         }
         if (parsed.label !== undefined) {
           sub.settings.label = parsed.label;
@@ -624,6 +665,13 @@ export class FakeGateway {
         sub.settings.status = "active";
         return this.#json(200, { status: "active", expires_at: sub.settings.expires_at });
       }
+      case "PUT authors":
+        // A gateway from before the category does not know the path.
+        return !this.meta.preferences.opt_in_categories?.includes("post")
+          ? this.#json(404, { error: "not_found" })
+          : bearerOk
+            ? this.#setAuthors(sub, parsed)
+            : this.#json(401, { error: "auth" });
       case "GET relays":
         return this.#json(200, {
           readiness: { public: "ok", dm: "off" },
@@ -715,6 +763,7 @@ export class FakeGateway {
       return this.#json(400, { error: "bad_request" });
     }
     this.#assignCallbacks(sub);
+    this.#countAuthors(sub);
     this.subs.set(settings.id, sub);
     return this.#json(201, { ...settings, token });
   }

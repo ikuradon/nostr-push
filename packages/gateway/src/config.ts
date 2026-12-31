@@ -45,6 +45,18 @@ export interface GatewayConfig {
    * document and the proof holds (NIP-WP "Bridges"). Off by default.
    */
   acceptBridges: boolean;
+  /**
+   * `ZAPS`: offer the `zap` category. For it the gateway loads the document of a user's lightning
+   * address, from a host this user names (NIP-WP "Zaps"). Off by default, but for a personal gateway.
+   */
+  zaps: boolean;
+  /**
+   * `POSTS`: offer the `post` category. For it the gateway asks its relays for posts of people whom its
+   * users name (NIP-WP "Posts of chosen people"). Off by default, but for a personal gateway.
+   */
+  posts: boolean;
+  /** `MAX_AUTHORS_TOTAL`: names on the lists for `post` of all registrations together (0: no cap). */
+  maxAuthorsTotal: number;
   /** Hosts, each with all below it, whose endpoints are refused unless `pushOrigins` names them. */
   refusedHosts: string[];
   /** Activation pushes of an hour that may be unanswered at one bridge nobody listed. */
@@ -294,6 +306,7 @@ export const DEFAULT_LIMITS: Required<GatewayLimits> = {
   max_body_bytes: 524288,
   max_nip9a_relays: 10,
   max_read_relays: 6,
+  max_authors: 50,
 };
 
 const required = (env: Record<string, string | undefined>, name: string): string => {
@@ -653,6 +666,7 @@ export const makeConfig = (
     maxPubkeys: 0,
     ...c.capacity,
   };
+  const maxAuthorsTotal = c.maxAuthorsTotal ?? 10_000;
   const privateMutes = c.privateMutes ?? false;
   const metricsToken = c.metricsToken || null;
   if (metricsToken !== null && metricsToken.length < 16) {
@@ -679,6 +693,7 @@ export const makeConfig = (
   for (const [name, v] of [
     ["MAX_SUBSCRIPTIONS_TOTAL", capacity.maxSubscriptions],
     ["MAX_PUBKEYS_TOTAL", capacity.maxPubkeys],
+    ["MAX_AUTHORS_TOTAL", maxAuthorsTotal],
   ] as const) {
     if (!Number.isSafeInteger(v) || v < 0) {
       throw new Error(`${name} must be a non-negative integer (0: no cap)`);
@@ -701,6 +716,9 @@ export const makeConfig = (
     attachedRelays,
     pushOrigins: c.pushOrigins,
     acceptBridges,
+    zaps: c.zaps ?? c.owner !== undefined,
+    posts: c.posts ?? c.owner !== undefined,
+    maxAuthorsTotal,
     refusedHosts: (c.refusedHosts ?? []).map(refusedHost),
     maxPendingPerBridge,
     access: c.access ?? "open",
@@ -852,6 +870,9 @@ export const loadConfig = (
     attachedRelays,
     pushOrigins,
     acceptBridges: flag("ACCEPT_BRIDGES", env.ACCEPT_BRIDGES, false),
+    zaps: flag("ZAPS", env.ZAPS, owner !== undefined),
+    posts: flag("POSTS", env.POSTS, owner !== undefined),
+    ...given("maxAuthorsTotal", env.MAX_AUTHORS_TOTAL),
     refusedHosts: list(env.REFUSED_HOSTS),
     maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
     ...(owner === undefined ? {} : { owner }),

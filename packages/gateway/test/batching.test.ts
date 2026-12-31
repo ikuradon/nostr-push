@@ -1267,9 +1267,12 @@ describe("code review round 1", () => {
     await h.subscribe(b.sk, await h.push.device("b"), { preferences: { categories: ["mention"] } });
     await h.ready();
     await h.gateway.stop();
+    // Of one second, here and below: with two, asking on with `until` gets what a cut answer left
+    // out, and nothing is split.
+    const before = unixNow();
     for (const u of [a, b]) {
       for (const k of [0, 1]) {
-        h.relay.store(mentionOf([u.pk], unixNow(), `x${k}`));
+        h.relay.store(mentionOf([u.pk], before, `x${k}`));
       }
     }
     await sleep(1100);
@@ -1288,8 +1291,9 @@ describe("code review round 1", () => {
     await h.ready();
     // Over the budget with the learned cap: the six newcomers share one wire.
     expect(watcher().planning().wires.anon).toBe(3);
+    const later = unixNow();
     const missed = rest.map((u) => {
-      const e = mentionOf([u.pk], unixNow(), "y");
+      const e = mentionOf([u.pk], later, "y");
       h.relay.store(e);
       return e;
     });

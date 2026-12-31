@@ -37,8 +37,9 @@ Signatures (NIP-98 events of the bound signer, fetched events) are checked with 
 `(event) => boolean | Promise<boolean>`: anything but `true`, a throw or a rejection means
 invalid. `@nostr-push/sdk/manager` uses the built-in one (`verifyEvent` from
 `@nostr-push/sdk/verify`) unless you pass yours; `@nostr-push/sdk/manager/core` is the same API
-with `verifier` required, no curve code in its bundle and one more option
-([`relaySources`](#relays-that-do-not-know-the-push-server)). An app that already ships a verifier
+with `verifier` required, no curve code in its bundle and two more options
+([`relaySources`](#relays-that-do-not-know-the-push-server) and
+[`optIn`](#zaps-quotes-and-posts-of-chosen-people)). An app that already ships a verifier
 imports `/manager/core` so the built-in one is not bundled twice:
 
 ```ts
@@ -186,7 +187,9 @@ in `categories`, a store without `updateValue`, use after `dispose()`). `reason`
 
 - `PUBLIC_CATEGORIES` lists every category `setCategories` and `enable` accept (all but `dm`);
   `isPublicCategory(value)` checks one (for example when importing stored settings: anything
-  else throws `TypeError` there). `state.gateway.categories` is what the gateway offers.
+  else throws `TypeError` there). `state.gateway.categories` is what the gateway offers. `quote` and
+  `post`, and `zap` at current gateways, are offered apart from it and need
+  [one more option](#zaps-quotes-and-posts-of-chosen-people).
 - **DM** is never a category: create a token with `push.createDmConsent()` **when you show**
   `DM_CONSENT_STATEMENTS`, and pass that token to `enable({ dm })` or `setDm` when the user
   agrees. A token is bound to the account, the gateway and the account's state when it was
@@ -306,8 +309,9 @@ never stores them: only a salted digest is persisted, the list is kept in memory
 ### Relays that do not know the push server
 
 A push server normally reads the relays it is attached to. One with `watches_external` in its metadata
-also reads relays that do not know it: those the user reads (their `kind:10002`), and public ones its
-operator chose. Nothing of that is on unless your site asks for it:
+also reads relays that do not know it: those the user reads (their `kind:10002`), public ones its
+operator chose, and at some servers those of the user's messages. Nothing of that is on unless your site asks
+for it:
 
 ```ts
 import { createNostrPush } from "@nostr-push/sdk/manager/core";
@@ -327,12 +331,101 @@ const push = createNostrPush({
 - **The relay list.** Pass the user's `kind:10002` to `updateLists`, as the other lists. It goes along
   after the create, and again when it changed. Until the server has one, `state.lists.missing` holds
   `10002`.
-- **Say it to the user**: the relays on their list, and the operator's, then learn that this server
+- **Messages** need `dmRelays: true` as well: the relays at which the user gets their messages (their
+  `kind:10050`; pass it to `updateLists` too). They are read while the user has messages on (`setDm`). A
+  server that does not offer messages is not asked for them. Most relays show a closed message to its receiver
+  alone, after a sign-in, so this is for a push server of one's own, with `user_auth` in
+  `state.gateway.features`. Say it before the user turns push on there: "This server signs in to your
+  relays as you."
+- **Say it to the user**: the relays on their lists, and the operator's, then learn that this server
   watches their key. Which relays are read, and what one answers, is in the diagnostics
   (`client.diagnostics(id)` in `withClient`).
 - **Clicks.** An event that only a relay of the operator's list has is not found after a click: the SDK
   opens the user's own read relays, not those. If you want them, name them in `relays`.
 - It is an option of `/manager/core` and `/nip9a`; `/manager` does not know it.
+
+### Zaps, quotes and posts of chosen people
+
+Some push servers can do more than the categories above, but give it only to a site that asks: `zap`
+(somebody paid the user), `quote` (told apart from a mention) and `post` (everything new by people the
+user picked, the bell in a profile). A site that does nothing keeps what it has: the SDK neither names
+nor shows them. To offer them, keep what the user chose and hand the manager a function that says it:
+
+```ts
+// file: push-opt-in.ts
+import {
+  createNostrPush,
+  type OptInChoice,
+  optInCategories,
+  updateAuthors,
+} from "@nostr-push/sdk/manager/core";
+import { verifyEvent } from "@nostr-push/sdk/verify";
+
+// What your switches and bells show, kept by your app for each account.
+const key = (account: string) => `push-more:${account}`;
+export const choiceOf = (account: string): OptInChoice =>
+  JSON.parse(localStorage.getItem(key(account)) ?? '{"categories":[]}');
+const keep = (account: string, choice: OptInChoice) =>
+  localStorage.setItem(key(account), JSON.stringify(choice));
+
+export const push = createNostrPush({
+  gateway: "https://push.example.com",
+  verifier: verifyEvent,
+  optIn: optInCategories(choiceOf),
+});
+
+/** A switch was turned. Show one for each of `push.state.gateway?.optIn`, off at first. */
+export const changeSwitch = async (account: string, choice: OptInChoice) => {
+  keep(account, choice);
+  // `null`: not known yet here what is on (see "State").
+  const loaded = push.state.desired ? undefined : await push.refresh();
+  const { desired } = push.state;
+  return desired ? push.setCategories(desired.categories) : loaded;
+};
+
+/** A bell in a profile, for a user who has `post` on. Nothing to sign. */
+export const ring = (account: string, pubkey: string, on: boolean) => {
+  const choice = choiceOf(account);
+  const others = (choice.authors?.authors ?? []).filter((a) => a !== pubkey);
+  const authors = { ...choice.authors, authors: on ? [...others, pubkey] : others };
+  keep(account, { ...choice, authors });
+  return push.withClient(async (client) => {
+    const id = push.state.applied?.id;
+    if (id) await updateAuthors(client, id, authors);
+  });
+};
+```
+
+- **When it is sent.** What the user has on goes along with every create and every change, as far as the
+  server offers it. The function may be async. When it throws or returns `undefined` ("I cannot tell
+  now"), everything stays as the server holds it. The SDK asks for no signature for this alone.
+- **`zap`** needs the user's profile: pass their `kind:0` to `updateLists`, as `state.lists.missing` says
+  (`0`). Without a lightning address in it no zap rings, and the server does not say so: look for `lud16`
+  before you offer the switch.
+  `zapFrom: "follows"` keeps out zaps of people the user does not follow.
+- **`quote`** has the sender filter of `mention`. Whoever has it off gets quotes as mentions, as before.
+- **`post`: say first what it tells.** Before the user turns it on: "This server can see whom you want to
+  hear of. Relays can see that somebody at this server does." At a server of the user's own (`user_auth`
+  in `state.gateway.features`) that somebody is the user, so say "that you do". A follow list is public, this
+  one is not: never fill it with the people they follow. `authors.replies` and `authors.reposts` add
+  the people's answers and reposts.
+- **How many people**: `limits.max_authors` of the server's metadata (50 at the reference gateway). One
+  more is `refused` with `gateway.code` `too_many`, and the list stays as it was; take the name back in
+  what you keep.
+- **The list is sent again** after every create, and when the server holds another number of people. When it
+  did not arrive with a create or a change, that counts all the same (`ok`), and `state.attention` is
+  `pending`; `repair()` or the next change brings the list, and `repair()` says why if the server refuses it.
+- **Titles.** The Service Worker has no text of its own for `quote` and `post`: without yours it says "New
+  notification". `texts.categoryTitles` replaces all of them, so name the others too:
+  `{ dm: "…", reply: "…", mention: "…", repost: "…", reaction: "…", zap: "…", quote: "New quote", post: "New post" }`.
+- **Clicks.** `click.target` is the quote or the post itself, and for a repost the note it brings. A post of
+  somebody who is not on the list opens the generic page.
+- **Relays that call the push server** (below) never bring a `post`. For `zap` and `quote` they need a new
+  registration like for any other category that is turned on: `confirmSignatures` is asked, and until a relay
+  has it, `state.nip9a` shows the group as `pending` there. For `quote` nothing is asked while mentions are on.
+- After `switchGateway` (low-level) call `updateAuthors` for each account: the list does not move by itself.
+- It is an option of `/manager/core` and `/nip9a`, about 1.5 KB for a site that uses it; `/manager` does not
+  know it.
 
 ### Relays that call the push server (`@nostr-push/sdk/nip9a`)
 
@@ -1290,7 +1383,8 @@ for (const c of eventFetcherContract((relays) => myFetcher(relays.WebSocket))) t
   and keeps lists like a gateway: the newest per kind, own and signed only, in `Settings.lists`
   and `lists(subId)`; `privateMutes: { pubkey, decrypt(payload, sender) }` offers private mutes
   with a key of the test, e.g. nostr-tools' `nip44.decrypt` with a key generated in the test,
-  and `privateMutes(subId)` returns the pubkeys it holds), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
+  and `privateMutes(subId)` returns the pubkeys it holds; with `opt_in_categories` in its metadata it
+  takes the list for `post`, and `authors(subId)` returns it), `fakeSigner({ secretKey, reject, hang, switchTo })` (`prompts`),
   `fakeRelays({ url: events })` (`.fetcher`; `tamperedEvent()`; `nip11` documents),
   `createTestNip9aPush()` (`createTestPush` with `nip9a: true`: `asks` holds what the user was asked,
   `agree = false` says no; a relay with `nip11: { supported_nips: ["9a"] }` checks the address
@@ -1442,6 +1536,12 @@ copy of the curve code. The SDK still recomputes the id and does every other che
   [relays that called](#relays-that-call-the-push-server-nostr-pushsdknip9a) the old gateway go
   along: the signatures are asked for after the losses and before the endpoint is released, each
   relay gets a fresh address after the create, and `result.nip9a` names those that are missing.
+- Categories a gateway gives only to a client that names them (`opt_in_categories`):
+  `optInOffered(metadata)` says which to show a switch for; name those that are on in
+  `preferences.categories`, in every `change` too, since it replaces the whole object.
+  `updateAuthors(client, id, { authors, replies, reposts })` says whose posts ring for a subscription
+  with `post` on, with the bearer token; send it again after every create. `checkTappedPost` is
+  `checkTappedEvent` for such a post: its author has to be on the list you give it.
 
 ### Helpers for code built on the client
 

@@ -29,7 +29,7 @@ import {
   recordedAccounts,
   registrationsAt,
 } from "./record.ts";
-import { harmless, usableCallback, type Wanted, wantedOf } from "./registration.ts";
+import { harmless, hasQuotes, usableCallback, type Wanted, wantedOf } from "./registration.ts";
 import { resendIsDue, type SendCtx, send, signAndSend } from "./send.ts";
 import type {
   ConnectResult,
@@ -112,6 +112,8 @@ export class Nip9aManager {
   #snapshot: Nip9aPushState;
   /** The record of `account`, as read or written last. */
   #cache: { account: string; record: Nip9aRecord } | undefined;
+  /** The subscriptions of `account` with quotes on, by the routing records when these were read last. */
+  #quoting: ReadonlySet<string> = new Set();
   #run: Run | undefined;
   #channel: BroadcastChannelLike | undefined;
   #started = false;
@@ -137,7 +139,13 @@ export class Nip9aManager {
     }
     const a = this.#m.cached()?.accounts[account];
     return a?.sub && a.applied?.id === a.sub
-      ? { account, gw, api: gw.api, sub: a.sub, wanted: wantedOf(a.applied) }
+      ? {
+          account,
+          gw,
+          api: gw.api,
+          sub: a.sub,
+          wanted: wantedOf(a.applied, this.#quoting.has(a.sub)),
+        }
       : undefined;
   }
 
@@ -198,13 +206,15 @@ export class Nip9aManager {
 
   /** The manager's state changed: another account's record is needed, or an hour has passed. */
   #changed(): void {
-    const { status, account } = this.#m.state;
-    if (this.#cache?.account !== account) {
+    const { status, account, busy } = this.#m.state;
+    const other = this.#cache?.account !== account;
+    if (other) {
       // Also for an account without push: what is kept of the last one grows old meanwhile.
       this.#cache = undefined;
-      if (status === "on") {
-        void this.#reload();
-      }
+    }
+    if (status === "on" && (other || busy === null)) {
+      // Also after each operation: it may have found quotes on or off, which the state does not show.
+      void this.#reload();
     }
     this.#emit();
     void this.#tick();
@@ -223,9 +233,15 @@ export class Nip9aManager {
   // ---- the record ----
 
   async #load(account: string): Promise<Nip9aRecord> {
-    const record = await readRecord(this.#m.store(), account);
+    const store = this.#m.store();
+    const records = await store.listRecords();
+    // Last, so that no edit of it comes in between.
+    const record = await readRecord(store, account);
     if (this.#m.account() === account) {
       this.#cache = { account, record };
+      this.#quoting = new Set(
+        records.filter((r) => r.to === account && hasQuotes(r.preferences)).map((r) => r.sub),
+      );
       this.#emit();
     }
     return record;
@@ -484,7 +500,8 @@ export class Nip9aManager {
     return planOf(
       registrationsAt(record, here),
       record.look,
-      here.wanted,
+      // `here` can be from before `record` was read, and quotes come with that.
+      this.#wantedNow(here),
       maxRelays(here.gw.meta),
       this.#seconds(),
     );

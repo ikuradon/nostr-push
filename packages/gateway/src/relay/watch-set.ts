@@ -8,6 +8,9 @@
  * A personal gateway (GUIDE §1.15) has a second kind of place: one connection for one person and one
  * relay, signed in as them. Messages are read there, and posts where the relay does not show them to
  * everybody. It is there as long as the person's settings and their signer are, and not a moment longer.
+ *
+ * Nothing here is opened or kept for the posts of people whom somebody named (`post`, GUIDE §1.16): these
+ * are read on the anonymous connections that are there for something else.
  */
 import type { FilterGroup, NostrEvent } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
@@ -16,7 +19,14 @@ import type { Logger } from "../log.ts";
 import type { Doors } from "./doors.ts";
 import { Patience } from "./patience.ts";
 import type { SignIns } from "./sign-in.ts";
-import { type LeftOut, type Watched, type WatchedRelays, watchedRelays } from "./sources.ts";
+import {
+  type Group,
+  isFilterGroup,
+  type LeftOut,
+  type Watched,
+  type WatchedRelays,
+  watchedRelays,
+} from "./sources.ts";
 import {
   A_MOMENT,
   type GroupState,
@@ -39,13 +49,17 @@ const MAX_REMEMBERED = 5000;
 
 const NO_PLACE = "this server watches enough relays";
 const NEW_NAME = "this server tries only a few new relays an hour, and this one has to wait";
+const NOT_FOR_POSTS: GroupState = {
+  state: "not-covered",
+  message: "new posts are read only where this server is connected for something else",
+};
 
 /** A connection to an outside relay that a registration wants, and what for. */
 interface Wish {
   url: string;
   /** Signed in as them; absent: the anonymous connection that everybody shares. */
   person: string | undefined;
-  groups: readonly FilterGroup[];
+  groups: readonly Group[];
 }
 
 /** A person's connection to a relay is another place than the anonymous one. */
@@ -59,7 +73,9 @@ interface Place {
   person: string | undefined;
   fallback: boolean;
   /** Registrations that want it, and what. */
-  wanted: Map<string, readonly FilterGroup[]>;
+  wanted: Map<string, readonly Group[]>;
+  /** Those that have only posts of others read here, as long as it is open for somebody else. */
+  along: Set<string>;
   patience: Patience;
   /** Those whose new list dropped it, and until when it is read for them at most. */
   leaving: Map<string, number>;
@@ -75,7 +91,7 @@ interface Place {
 export interface RelayState extends Watched {
   url: string;
   attached: boolean;
-  states: Partial<Record<FilterGroup, GroupState>>;
+  states: Partial<Record<Group, GroupState>>;
 }
 
 export interface WatchSetDeps extends Omit<WatcherDeps, "onList" | "owed"> {
@@ -202,6 +218,13 @@ export class WatchSet {
     }
   }
 
+  /** A registration named other people for `post`. */
+  authorsChanged(id: string): void {
+    for (const w of [...this.attached, ...this.outside]) {
+      w.authorsChanged(id);
+    }
+  }
+
   /** Its lease, token or endpoint changed: the relays need not know. */
   refresh(sub: SubscriptionRow): void {
     const known = this.#subs.get(sub.id);
@@ -232,7 +255,8 @@ export class WatchSet {
    * The connections a registration is read on at outside relays. What everybody may read stays on the
    * anonymous one, where the relay's answer also says that everybody may. Signed in as the person are
    * their messages, and posts at relays that asked for it. A fallback relay is the operator's choice and
-   * not the person's: nobody signs in there.
+   * not the person's: nobody signs in there. Posts of others are read without a sign-in, and are no
+   * reason to open a relay.
    */
   #wishes({ pubkey }: SubscriptionRow, { watch }: WatchedRelays): Wish[] {
     const signer = this.#d.signIns.has(pubkey);
@@ -241,11 +265,12 @@ export class WatchSet {
       .flatMap(([url, { groups, sources }]) => {
         const chosen = sources.some((s) => s === "nip65_read" || s === "extra");
         const signedIn = groups.filter(
-          (g) => signer && (g === "dm" || (chosen && this.#askedFor.has(url))),
+          (g) => signer && (g === "dm" || (g === "public" && chosen && this.#askedFor.has(url))),
         );
-        const open = groups.filter((g) => g === "public" || !signer);
+        const open = groups.filter((g) => g === "public" || (g === "dm" && !signer));
+        const posts = groups.filter((g) => open.length > 0 && g === "post");
         return [
-          { url, person: undefined, groups: open },
+          { url, person: undefined, groups: [...open, ...posts] },
           { url, person: pubkey, groups: signedIn },
         ].filter((w) => w.groups.length > 0);
       });
@@ -354,6 +379,7 @@ export class WatchSet {
         fallback: person === undefined && this.#config.fallbackRelays.includes(url),
         patience: this.#patienceWith(wish),
         wanted: new Map(),
+        along: new Set(),
         leaving: new Map(),
         watcher: undefined,
         turn: undefined,
@@ -362,12 +388,16 @@ export class WatchSet {
       this.#places.set(key, p);
       p.idle = undefined;
       p.leaving.delete(sub.id);
+      p.along.delete(sub.id);
       p.wanted.set(sub.id, groups);
-      for (const g of groups) {
+      for (const g of groups.filter(isFilterGroup)) {
         // From now on: a connection takes a moment, and a place may take days.
         this.#store.initCheckpoint(sub.id, url, g, ...this.#from(sub.id, wish, g, now));
       }
       p.watcher?.setSubscription(sub, groups);
+    }
+    for (const p of this.#places.values()) {
+      this.#bringAlong(p, { sub, relays });
     }
     // Wanted again one day, a relay begins anew. This also ends what a stop cut short.
     this.#store.keepCheckpoints(sub.id, [
@@ -376,6 +406,19 @@ export class WatchSet {
       ...[...this.#places.values()].filter((p) => p.leaving.has(sub.id)).map((p) => p.url),
     ]);
     this.#settle();
+  }
+
+  /** Has the posts of others read for a registration at a relay that is there for somebody else. */
+  #bringAlong(p: Place, { sub, relays }: Pick<Known, "sub" | "relays">): void {
+    if (p.person !== undefined || p.wanted.has(sub.id) || p.leaving.has(sub.id)) {
+      return;
+    }
+    if (relays.watch.get(p.url)?.groups.includes("post")) {
+      p.along.add(sub.id);
+      p.watcher?.setSubscription(sub, ["post"]);
+    } else if (p.along.has(sub.id)) {
+      this.#leave(p, sub.id);
+    }
   }
 
   /**
@@ -402,18 +445,19 @@ export class WatchSet {
    */
   #dropSides(id: string, { watch }: WatchedRelays, wishes: readonly Wish[]): void {
     for (const [url, { groups }] of watch) {
-      for (const g of this.#config.attachedRelays.includes(url) ? [] : groups) {
+      const read = this.#config.attachedRelays.includes(url) ? [] : groups;
+      for (const g of read.filter(isFilterGroup)) {
         const here = wishes.filter((w) => w.url === url && w.groups.includes(g));
-        const read = (conn: ConnRole) => this.#store.getCheckpoint(id, url, g, conn);
+        const readTo = (conn: ConnRole) => this.#store.getCheckpoint(id, url, g, conn);
         if (!here.some((w) => w.person !== undefined)) {
-          const from = g === "dm" ? this.#withoutSignIn(read) : undefined;
+          const from = g === "dm" ? this.#withoutSignIn(readTo) : undefined;
           if (from !== undefined) {
             this.#store.advanceCheckpoint(id, url, g, "anon", from);
           }
           this.#store.dropCheckpoints(id, url, g, "priv");
         }
         if (!here.some((w) => w.person === undefined)) {
-          const openly = read("anon");
+          const openly = readTo("anon");
           if (openly !== undefined) {
             // The checkpoint of a quiet relay is minutes old, though nothing was missed since.
             const until = this.#places.get(url)?.watcher?.covers(id, g) ? this.#d.now() : openly;
@@ -481,6 +525,7 @@ export class WatchSet {
 
   #leave(p: Place, id: string): void {
     p.wanted.delete(id);
+    p.along.delete(id);
     p.leaving.delete(id);
     p.watcher?.removeSubscription(id);
   }
@@ -612,6 +657,9 @@ export class WatchSet {
         w.setSubscription(known.sub, groups);
       }
     }
+    for (const known of this.#subs.values()) {
+      this.#bringAlong(p, known);
+    }
     w.start();
   }
 
@@ -632,6 +680,9 @@ export class WatchSet {
       this.#patience.delete(p.key);
       this.#known.add(p.url);
     }
+    if (p.person === undefined) {
+      this.#store.forgetPosts(p.url);
+    }
     void p.watcher?.stop();
   }
 
@@ -640,13 +691,15 @@ export class WatchSet {
     const known = this.#subs.get(sub.id);
     const { watch, leftOut } =
       known?.relays ?? watchedRelays(sub, this.#lists(sub.id), this.#config);
-    const state = (groups: readonly FilterGroup[], s: GroupState): RelayState["states"] =>
+    const state = (groups: readonly Group[], s: GroupState): RelayState["states"] =>
       Object.fromEntries(groups.map((g) => [g, s]));
     const out = [...watch].map(([url, w]): RelayState => {
       const attached = this.#config.attachedRelays.includes(url);
       const states = state(w.groups, { state: "disconnected", message: null });
       if (known && attached) {
         Object.assign(states, this.attached.find((o) => o.url === url)?.groupStates(sub));
+      } else if (known && w.groups.includes("post")) {
+        states.post = this.#places.get(url)?.watcher?.groupStates(sub).post ?? NOT_FOR_POSTS;
       }
       // The anonymous connection comes first: where the person is signed in as well, that one counts.
       for (const wish of known?.wishes.filter((o) => o.url === url) ?? []) {

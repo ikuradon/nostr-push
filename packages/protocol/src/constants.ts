@@ -24,8 +24,22 @@ export const KIND = {
   nip9aSubscription: 30390,
 } as const;
 
+/**
+ * The request to pay for a zap (NIP-57). It is never published: it stands in the receipt. Not in `KIND`,
+ * which every client carries whole.
+ */
+export const ZAP_REQUEST = 9734;
+
 export const CATEGORIES = ["dm", "reply", "mention", "repost", "reaction", "zap"] as const;
-export type Category = (typeof CATEGORIES)[number];
+/** `quote` and `post` stand apart from the list: a gateway tells them only to whom asks for them by name. */
+export type Category = (typeof CATEGORIES)[number] | "quote" | "post";
+
+/**
+ * Categories a gateway offers in `opt_in_categories` alone, so that only who names one gets it. In
+ * `categories` it would turn itself on for every create that names none, and for clients in use.
+ */
+export const OPT_IN_CATEGORIES = ["zap", "quote", "post"] as const;
+export type OptInCategory = (typeof OPT_IN_CATEGORIES)[number];
 
 /** Payload-only category value (exempt from the advertised vocabulary). */
 export const TEST_CATEGORY = "test";
@@ -58,11 +72,15 @@ export type SourceName = (typeof SOURCES)[number];
 export const FILTER_GROUPS = ["public", "dm"] as const;
 export type FilterGroup = (typeof FILTER_GROUPS)[number];
 
-/** Kinds per category (NIP-WP "Preferences"). */
-export const CATEGORY_KINDS: Record<Category, readonly number[]> = {
+/**
+ * Kinds per category (NIP-WP "Preferences"). None for `post`: these are what a question about the user
+ * asks for (`#p`), a `kind:30390` too, and a `post` does not name them (`posts.ts`).
+ */
+export const CATEGORY_KINDS: Record<Exclude<Category, "post">, readonly number[]> = {
   dm: [KIND.sealedGiftWrap, KIND.dm],
   reply: [KIND.note, KIND.comment],
   mention: [KIND.note, KIND.comment, KIND.longForm],
+  quote: [KIND.note, KIND.comment, KIND.longForm],
   repost: [KIND.repost, KIND.genericRepost],
   reaction: [KIND.reaction],
   zap: [KIND.zapReceipt],
@@ -75,6 +93,7 @@ export const PUBLIC_KINDS: readonly number[] = [
   KIND.repost,
   KIND.genericRepost,
   KIND.reaction,
+  KIND.zapReceipt,
   KIND.longForm,
 ];
 

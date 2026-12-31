@@ -2,8 +2,10 @@ import {
   diagnosticsSchema,
   entrySchema,
   finalizeEvent,
+  generateSecretKey,
   hexToBytes,
   metadataSchema,
+  OPT_IN_CATEGORIES,
   settingsSchema,
   signBridgeProof,
   validate,
@@ -224,6 +226,22 @@ describe("registration", () => {
     for (const [body, status, code] of cases) {
       const r = await h.nip98(alice, "POST", "/subscriptions", body);
       expect([r.status, r.body?.error]).toEqual([status, code]);
+    }
+  });
+
+  it("a category it does not judge is not offered, and nobody can turn it on", async () => {
+    allowPushOrigin();
+    const res = await fetch(`http://127.0.0.1:${h.gateway.port}/.well-known/nostr-push.json`);
+    const { preferences } = (await res.json()) as { preferences: Record<string, string[]> };
+    const offered = [...(preferences.categories ?? []), ...(preferences.opt_in_categories ?? [])];
+    const sk = generateSecretKey();
+    const sub = await h.subscribe(sk, await h.push.device("api-opt-in"));
+    for (const c of OPT_IN_CATEGORIES.filter((name) => name !== "quote")) {
+      expect(offered).not.toContain(c);
+      expect(sub.preferences.categories).not.toContain(c);
+      const change = { generation: 2, preferences: { categories: ["reply", c] } };
+      const r = await h.nip98(sk, "PATCH", `/subscriptions/${sub.id}`, change);
+      expect([r.status, r.body?.error]).toEqual([400, "preference"]);
     }
   });
 

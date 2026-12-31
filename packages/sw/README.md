@@ -65,6 +65,9 @@ Options: `store`, `fetch`, `texts`, `icon`, `badge`, `clickUrl`, `renewIntervalS
 `texts` are plain strings, so they can be loaded from JSON. `wakeBody` is used for a wake push
 with no count or a count of 1, `wakeBodyCount` (`{count}` is replaced) above 1; overriding
 `wakeBody` alone uses it for every count. A function `wakeBody(count)` still works.
+`categoryTitles` replaces the titles of all categories at once. A category without one shows
+`genericTitle` and `genericBody`: that is so for `quote` and `post` until you name them (they come only
+to a site that [asks for them](../sdk/README.md#zaps-quotes-and-posts-of-chosen-people)).
 
 ```js
 // push-texts.ja.json: {"wakeTitle": "新しい通知", "wakeBody": "アプリを開いてください", "wakeBodyCount": "新着 {count} 件"}

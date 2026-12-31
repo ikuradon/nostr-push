@@ -1,0 +1,108 @@
+== a create that names no category
+> GET https://push.example.com/.well-known/nostr-push.json no -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"version":"1","name":"Nostr Push Gateway","api":"https://push.example.com/v1","pubkey":"fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556","vapid_public_key":"<vapid key>","retiring_vapid_keys":[],"watches_external":false,"accepts_nip9a":false,"attached_relays":["<relay>"],"fallback_relays":[],"push_origins":[{"origin":"<push service>"}],"access":"open","payment_url":null,"limits":{"max_subscriptions_per_pubkey":10,"max_expiry_seconds":2592000,"max_extra_relays":0,"max_payload_bytes":2400,"max_mute_entries":2000,"max_suppress_ids":50,"max_body_bytes":524288},"preferences":{"categories":["dm","reply","mention","repost","reaction"],"from":["all","follows"],"mutes":["pubkeys","words","threads","hashtags"],"private_mutes":false},"features":[]}
+> POST https://push.example.com/v1/subscriptions Nostr application/json
+{"endpoint":"<endpoint of tablet>","keys":{"p256dh":"<p256dh>","auth":"<auth>"},"vapid_public_key":"<vapid key>","create_id":"<random>"}
+< 201 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub of tablet>","label":null,"status":"active","generation":1,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","reaction"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[],"token":"<random>"}
+> POST https://push.example.com/v1/subscriptions/<sub of tablet>/renew Bearer application/json
+{}
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"expires_at":<time>}
+> DELETE https://push.example.com/v1/subscriptions/<sub of tablet> Bearer -
+
+< 204 access-control-allow-origin: *, access-control-expose-headers: Retry-After
+
+== the managed API: on
+> GET https://push.example.com/.well-known/nostr-push.json no -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"version":"1","name":"Nostr Push Gateway","api":"https://push.example.com/v1","pubkey":"fff97bd5755eeea420453a14355235d382f6472f8568a18b2f057a1460297556","vapid_public_key":"<vapid key>","retiring_vapid_keys":[],"watches_external":false,"accepts_nip9a":false,"attached_relays":["<relay>"],"fallback_relays":[],"push_origins":[{"origin":"<push service>"}],"access":"open","payment_url":null,"limits":{"max_subscriptions_per_pubkey":10,"max_expiry_seconds":2592000,"max_extra_relays":0,"max_payload_bytes":2400,"max_mute_entries":2000,"max_suppress_ids":50,"max_body_bytes":524288},"preferences":{"categories":["dm","reply","mention","repost","reaction"],"from":["all","follows"],"mutes":["pubkeys","words","threads","hashtags"],"private_mutes":false},"features":[]}
+state.gateway {"origin":"https://push.example.com","name":"Nostr Push Gateway","version":"1","access":"open","categories":["reply","mention","repost","reaction"],"dmOffered":true,"fromValues":["all","follows"],"privateMutes":false,"features":[],"attachedRelays":[]}
+> POST https://push.example.com/v1/subscriptions Nostr application/json
+{"endpoint":"<endpoint of phone>","keys":{"p256dh":"<p256dh>","auth":"<auth>"},"vapid_public_key":"<vapid key>","create_id":"<random>","preferences":{"categories":["reply","mention","repost","reaction","dm"]}}
+< 201 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":1,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","reaction","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[],"token":"<random>"}
+== its lists
+> GET <relay, asked for its document> no -
+
+< 200 access-control-allow-origin: *, content-type: application/nostr+json
+{"name":"test relay"}
+> POST https://push.example.com/v1/subscriptions/<sub>/lists Bearer application/json
+{"lists":[{"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","pubkey":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","created_at":1764719000,"kind":10000,"tags":[["p","e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"]],"content":"","sig":"<random>"}]}
+< 204 access-control-allow-origin: *, access-control-expose-headers: Retry-After
+
+== changes
+> GET https://push.example.com/v1/subscriptions/<sub> Nostr -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":1,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","reaction","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> PATCH https://push.example.com/v1/subscriptions/<sub> Nostr application/json
+{"preferences":{"categories":["reply","mention","repost","dm"],"from":"all","mutes":{},"public_mute_list":true},"generation":2}
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":2,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> GET https://push.example.com/v1/subscriptions/<sub> Nostr -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":2,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> PATCH https://push.example.com/v1/subscriptions/<sub> Nostr application/json
+{"preferences":{"categories":["reply","mention","repost","dm"],"from":{"repost":"follows"},"mutes":{},"public_mute_list":true},"generation":3}
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":3,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","dm"],"from":{"repost":"follows"},"mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> GET https://push.example.com/v1/subscriptions/<sub> Nostr -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":3,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","dm"],"from":{"repost":"follows"},"mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> PATCH https://push.example.com/v1/subscriptions/<sub> Nostr application/json
+{"preferences":{"categories":["reply","mention","repost","dm"],"from":"all","mutes":{},"public_mute_list":true},"generation":4}
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":4,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> GET https://push.example.com/v1/subscriptions/<sub> Nostr -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":4,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> PATCH https://push.example.com/v1/subscriptions/<sub> Nostr application/json
+{"preferences":{"categories":["reply","mention","repost","reaction","dm"],"from":"all","mutes":{},"public_mute_list":true},"generation":5}
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":5,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","reaction","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+== renewed and read after an update
+> POST https://push.example.com/v1/subscriptions/<sub>/renew Bearer application/json
+{}
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"expires_at":<time>}
+> GET https://push.example.com/v1/subscriptions/<sub> Nostr -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"id":"<sub>","label":null,"status":"active","generation":5,"create_id":"<random>","expires_at":<time>,"vapid_public_key":"<vapid key>","endpoint_origin":"<push service>","preferences":{"categories":["reply","mention","repost","reaction","dm"],"from":"all","mutes":{},"public_mute_list":true},"relays":{"attached":true,"nip65_read":false,"dm_relays":false,"extra":[],"fallback":false,"nip9a":[]},"callbacks":{},"unsupported":[],"has_private_mutes":false,"lists":[{"kind":10000,"id":"a24b38807c2bd5ff12b2e1de5b57d6392261c98193f0925518758505cbe77902","created_at":1764719000}]}
+> GET https://push.example.com/v1/subscriptions Nostr -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"subscriptions":[{"id":"<sub>","label":null,"endpoint_origin":"<push service>","status":"active","generation":5,"expires_at":<time>,"created_at":<time>,"last_delivery_at":null}]}
+> GET https://push.example.com/v1/subscriptions/<sub>/relays Bearer -
+
+< 200 access-control-allow-origin: *, access-control-expose-headers: Retry-After, content-type: application/json, transfer-encoding: chunked
+{"readiness":{"public":"ok","dm":"ok"},"missing_lists":[],"gap":null,"relays":[{"url":"<relay>","sources":["attached"],"state":{"public":"caught-up","dm":"quiet"},"message":null}]}
+> POST https://push.example.com/v1/subscriptions/<sub>/test Bearer -
+
+< 202 access-control-allow-origin: *, access-control-expose-headers: Retry-After, transfer-encoding: chunked
+
+== off
+> DELETE https://push.example.com/v1/subscriptions/<sub> Bearer -
+
+< 204 access-control-allow-origin: *, access-control-expose-headers: Retry-After
+
+== what the phone was woken with
+ttl 3600, urgency low, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<generic repost>","relay":"<relay>","kind":16,"category":"repost","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"}
+ttl 3600, urgency low, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<reaction>","relay":"<relay>","kind":7,"category":"reaction","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"}
+ttl 3600, urgency low, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<repost>","relay":"<relay>","kind":6,"category":"repost","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 358 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<message>","relay":"<relay>","kind":1059,"category":"dm"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<article>","relay":"<relay>","kind":30023,"category":"mention","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"long"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<comment>","relay":"<relay>","kind":1111,"category":"reply","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"a comment"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<mention>","relay":"<relay>","kind":1,"category":"mention","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"hello nostr:npub1example"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<quote>","relay":"<relay>","kind":1,"category":"mention","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"look nostr:note1example"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<reply>","relay":"<relay>","kind":1,"category":"reply","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"an answer in two lines"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 614 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<the last one>","relay":"<relay>","kind":1,"category":"mention","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"the last one"}
+ttl 86400, urgency high, topic undefined, aes128gcm, application/octet-stream, 870 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","id":"<long>","relay":"<relay>","kind":1,"category":"mention","created_at":<time>,"from":"5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc","preview":"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word"}
+ttl 86400, urgency normal, topic undefined, aes128gcm, application/octet-stream, 358 bytes {"v":1,"to":"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9","sub":"<sub>","category":"test"}

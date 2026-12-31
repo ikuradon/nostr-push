@@ -9,7 +9,6 @@ import {
   type Diagnostics,
   type DiagnosticsRelay,
   expiringPayload,
-  type FilterGroup,
   type GatewayMetadata,
   KIND,
   MUTE_TYPES,
@@ -43,6 +42,7 @@ import { keysFileOf } from "./instance-keys.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
+import { categoriesOf, optInCategories } from "./opt-in.ts";
 import { ownerSigner } from "./owner-key.ts";
 import { Pairings } from "./pairing.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
@@ -52,12 +52,19 @@ import { isBlocked } from "./relay/blocked.ts";
 import { Doors } from "./relay/doors.ts";
 import { neededLists } from "./relay/lists.ts";
 import { SignIns } from "./relay/sign-in.ts";
-import { enabledGroups, readsOutside } from "./relay/sources.ts";
+import { enabledGroups, type Group, readsOutside } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
 import type { RelayWatcher } from "./relay/watcher.ts";
 import { Setup } from "./setup.ts";
 import type { AuthSigner } from "./signer.ts";
 import { Verifier } from "./verified.ts";
+import {
+  httpZapKeyFetcher,
+  isForAnother,
+  type ZapKeyFetcher,
+  ZapKeys,
+  zapDocumentOf,
+} from "./zap-keys.ts";
 
 /** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
 export const PRIVATE_MUTES_KEY = "private_mutes_pubkey";
@@ -79,6 +86,7 @@ export interface GatewayOptions {
   policy?: ReadPolicy;
   transport?: PushTransport;
   bridgeKeys?: KeyFetcher;
+  zapKeys?: ZapKeyFetcher;
   now?: () => number;
   /** Signs in as the person of a personal gateway (`config.owner`). */
   signer?: AuthSigner;
@@ -117,6 +125,8 @@ export class Gateway {
   readonly inbox: Inbox;
   /** Asks those relays for single events. */
   readonly asker: Asker;
+  /** Who signs the receipts of the users' zaps. */
+  readonly zapKeys: ZapKeys;
   /** Every relay that is read. */
   readonly relays: WatchSet;
   /**
@@ -167,6 +177,11 @@ export class Gateway {
       now: this.now,
       onGone: (sub) => this.relays.remove(sub.id),
     });
+    this.zapKeys = new ZapKeys({
+      fetch: opts.zapKeys ?? httpZapKeyFetcher({ allowInsecure: config.allowInsecureEndpoints }),
+      now: this.now,
+      onAnswer: (result) => this.metrics.inc("nostr_push_zap_documents_total", { result }),
+    });
     const attached = (relay: string) => this.watchers.find((w) => w.url === relay);
     this.intake = new Intake({
       store: this.store,
@@ -177,6 +192,15 @@ export class Gateway {
         return watcher
           ? ((await watcher.anonymousLookup(id)) ?? null) !== null
           : this.asker.isPublic(relay, id);
+      },
+      signsZaps: async ({ id, pubkey }, signer, lnurl) => {
+        const url = this.#zapDocument(id);
+        if (url === undefined) {
+          return undefined;
+        }
+        return isForAnother(this.store.getList(id, KIND.metadata), lnurl)
+          ? false
+          : this.zapKeys.signs(url, signer, pubkey);
       },
       metrics: this.metrics,
       logger: this.logger,
@@ -258,6 +282,7 @@ export class Gateway {
       onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.relays.refresh(sub),
       onLists: (id) => this.relays.listChanged(id),
+      onAuthors: (id) => this.relays.authorsChanged(id),
       onTest: (sub) => this.signIns.userIsThere(sub.pubkey),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
       diagnostics: (sub) => this.diagnostics(sub),
@@ -291,6 +316,14 @@ export class Gateway {
       "HTTP requests by registered route, method and status (429: rate limited or a limit)",
     );
     this.metrics.describe(
+      "nostr_push_events_evaluated_total",
+      "Events judged for one subscription each, by what came of it",
+    );
+    this.metrics.describe(
+      "nostr_push_zap_documents_total",
+      "Questions for the document of a user's lightning address, by whether it came",
+    );
+    this.metrics.describe(
       "nostr_push_private_mutes_unreadable_total",
       "Stored private mutes found not to decrypt, once per payload (applied as none)",
     );
@@ -310,6 +343,22 @@ export class Gateway {
       "nostr_push_lists_read_total",
       "Newer follow and mute lists of registered users read on the relay, one for each subscription",
     );
+  }
+
+  /** Where the document of a registration's user lies that says who signs their zaps. */
+  #zapDocument(id: string): string | undefined {
+    const policy = { allowInsecure: this.config.allowInsecureEndpoints };
+    return zapDocumentOf(this.store.getList(id, KIND.metadata), policy);
+  }
+
+  /** So that a zap finds its document read, and no server sees from a question when somebody is paid. */
+  #readZapKeysAhead(subs: SubscriptionRow[]): void {
+    const wanting = subs.filter(
+      (sub) =>
+        sub.status === "active" && categoriesOf(sub.preferences, this.config).includes("zap"),
+    );
+    const urls = wanting.map((sub) => this.#zapDocument(sub.id));
+    this.zapKeys.readAhead(new Set(urls.filter((url) => url !== undefined)));
   }
 
   /** A subscription that is no longer stored: off the relays, out of the private-mute cache. */
@@ -388,12 +437,17 @@ export class Gateway {
     this.pairings.resume();
     this.#sweepAfterKeyChange();
     this.#leaveRefusedHosts();
+    if (!optInCategories(this.config).includes("post")) {
+      this.store.forgetPosts();
+    }
+    const active = this.store.listSubscriptions("active");
     // Together, or each registration would wait for the disk.
     this.store.tx(() => {
-      for (const sub of this.store.listSubscriptions("active")) {
+      for (const sub of active) {
         this.relays.set(sub);
       }
     });
+    this.#readZapKeysAhead(active);
     this.#checkOutage();
     this.inbox.sweep();
     this.relays.start();
@@ -478,7 +532,8 @@ export class Gateway {
 
   metadata(): GatewayMetadata {
     const c = this.config;
-    const { max_nip9a_relays, max_read_relays, ...limits } = c.limits;
+    const { max_nip9a_relays, max_read_relays, max_authors, ...limits } = c.limits;
+    const optIn = optInCategories(c);
     return {
       version: WIRE_VERSION,
       name: c.name,
@@ -497,6 +552,7 @@ export class Gateway {
         ...limits,
         ...(c.acceptNip9a ? { max_nip9a_relays } : {}),
         ...(c.watchExternal ? { max_read_relays } : {}),
+        ...(optIn.includes("post") ? { max_authors } : {}),
       },
       preferences: {
         // `dm` only while something can bring one: a category the gateway would never deliver is
@@ -508,6 +564,7 @@ export class Gateway {
           "repost",
           "reaction",
         ],
+        ...(optIn.length > 0 ? { opt_in_categories: optIn } : {}),
         from: ["all", "follows"],
         mutes: [...MUTE_TYPES],
         private_mutes: c.privateMutes,
@@ -575,6 +632,7 @@ export class Gateway {
         this.enqueueControl(sub, expiringPayload(sub.pubkey, sub.id, sub.expires_at));
       }
     }
+    this.#readZapKeysAhead(subs);
     this.pairings.noticeEnd();
     this.store.pruneSetupAccess(now);
     this.store.pruneSeen(now - timing.seenRetentionSeconds);
@@ -585,11 +643,11 @@ export class Gateway {
   }
 
   diagnostics(sub: SubscriptionRow): Diagnostics {
-    const enabled = enabledGroups(sub);
+    const enabled = enabledGroups(sub, this.config);
     const relays = this.relays.states(sub).map(({ url, attached, sources, states }) => {
       const state: DiagnosticsRelay["state"] = {};
       let message: string | null = null;
-      for (const g of ["public", "dm"] as const) {
+      for (const g of ["public", "dm", "post"] as const) {
         // Stored from before DM notifications were turned off: kept as the user set it, but
         // nothing watches it, so no relay covers it and readiness is `none`.
         const off = g === "dm" && attached && !this.config.dm;
@@ -614,25 +672,30 @@ export class Gateway {
         relays.push({ url: c.relay, sources: ["nip9a"], state: { callback }, message });
       }
     }
+    // A relay calls for what names the user, and for nobody else's posts.
+    const calledFor = (g: Group) => g !== "post";
     // Which groups a relay's registration names only the client knows (NIP-WP "Acceptance").
-    const covers = ({ state }: DiagnosticsRelay, g: FilterGroup): boolean =>
+    const covers = ({ state }: DiagnosticsRelay, g: Group): boolean =>
       state[g] === "caught-up" ||
       (g === "dm" && state.dm === "quiet") ||
-      (state.callback === "callback-verified" && (g !== "dm" || this.config.dm));
+      (calledFor(g) && state.callback === "callback-verified" && (g !== "dm" || this.config.dm));
     const gap = this.store.getGap(sub.id);
     const held = this.store.listRefs(sub.id).map((l) => l.kind);
-    const missing = neededLists(sub).filter((kind) => !held.includes(kind));
+    const missing = neededLists(sub, this.config).filter((kind) => !held.includes(kind));
     const outside = readsOutside(sub, this.config);
     // The attached relays and those that call need no lists for readiness.
-    const needs: Record<FilterGroup, number[]> = {
-      public: outside ? [KIND.contacts, KIND.relayList] : [],
+    const needs: Record<Group, number[]> = {
+      public: outside ? [KIND.contacts, KIND.relayList, KIND.metadata] : [],
       dm: outside ? [KIND.dmRelayList] : [],
+      post: outside ? [KIND.relayList] : [],
     };
-    const readiness = (g: FilterGroup): Readiness => {
+    const readiness = (g: Group): Readiness => {
       if (!enabled.includes(g)) {
         return "off";
       }
-      const ofGroup = relays.filter(({ state }) => state[g] ?? state.callback);
+      const ofGroup = relays.filter(
+        ({ state }) => state[g] ?? (calledFor(g) ? state.callback : undefined),
+      );
       const covered = sub.status === "active" ? ofGroup.filter((r) => covers(r, g)).length : 0;
       if (covered === 0) {
         return "none";
@@ -641,7 +704,11 @@ export class Gateway {
       return covered === ofGroup.length && known && gap === null ? "ok" : "degraded";
     };
     return {
-      readiness: { public: readiness("public"), dm: readiness("dm") },
+      readiness: {
+        public: readiness("public"),
+        dm: readiness("dm"),
+        ...(enabled.includes("post") ? { post: readiness("post") } : {}),
+      },
       missing_lists: missing,
       gap,
       relays,
@@ -768,6 +835,24 @@ export class Gateway {
       });
     }
     const active = new Set(this.store.listSubscriptions("active").map((s) => s.id));
+    if (optInCategories(this.config).includes("post")) {
+      gauges.push({
+        name: "nostr_push_post_authors",
+        value: this.store.countAuthors(),
+        help: "Names on the lists of people whose new posts ring, over all registrations (cap: MAX_AUTHORS_TOTAL)",
+      });
+      if (this.config.metricsToken !== null) {
+        // Not for everybody: a name that others have as well does not add to it.
+        gauges.push({
+          name: "nostr_push_post_authors_waiting",
+          value: [...this.watchers, ...this.relays.outside].reduce(
+            (n, w) => n + w.planning().waitingAuthors,
+            0,
+          ),
+          help: "People on them whom relays have no room to be asked for, each once, added up over the relays",
+        });
+      }
+    }
     // One cursor per REQ: where it would resume now. The privileged REQ on a relay that has
     // challenged resumes from its verified checkpoint, or else from its first baseline's
     // boundary (unverified coverage does not count there); on a relay that has not, from
@@ -780,6 +865,8 @@ export class Gateway {
       if (
         !active.has(c.sub_id) ||
         (c.grp === "dm" && !this.config.dm) ||
+        // Where a relay has no room for them these wait, and nothing for a user is late.
+        c.grp === "post" ||
         // An outside relay may stay away for good, and one that is not read any more stands still.
         !this.config.attachedRelays.includes(c.relay)
       ) {

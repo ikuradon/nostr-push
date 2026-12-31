@@ -5,16 +5,18 @@
  * state.
  */
 import { facade, Manager } from "../manager/core.ts";
-import { withSources } from "../manager/sources.ts";
+import { withCoreOptions } from "../manager/sources.ts";
 import type { NostrPush, NostrPushCoreOptions } from "../manager/types.ts";
 import type { Outcome } from "../outcome.ts";
 import { Nip9aManager } from "./managed.ts";
 import type { Nip9aPush, Nip9aPushOptions } from "./types.ts";
 
 export { DM_CONSENT_STATEMENTS, type DmConsent } from "../manager/consent.ts";
+export { optInCategories } from "../manager/opt-in.ts";
 export { PRIVATE_MUTES_STATEMENTS } from "../manager/private-mutes.ts";
 export { isPublicCategory, PUBLIC_CATEGORIES } from "../manager/state.ts";
 export type * from "../manager/types.ts";
+export { type AuthorsBody, type OptInCategory, updateAuthors } from "../opt-in.ts";
 export type { FailOutcome, FailReason, Outcome, OutcomeAction } from "../outcome.ts";
 export { classifyError, safeSummary } from "../outcome.ts";
 export type { Verifier } from "../verifier.ts";
@@ -77,6 +79,6 @@ export function createNostrPush(opts: NostrPushCoreOptions & { nip9a?: false }):
 export function createNostrPush(
   opts: Nip9aPushOptions | (NostrPushCoreOptions & { nip9a?: false }),
 ): NostrPush {
-  const m = withSources(new Manager(opts), opts.relaySources);
+  const m = withCoreOptions(new Manager(opts), opts);
   return opts.nip9a === true ? withNip9a(m, opts) : facade(m);
 }

@@ -21,6 +21,8 @@ const config = {
   blockedRelays: blockedRelays([]),
   allowInsecureEndpoints: false,
   limits: { ...DEFAULT_LIMITS, max_read_relays: 2 },
+  zaps: false,
+  posts: false,
 };
 const listed = (kind: number, tags: string[][]): NostrEvent =>
   note(TEST_SECRET_KEYS.alice, tags, "", 1000, kind);

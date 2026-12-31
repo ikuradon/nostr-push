@@ -28,6 +28,7 @@ import {
 } from "../outcome.ts";
 import { confirmAttachedRelays, type EventFetcher, nip11Fetch } from "../relays.ts";
 import { windowNostrSigner } from "../signer.ts";
+import { checkTappedEventWith, tapTarget } from "../tap.ts";
 import type { Verifier } from "../verifier.ts";
 import { builtinFetcher, type WebSocketLike } from "../ws-fetcher.ts";
 import { type DmConsent, makeConsent } from "./consent.ts";
@@ -341,6 +342,8 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     return this.#gw;
   }
 
+  describe = loadedGateway;
+
   /** Fetches `origin`'s metadata without selecting it. */
   async #fetchGateway(origin: string): Promise<LoadedGateway | FailOutcome> {
     const loader = new NostrPushClient({
@@ -352,7 +355,7 @@ export class Manager implements NostrPush, Ctx, TapCtx {
     let meta: GatewayMetadata | undefined;
     try {
       meta = await loader.metadata(true);
-      return loadedGateway(loader.origin, meta);
+      return this.describe(loader.origin, meta);
     } catch (e) {
       const o = classifyError(e);
       // No metadata there (404), or metadata that cannot be read: not a nostr-push gateway
@@ -1076,6 +1079,11 @@ export class Manager implements NostrPush, Ctx, TapCtx {
   }
 
   // ---- taps ----
+
+  // Fields, as `describe`: `withOptIn` puts its own in their place.
+  tapTakes: TapCtx["tapTakes"] = isPublicCategory;
+  tapCheck = checkTappedEventWith;
+  tapTarget: TapCtx["tapTarget"] = tapTarget;
 
   get signal(): AbortSignal {
     return this.#life.signal;

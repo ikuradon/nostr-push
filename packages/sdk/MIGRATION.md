@@ -147,6 +147,11 @@ widened union needs the new value):
   the outcome details `notOptedIn`, `tooLarge` and `noNip44`. In the low-level API,
   `SwitchAccount.privateMutes` and the `Loss` type `"privateMutes"`.
 
+- `optIn: optInCategories(...)` of `/manager/core` and `/nip9a` (`zap`, `quote`, `post`; see the README's
+  "Zaps, quotes and posts of chosen people"), with `updateAuthors` and `GatewayInfo.optIn`. Without the
+  option nothing is sent or shown that was not before. In the low-level API: `optInOffered`,
+  `updateAuthors`, `checkTappedPost`, and `NostrPushClient.request`, which `updateAuthors` uses.
+
 Managed API behaviour an app can observe after upgrading from the preview:
 
 - Operations that may sign (`setCategories`, `setDm`, `refresh`, `repair`, `withClient`) first

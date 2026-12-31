@@ -5,24 +5,29 @@
  */
 import { type GatewayMetadata, type RelaysInput, unsupportedSources } from "@nostr-push/protocol";
 import type { Manager } from "./core.ts";
-import type { RelaySources } from "./types.ts";
+import type { NostrPushCoreOptions, RelaySources } from "./types.ts";
 
-type Wanted = Pick<RelaysInput, "nip65_read" | "fallback">;
+type Wanted = Pick<RelaysInput, "nip65_read" | "fallback" | "dm_relays">;
 
 /** What the site asks for and `meta` offers. Turning a source off needs no offer. */
 const wantedAt = (sources: RelaySources, meta: GatewayMetadata): Wanted => {
   const asked: Wanted = {
     ...(sources.nip65Read !== undefined ? { nip65_read: sources.nip65Read } : {}),
     ...(sources.fallback !== undefined ? { fallback: sources.fallback } : {}),
+    ...(sources.dmRelays !== undefined ? { dm_relays: sources.dmRelays } : {}),
   };
   for (const s of unsupportedSources(asked, meta)) {
     delete asked[s as keyof Wanted];
+  }
+  // `watches_external` says nothing of messages: most gateways that have it read posts only.
+  if (asked.dm_relays && !meta.preferences.categories.includes("dm")) {
+    delete asked.dm_relays;
   }
   return asked;
 };
 
 /** Makes the creates and changes of `m` carry the sources the site asks for. */
-export const withSources = (m: Manager, sources: RelaySources | undefined): Manager => {
+const withSources = (m: Manager, sources: RelaySources | undefined): Manager => {
   if (!sources) {
     return m;
   }
@@ -52,4 +57,14 @@ export const withSources = (m: Manager, sources: RelaySources | undefined): Mana
     return client;
   };
   return m;
+};
+
+/** `m` with what `NostrPushCoreOptions` has beyond the options of `@nostr-push/sdk/manager`. */
+export const withCoreOptions = (
+  m: Manager,
+  { relaySources, optIn, log }: Pick<NostrPushCoreOptions, "relaySources" | "optIn" | "log">,
+): Manager => {
+  const full = withSources(m, relaySources);
+  optIn?.attach(full, log);
+  return full;
 };

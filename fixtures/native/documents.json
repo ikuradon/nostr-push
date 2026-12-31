@@ -57,6 +57,9 @@
           "repost",
           "reaction"
         ],
+        "opt_in_categories": [
+          "quote"
+        ],
         "from": [
           "all",
           "follows"

@@ -13,6 +13,7 @@ import {
   previewLine,
   SHORT_REFERENCES,
   tagValues,
+  ZAP_REQUEST,
 } from "@nostr-push/protocol";
 
 /** Longer words of a list are passed over; a registration's own are refused. */
@@ -70,7 +71,13 @@ export const oncePerEvent = <T>(make: (e: NostrEvent) => T): ((e: NostrEvent) =>
 };
 
 /** The kinds whose content is words of the sender: that of a repost is another post's JSON. */
-const SPOKEN: readonly number[] = [KIND.note, KIND.comment, KIND.longForm, KIND.reaction];
+const SPOKEN: readonly number[] = [
+  KIND.note,
+  KIND.comment,
+  KIND.longForm,
+  KIND.reaction,
+  ZAP_REQUEST,
+];
 
 /**
  * The text of a post from each of its places on, as far as a word can reach, in order. Then a
@@ -103,8 +110,8 @@ const hasWord = (sorted: string[], word: string): boolean => {
 const hashtagsOf = oncePerEvent((e) => new Set(foldWords(tagValues(e, "t")).folded));
 
 /**
- * The conversations an event belongs to: itself, the root and the post it answers; for a repost
- * or a reaction the posts it names. A post it only mentions is not one of them.
+ * The conversations an event belongs to: itself, the root and the post it answers; for a repost,
+ * a reaction or a zap the posts it names. A post it only mentions is not one of them.
  */
 const conversations = oncePerEvent((e): string[] => {
   const named = e.tags.filter((t) => t[0] === "e" && t[1]);
@@ -120,6 +127,7 @@ const conversations = oncePerEvent((e): string[] => {
     case KIND.repost:
     case KIND.genericRepost:
     case KIND.reaction:
+    case ZAP_REQUEST:
       return [e.id, ...named.map((t) => t[1] as string)];
     default:
       return [e.id];
@@ -128,7 +136,7 @@ const conversations = oncePerEvent((e): string[] => {
 
 /**
  * Whether a word, a hashtag or a conversation of `mutes` (the registration's own) or of `list`
- * (the user's public `kind:10000`) mutes a public event. At most `maxEntries` of both count, the
+ * (the user's public `kind:10000`) mutes a public event, or the request of a zap. At most `maxEntries` of both count, the
  * registration's own first.
  */
 export const mutesPost = (

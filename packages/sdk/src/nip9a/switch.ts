@@ -6,7 +6,7 @@ import { managedOf } from "../manager/state.ts";
 import type { SwitchNip9a, SwitchNip9aContext } from "../switch.ts";
 import { calls, eligible, maxRelays } from "./look.ts";
 import { editRecord, type Registration, readRecord, recordKey } from "./record.ts";
-import { usableCallback, wantedOf } from "./registration.ts";
+import { hasQuotes, usableCallback, wantedOf } from "./registration.ts";
 import { signAndSend } from "./send.ts";
 import type { Nip9aSwitchOptions } from "./types.ts";
 
@@ -80,7 +80,7 @@ export const nip9aSwitch = (opts: Nip9aSwitchOptions): SwitchNip9a => {
         await editRecord(ctx.store, pubkey, () => ({
           on: { api: ctx.api, sub: settings.id, relays },
         }));
-        const wanted = wantedOf(managedOf(settings.preferences));
+        const wanted = wantedOf(managedOf(settings.preferences), hasQuotes(settings.preferences));
         await signAndSend(
           {
             hooks: opts,

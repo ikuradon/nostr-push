@@ -570,7 +570,7 @@ export class RelayConnection {
         if (typeof a === "string") {
           const reason = typeof b === "string" ? b : "";
           this.#unfinished.delete(a);
-          if (!isRefusal(reason)) {
+          if (!isRefusal(reason) || this.wantsSignIn(reason)) {
             patience?.answered();
           }
           this.#handlers.onClosed(a, this.#relayText(reason));
@@ -652,10 +652,24 @@ export class RelayConnection {
     }
   }
 
+  /**
+   * Whether a relay says "restricted" to a person who is not signed in there yet, as some do in place of
+   * `auth-required:`. It is no refusal then: their sign-in is on its way, or fails and says so.
+   */
+  wantsSignIn(message: string): boolean {
+    return (
+      this.#opts.signIn?.sparing === true &&
+      this.challenged &&
+      this.state !== "authenticated" &&
+      /\brestricted\b/i.test(message)
+    );
+  }
+
   /** Asks a person's signer once more about a challenge it left without an answer, when it is time. */
   retrySignIn(): void {
     const { signIn } = this.#opts;
-    if (signIn?.sparing && this.#ready && this.state === "auth-failed" && signIn.may(false)) {
+    const failed = this.state === "auth-failed" && !this.authPending;
+    if (signIn?.sparing && this.#ready && failed && signIn.may(false)) {
       this.#signIn(signIn, false);
     }
   }

@@ -230,6 +230,43 @@ describe("a signer that does not do what it should", () => {
     expect(signer.asked).toHaveLength(3);
   });
 
+  it("takes a second to answer: it is asked once, and so is the relay that then says nothing", async () => {
+    const [r, mute] = [await relay(), await relay()];
+    mute.ignoreAuth = true;
+    signer.reachable = false;
+    signer.does = "hold";
+    await start();
+    const p = await me([], [r, mute]);
+    const why = "your signer cannot be reached: none of its relays answers";
+    await they.says(p, r, "dm", why);
+    await they.says(p, mute, "dm", why);
+    signer.reachable = true;
+    await waitFor(() => signer.asked.length === 2);
+    await sleep(700);
+    signer.release();
+    await becomes(p, r, "dm", "quiet");
+    await sleep(700);
+    expect([signer.asked.length, r.auths, mute.auths]).toEqual([2, 1, 1]);
+  });
+
+  it("silent for days: a relay that says 'restricted' all the while is there when they tap", async () => {
+    const r = await relay();
+    r.refuseReq = (_id, _filters, authed) =>
+      authed === undefined ? "restricted: not for unauthenticated users" : undefined;
+    signer.does = "hold";
+    await start(quick);
+    const p = await me([], [r]);
+    await waitFor(() => questions("silent") === 1);
+    r.dropConnections();
+    ahead = 4000;
+    await waitFor(() => r.connections === 2 && questions("silent") === 2);
+    ahead += 3 * 86400;
+    r.dropConnections();
+    signer.does = "sign";
+    await test(p);
+    await becomes(p, r, "dm", "quiet");
+  });
+
   it("silent: a relay that hangs up on whoever does not sign in makes no wait shorter", async () => {
     const r = await relay();
     signer.does = "hold";

@@ -11,6 +11,7 @@ export class MadeUpSigner implements AuthSigner {
   does: "sign" | "hold" | "refuse" = "sign";
   /** Signs another event than the one it was asked for. */
   instead: ((t: EventTemplate) => unknown) | undefined;
+  reachable = true;
   #held: (() => void)[] = [];
 
   constructor(sk: Uint8Array) {

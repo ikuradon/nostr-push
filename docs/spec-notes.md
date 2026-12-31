@@ -819,3 +819,57 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 133. **No secret key at a platform.** Whoever runs the platform can read what a program there reads, also a file
      that is called a secret. A pairing can be ended, a key cannot be taken back, so the files for
      platforms do not ask for one, and the page for hosts says never to take one.
+
+## Categories that have to be named (`opt_in_categories`)
+
+A proposal: the text stands before the program. The reference gateway advertises none of the three until it can
+judge it, and without one its metadata have no such field, so they are to the byte what they were.
+
+134. **Why a second field.** A create without `categories` means "all advertised but `dm`", and the SDK in use offers
+     its users what it finds in `categories` and knows by name, `zap` among them. A new name there would ring on
+     phones whose owners were never asked. An old client does not read the new field, and one that does not find it
+     changes nothing. `features` would have done to announce it, but not to say which categories.
+135. **`zap` moves.** The NIP's table had it among the others. We know of no gateway that offers it, so
+     nobody loses anything when it stands in `opt_in_categories` alone. A site can already ask the SDK in use
+     for `zap`: it looks in `categories` and does not find it.
+136. **What a receipt has to show.** NIP-57 says SHOULD for the description hash, and asks for the amount only where
+     the request has one. Here the hash is required: without it the server's signature would vouch for an
+     invoice and a request that need not belong together. An invoice without an amount is no zap, because the
+     push would have to name a sum that nobody has checked.
+137. **Whom a zap is from.** The receipt is signed by a server, so `from`, `follows`, mutes and "never the user's own"
+     would all look at the wrong key. They look at the request. `anon` is no tag of NIP-57, but where it stands, the
+     key was made for this one zap, and its name would be a riddle on a lock screen.
+138. **Once for each payment** is by the invoice, not by the id of the receipt, which a server can publish again
+     with another date.
+139. **Quotes without a fetch.** Whose post is quoted is read from the `q` tag, as the author of a parent is from the `e`
+     tag (GUIDE §1.3). Where a client leaves the author out, the only `p` tag decides. "A quote that also answers is a
+     reply" is read as: that answers the user. An answer to somebody else that quotes the user is a `quote`, for
+     until now it was a `mention`.
+140. **A category without a `p` tag.** "Candidate events are addressed to the user by a `p` tag" was a rule without an
+     exception, and clients check it before they open an event. For `post` they check the author against
+     the list they sent: otherwise a gateway could call any event a post of somebody they know.
+141. **A list of its own, by the token.** In `preferences` it would cost a signature for each bell, and an older client
+     that changes one box would send the object back without it. Whoever holds a stolen token can now make the phone
+     ring for posts of others. They could end the registration before, and they cannot read the list.
+142. **The list ends with the category.** A PATCH that leaves `post` out deletes it. Kept, the operator would know for
+     months whom somebody once wanted to hear of. So a list without the category is refused (`400 preference`),
+     and turning it on again takes one more request by the token, which the client can send without asking anybody.
+143. **Nobody is shown the names**, not even who holds the token: the client has them, and what no answer contains
+     no log of answers can leak. `author_count` is there so that a client notices a gateway that went back to
+     an older copy of its database, or a second request that was lost.
+144. **`404` for a path that is not there** looks like "your subscription is gone", after which clients register anew. A
+     gateway from before this text cannot answer otherwise, so the client has to look at `opt_in_categories` first.
+145. **What a new post is.** `kind:1` that answers nobody, and articles. Not pictures, videos or polls of other kinds: a
+     client checks the kind against the category, so a kind added later would ring as "something new" on every
+     client from before. Answers and reposts are asked for once for the whole list, not for each person.
+146. **Which relays.** Only those that are read for this registration's sake or somebody else's, and that it has turned
+     on. So a post does not ring if its author writes to none of them. To look for the relays where people
+     write would mean one connection more for each of them, at relays that nobody turned on, and would tell
+     these whom somebody wants to hear of. Whoever has `post` and nothing else on, at a gateway where nobody
+     else shares their relays, gets posts from attached relays only; the diagnostics say `not-covered`.
+147. **Never with a sign-in.** A post that only members may read does not ring as `post`, at a personal gateway either,
+     although it could read it. Signed in as the user, the question would name both the user and whom they watch. The
+     read grant is for events addressed to users, and its default policy denies everything else anyway.
+148. **A group of its own in the diagnostics.** Counted as `public`, a relay without room for these posts would make
+     `readiness.public` `degraded` although every answer to the user arrives. The third member is there only while
+     `post` is on, so a client from before never sees it.

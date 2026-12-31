@@ -810,6 +810,8 @@ when, but not what.
 
 ## Not yet
 
-Zaps, words, hashtags and conversations in private mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
+Zaps, quotes as a category of their own and posts of chosen people (the NIP's `opt_in_categories`; the metadata
+name each of them once this gateway can judge it), words, hashtags and conversations in private mutes, `/suppress`
+(account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

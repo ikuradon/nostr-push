@@ -120,6 +120,8 @@ export interface CheckpointRow {
  *   never used once the relay asks for AUTH.
  * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
  *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
+ *   At an outside relay `priv` is the REQ signed in as the registration's user (GUIDE §1.15), and
+ *   `priv-b` since when it is read so.
  * - `anon-b`: since when the registration wants this outside relay (GUIDE §1.14); fixed. The first
  *   anonymous REQ there catches up from here, and none goes further back.
  */
@@ -719,10 +721,28 @@ export class Store {
       .run(subId, JSON.stringify(relays));
   }
 
+  /** Forgets how far a relay was read for a group, anonymously or signed in. */
+  dropCheckpoints(subId: string, relay: string, grp: string, side: "anon" | "priv"): void {
+    const roles = side === "anon" ? ["anon", "anon-b"] : ["priv", "priv-u", "priv-b"];
+    this.db
+      .prepare(
+        "DELETE FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ? AND conn IN (SELECT value FROM json_each(?))",
+      )
+      .run(subId, relay, grp, JSON.stringify(roles));
+  }
+
   /** Relays that have answered a question for a registration's posts or messages. */
   answeredRelays(): string[] {
     const rows = this.db
-      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn = 'anon'")
+      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn IN ('anon', 'priv', 'priv-u')")
+      .all() as { relay: string }[];
+    return rows.map((r) => r.relay);
+  }
+
+  /** Relays that were read signed in for posts. */
+  signedInRelays(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn = 'priv-b' AND grp = 'public'")
       .all() as { relay: string }[];
     return rows.map((r) => r.relay);
   }

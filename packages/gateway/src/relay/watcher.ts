@@ -1,6 +1,8 @@
 /**
  * Watches one relay for every active subscription that wants it (GUIDE §1.1, §1.4, §1.13, §2.1).
- * An outside relay (§1.14) is read on the anonymous connection only. An attached one has two:
+ * An outside relay (§1.14) is read on the anonymous connection only, or, by a watcher of its own for
+ * one person who gave the gateway a signer (§1.15), only on one signed in as them (`Outside.person`,
+ * the privileged one here). An attached one has two:
  * a privileged connection authenticated (NIP-42) as the gateway key for restricted kinds
  * and configured mixed-ACL kinds, and an anonymous connection for public kinds. One logical
  * REQ per (subscription, filter group, connection), each with its own durable checkpoint;
@@ -78,13 +80,11 @@ import {
   victimOrder,
   wireUnits,
 } from "./planner.ts";
-import { OwnSignIn } from "./sign-in.ts";
+import { OwnSignIn, type PersonSignIn } from "./sign-in.ts";
 
 const TWO_DAYS = 2 * 86400;
 /** NIP-11 is fetched again on a reconnect when older than this (seconds). */
 const RELAY_INFO_MAX_AGE = 3600;
-/** So long the gateway waits for its own signature (ms). */
-const SIGNER_MS = 20_000;
 /** Merged wires kept for a late truncation cap while NIP-11 is outstanding (a bound). */
 const MAX_CAP_EVIDENCE = 4096;
 /** No question for lists for this long after the relay found our questions too many (seconds). */
@@ -109,6 +109,7 @@ const BOTH: readonly FilterGroup[] = ["public", "dm"];
 
 const NO_ROOM = "this server has no room for more people at this relay";
 const NO_SIGN_IN = "the relay asks for a sign-in, and this server signs in at its own relays only";
+const NO_SIGNER = "the relay asks for a sign-in, and you have given this server no signer";
 
 /**
  * How often a quiet outside relay moves the checkpoints of its people on (seconds). A catch-up goes
@@ -303,6 +304,20 @@ export interface Outside {
   fallback: boolean;
   patience: Patience;
   doors: Doors;
+  /** Read signed in as this person, for them alone (a personal gateway). Absent: anonymously. */
+  person?: Person | undefined;
+  /**
+   * On the anonymous connection: the relay wants a sign-in for posts. True if somebody signs in there
+   * on a connection beside this one, which then stays for what the public may read.
+   */
+  onSignInWanted?: () => boolean;
+}
+
+export interface Person {
+  pubkey: string;
+  signIn: PersonSignIn;
+  /** Whether the public may read an event of the relay too. */
+  isPublic: (id: string) => Promise<boolean>;
 }
 
 /** The filter groups a subscription's categories need (`dm` only while `dm` is on). */
@@ -345,8 +360,10 @@ export class RelayWatcher {
    */
   readonly privileged: boolean;
   readonly #d: WatcherDeps;
-  /** Not the gateway's own: anonymous only, and asked for as little as possible. */
+  /** Not the gateway's own, and asked for as little as possible. */
   readonly #outside: Outside | undefined;
+  /** The one connection an outside relay is read on; at an attached relay the anonymous one. */
+  readonly #main: Role;
   /** New questions were held back when it was last looked. */
   #held = false;
   /** Outside: a relay that answers questions for posts may refuse those for messages. */
@@ -426,30 +443,36 @@ export class RelayWatcher {
     this.#messages = new Patience(true, deps.now);
     const named = outside?.fallback === false;
     this.#label = named ? "external" : url;
-    const { userAgent, secretKey } = deps.config;
+    const { userAgent, secretKey, timing, reqPlanning } = deps.config;
     const common = { url, allowPrivate: this.#allowPrivate, ...this.#dial, userAgent };
+    const guest = outside
+      ? { guest: this.#guest(outside.patience), doors: outside.doors }
+      : undefined;
+    const person = outside?.person;
+    this.#main = person ? "priv" : "anon";
     this.anon = new RelayConnection(
       {
         ...common,
         ...(named ? {} : { logger: deps.logger }),
-        ...(outside ? { guest: this.#guest(outside.patience), doors: outside.doors } : {}),
+        // Never opened by the watcher of a person.
+        ...(person ? {} : guest),
         label: "anon",
       },
       this.#handlers("anon"),
     );
+    const own = () => new OwnSignIn(new KeySigner(secretKey), timing.signerTimeoutSeconds * 1000);
     this.priv = new RelayConnection(
-      // Never opened at an outside relay, and without a key there.
       {
         ...common,
         label: "priv",
-        ...(outside
-          ? {}
-          : { signIn: new OwnSignIn(new KeySigner(secretKey), SIGNER_MS), logger: deps.logger }),
+        // The gateway's own key is for its own relays. At an outside one this connection is opened for a
+        // person alone, and has nothing to sign in with otherwise.
+        ...(!outside ? { signIn: own(), logger: deps.logger } : {}),
+        ...(person ? { signIn: person.signIn, ...guest } : {}),
       },
       this.#handlers("priv"),
     );
     this.privileged = !outside && (deps.config.dm || deps.config.privilegedPublicKinds.length > 0);
-    const { timing, reqPlanning } = deps.config;
     this.#lookups = new Lookups({
       conn: this.anon,
       room: () => this.#budget("anon").lookups - this.#openPages("anon"),
@@ -492,6 +515,11 @@ export class RelayWatcher {
     };
   }
 
+  /** The connection everybody here is read on, at an outside relay. */
+  get main(): RelayConnection {
+    return this.#conn(this.#main);
+  }
+
   /** An event of an outside relay that nobody will see. */
   #dropped(reason: "too_long" | "late" | "unasked" | "invalid"): void {
     this.#d.metrics.inc("nostr_push_outside_events_dropped_total", { reason });
@@ -505,7 +533,7 @@ export class RelayWatcher {
    */
   #answering(): number {
     const { reqTimeoutSeconds } = this.#d.config.timing;
-    const last = Math.max(this.#answeredAt, this.anon.pausedUntil);
+    const last = Math.max(this.#answeredAt, this.main.pausedUntil);
     return Math.max(0, last + reqTimeoutSeconds * 1000 - performance.now());
   }
 
@@ -541,7 +569,7 @@ export class RelayWatcher {
     const asked = this.#fetchRelayInfo();
     if (this.#outside) {
       // It may say that it is not for us, or how it wants to be asked.
-      void asked.then(() => this.#stopped || this.anon.start());
+      void asked.then(() => this.#stopped || this.main.start());
     } else {
       this.anon.start();
     }
@@ -675,11 +703,17 @@ export class RelayWatcher {
       onAuthFailed: (message: string) => {
         this.#d.logger.warn("relay auth failed", {
           relay: this.#label,
-          reason: message.slice(0, 60),
+          // What the relay says to a person is theirs, and may repeat what was signed.
+          ...(this.#outside ? {} : { reason: message.slice(0, 60) }),
         });
       },
       onEvent: (subId: string, event: unknown) => this.#onEvent(c, subId, event),
       onEose: (subId: string) => this.#onEose(c, subId),
+      onMore: (subId: string) => {
+        if (this.#wires.get(subId)?.group === "public") {
+          this.#outside?.onSignInWanted?.();
+        }
+      },
       onClosed: (subId: string, message: string) => {
         const wire = this.#wires.get(subId);
         if (wire || subId.startsWith("pg:")) {
@@ -756,11 +790,18 @@ export class RelayWatcher {
     if (!patience || isSubscriptionLimitMessage(message)) {
       return;
     }
-    const signIn = refused?.group === "public" && message.startsWith("auth-required:");
+    const signIn =
+      refused?.group === "public" &&
+      message.startsWith("auth-required:") &&
+      // Signed in as a person it is no refusal: their sign-in is on its way, or fails and says so.
+      this.#outside?.person === undefined;
     if (!signIn && !isRefusal(message)) {
       return;
     }
-    const open = this.#openWires("anon").filter((w) => w !== refused);
+    if (signIn && this.#outside?.onSignInWanted?.()) {
+      return;
+    }
+    const open = this.#openWires(this.#main).filter((w) => w !== refused);
     if (
       refused?.group === "dm" &&
       !message.startsWith("rate-limited:") &&
@@ -777,7 +818,7 @@ export class RelayWatcher {
       patience.closedToUs(message);
     }
     if (idle) {
-      this.anon.hangUp();
+      this.main.hangUp();
     }
   }
 
@@ -792,11 +833,12 @@ export class RelayWatcher {
     }
   }
 
-  /** Asks an outside relay what was held back, once it may be asked again. */
+  /** Asks an outside relay what was held back, once it may be asked again, and a person's signer. */
   look(): void {
+    this.priv.retrySignIn();
     const held = this.#outside?.patience.waits === true;
-    if (this.#held && !held && this.anon.ready) {
-      this.#flush("anon");
+    if (this.#held && !held && this.main.ready) {
+      this.#flush(this.#main);
       this.#askOn();
       this.#lists.ask();
     }
@@ -805,6 +847,10 @@ export class RelayWatcher {
 
   /** Adds or refreshes a subscription (re-REQs with catch-up from stored checkpoints). */
   setSubscription(sub: SubscriptionRow, groups: readonly FilterGroup[]): void {
+    const person = this.#outside?.person;
+    if (person && person.pubkey !== sub.pubkey) {
+      throw new Error("nobody else is read for on a connection signed in as a person");
+    }
     const active = sub.status === "active" && groups.length > 0;
     const asked = (o: SubscriptionRow) => JSON.stringify(this.required(o));
     const known = this.#subs.get(sub.id);
@@ -826,8 +872,8 @@ export class RelayWatcher {
     this.#devices.set(sub.pubkey, (this.#devices.get(sub.pubkey) ?? new Set()).add(sub.id));
     this.#groups.set(sub.id, groups);
     for (const group of this.#outside ? BOTH : []) {
-      if (this.#d.store.getCheckpoint(sub.id, this.url, group, "anon") !== undefined) {
-        this.#placed.add(this.#key(group, "anon", sub.id));
+      if (this.#d.store.getCheckpoint(sub.id, this.url, group, this.#main) !== undefined) {
+        this.#placed.add(this.#key(group, this.#main, sub.id));
       }
     }
     this.#updateLists();
@@ -917,7 +963,7 @@ export class RelayWatcher {
   required(sub: SubscriptionRow): RequiredReq[] {
     const groups = this.#wants(sub);
     if (this.#outside) {
-      return [...groups].map(([group, kinds]) => ({ group, conn: "anon", kinds }));
+      return [...groups].map(([group, kinds]) => ({ group, conn: this.#main, kinds }));
     }
     const out: RequiredReq[] = [];
     const pub = groups.get("public");
@@ -940,9 +986,9 @@ export class RelayWatcher {
 
   /** The kinds of a subscription's logical REQ for (group, connection), if it has one. */
   #kindsFor(sub: SubscriptionRow, group: FilterGroup, conn: Role): number[] | undefined {
-    if (conn === "anon") {
+    if (conn === "anon" && !this.#outside) {
       // Public kinds are always also asked anonymously (readability is then known at once).
-      return group === "public" || this.#outside ? this.#wants(sub).get(group) : undefined;
+      return group === "public" ? this.#wants(sub).get(group) : undefined;
     }
     return this.required(sub).find((n) => n.group === group && n.conn === conn)?.kinds;
   }
@@ -1028,7 +1074,9 @@ export class RelayWatcher {
    * covered merged wires it would have truncated. A raise changes nothing sent.
    */
   #applyRelayInfo({ limits, closed }: RelayInfo): void {
-    if (this.#outside && closed !== undefined) {
+    if (this.#outside && !this.#outside.person && closed !== undefined) {
+      // The description tells the public to stay away, so nothing is asked anonymously here.
+      this.#outside.onSignInWanted?.();
       this.#outside.patience.closedToUs(closed);
       this.anon.hangUp();
     }
@@ -1387,7 +1435,7 @@ export class RelayWatcher {
         // What is older than the wish to have this relay read is not to ring, now as at first.
         since = Math.max(
           since,
-          store.getCheckpoint(sub.id, this.url, group, "anon-b") ?? sub.created_at,
+          store.getCheckpoint(sub.id, this.url, group, `${conn}-b`) ?? sub.created_at,
         );
       }
     }
@@ -1960,6 +2008,7 @@ export class RelayWatcher {
       phase = "baseline";
     }
     const subId = r.subId;
+    const person = this.#outside?.person;
     void this.#chain(subId, async () => {
       const current = this.#subs.get(subId);
       if (!current || this.#stopped) {
@@ -1969,7 +2018,8 @@ export class RelayWatcher {
         sub: current,
         relay: this.url,
         group: r.group,
-        conn,
+        conn: person ? ("user" as const) : conn,
+        ...(person ? { isPublic: person.isPublic } : {}),
         // Checked when the queued work runs: the attempt must still be current and open,
         // and after a failed commit the checkpoint stays frozen.
         primary: () => this.#advanceRole(r),
@@ -2554,6 +2604,9 @@ export class RelayWatcher {
       return { state: "rejected", message: conn.refused };
     }
     if (conn.state === "disconnected" || conn.state === "connecting") {
+      if (conn.signerWaits && this.#outside?.person) {
+        return { state: "auth-required", message: this.#outside.person.signIn.message };
+      }
       return this.#outside?.patience.state ?? { state: "disconnected", message: null };
     }
     if (this.stale(c)) {
@@ -2573,7 +2626,8 @@ export class RelayWatcher {
         : { state: "rejected", message: r.closed };
     }
     if (group === "dm" && conn.unanswered && !r.delivered) {
-      return { state: "auth-required", message: NO_SIGN_IN };
+      const mine = this.#d.config.owner !== undefined;
+      return { state: "auth-required", message: mine ? NO_SIGNER : NO_SIGN_IN };
     }
     if (!r.eose || r.failed) {
       return { state: "subscribed", message: null };
@@ -2585,7 +2639,7 @@ export class RelayWatcher {
       return { state: "subscribed", message: null };
     }
     if (group === "dm" && !r.delivered) {
-      return r.trust === "auth" && !this.#outside
+      return r.trust === "auth" && c === "priv"
         ? { state: "quiet", message: null }
         : { state: "unverified", message: null };
     }
@@ -2608,10 +2662,10 @@ export class RelayWatcher {
    * or was refused, or it does not answer.
    */
   get settled(): boolean {
-    return this.anon.ready
-      ? this.#flushTimers.anon === undefined &&
+    return this.main.ready
+      ? this.#flushTimers[this.#main] === undefined &&
           [...this.#reqs.values()].every((r) => r.eose || r.closed !== null)
-      : this.anon.failing;
+      : this.main.failing;
   }
 
   /**

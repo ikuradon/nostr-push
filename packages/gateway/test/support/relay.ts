@@ -86,6 +86,8 @@ export class TestRelay {
   readonly privilegedReaders = new Set<string>();
   /** Received REQ log (for assertions). */
   readonly reqs: { authed: string | undefined; subId: string; filters: Filter[] }[] = [];
+  /** Say with each `EOSE` that there is more after a sign-in (NIP-67). */
+  hintsAtMore = false;
   /** Stop answering anything while keeping sockets open (a half-open connection). */
   silent = false;
   /** Answer anonymous-read lookups (`lk:` REQs) on the authenticated sockets instead. */
@@ -428,7 +430,8 @@ export class TestRelay {
           }
           const eose = () => {
             if (ws.readyState === ws.OPEN) {
-              ws.send(JSON.stringify(["EOSE", subId]));
+              const more = this.hintsAtMore && c.authed === undefined;
+              ws.send(JSON.stringify(["EOSE", subId, ...(more ? [["auth"]] : [])]));
             }
           };
           if (this.eoseDelayMs > 0) {

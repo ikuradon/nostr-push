@@ -39,9 +39,11 @@ import { Asker } from "./relay/asker.ts";
 import { isBlocked } from "./relay/blocked.ts";
 import { Doors } from "./relay/doors.ts";
 import { neededLists } from "./relay/lists.ts";
+import { SignIns } from "./relay/sign-in.ts";
 import { enabledGroups, readsOutside } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
 import type { RelayWatcher } from "./relay/watcher.ts";
+import type { AuthSigner } from "./signer.ts";
 import { Verifier } from "./verified.ts";
 
 /** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
@@ -65,6 +67,8 @@ export interface GatewayOptions {
   transport?: PushTransport;
   bridgeKeys?: KeyFetcher;
   now?: () => number;
+  /** Signs in as the person of a personal gateway (`config.owner`). */
+  signer?: AuthSigner;
 }
 
 export class Gateway {
@@ -86,6 +90,11 @@ export class Gateway {
   readonly asker: Asker;
   /** Every relay that is read. */
   readonly relays: WatchSet;
+  /**
+   * Whom the gateway may sign in as, and with what: the person of a personal gateway. A signer that is
+   * set or taken away here counts at once.
+   */
+  readonly signIns: SignIns;
   /** The attached ones among them. */
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
@@ -155,6 +164,12 @@ export class Gateway {
       logger: this.logger,
       now: this.now,
     });
+    this.signIns = new SignIns({
+      serves: (pubkey) => pubkey === config.owner,
+      now: this.now,
+      timeoutMs: config.timing.signerTimeoutSeconds * 1000,
+      onQuestion: (result) => this.metrics.inc("nostr_push_signer_questions_total", { result }),
+    });
     this.relays = new WatchSet({
       config,
       store: this.store,
@@ -164,7 +179,11 @@ export class Gateway {
       verifier: this.verifier,
       now: this.now,
       doors,
+      signIns: this.signIns,
     });
+    if (opts.signer) {
+      this.signIns.set(opts.signer);
+    }
     this.watchers = this.relays.attached;
     const bridge = new BridgeVerifier(
       opts.bridgeKeys ?? httpKeyFetcher({ allowInsecure: config.allowInsecureEndpoints }),
@@ -188,6 +207,7 @@ export class Gateway {
       onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.relays.refresh(sub),
       onLists: (id) => this.relays.listChanged(id),
+      onTest: (sub) => this.signIns.userIsThere(sub.pubkey),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
       diagnostics: (sub) => this.diagnostics(sub),
       health: () => this.health(),
@@ -222,6 +242,10 @@ export class Gateway {
     this.metrics.describe(
       "nostr_push_outside_events_dropped_total",
       "Dropped at once: too long, late (for a question that was closed meanwhile), not asked for, or with a wrong signature",
+    );
+    this.metrics.describe(
+      "nostr_push_signer_questions_total",
+      "Challenges a person's signer was asked to sign, by what came of it",
     );
     this.metrics.describe(
       "nostr_push_lists_read_total",

@@ -91,6 +91,8 @@ export interface ApiContext {
   onRefreshed(sub: SubscriptionRow): void;
   /** Newer lists of a subscription were stored: they may name other relays. */
   onLists(id: string): void;
+  /** The user tapped "Send a test notification": they are there, and so may their signer be. */
+  onTest(sub: SubscriptionRow): void;
   /** Queue a control push (activation or test). */
   enqueueControl(sub: SubscriptionRow, payload: object): void;
   diagnostics(sub: SubscriptionRow): Diagnostics;
@@ -785,6 +787,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       admitActivation(sub.endpoint);
     }
     store.updateSubscription(sub.id, { last_test_at: now });
+    ctx.onTest(sub);
     ctx.enqueueControl(
       sub,
       sub.status === "pending_activation" && sub.activation_code

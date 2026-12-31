@@ -244,6 +244,8 @@ export interface GatewayTiming {
   anonymousLingerMs: number;
   /** How long an outside relay stays connected after the last registration left it (seconds). */
   outsideLingerSeconds: number;
+  /** How long a signer has to answer a challenge (seconds). */
+  signerTimeoutSeconds: number;
 }
 
 export const DEFAULT_TIMING: GatewayTiming = {
@@ -259,6 +261,7 @@ export const DEFAULT_TIMING: GatewayTiming = {
   anonymousFetchTimeoutMs: 3000,
   anonymousLingerMs: 30000,
   outsideLingerSeconds: 600,
+  signerTimeoutSeconds: 20,
 };
 
 export const DEFAULT_LIMITS: Required<GatewayLimits> = {

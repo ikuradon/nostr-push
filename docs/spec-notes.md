@@ -611,7 +611,7 @@ The draft was read once more before this was written: PR #2194 still stands at `
 The state table of a connection that may sign in (`packages/gateway/src/relay/connection.ts`, `#onChallenge` to
 `#forgetSignIn`). It is on paper because a mistake here costs messages or signs too much, and it is to be
 checked by somebody who did not write it. "Own" is the gateway's own key at an attached relay; "user" is
-a personal gateway at an outside relay, whose signer may be asked only now and then.
+a personal gateway at an outside relay, whose signer may be asked only now and then (105).
 
 | State | `authPending` | What the relay sends on it counts |
 | --- | --- | --- |
@@ -629,7 +629,7 @@ a personal gateway at an outside relay, whose signer may be asked only now and t
 | It is silent for 20 s, says no, or the check fails | | failed | | | |
 | `OK` true for our event | | | signed in; every REQ goes out anew | | |
 | `OK` false for our event | | | failed | | |
-| `CLOSED auth-required:` to a REQ | the REQ waits for a challenge | it is sent anew once signed in | the same | user, with a challenge kept: asking. Otherwise the REQ waits | it waits |
+| `CLOSED auth-required:` to a REQ, or an `EOSE` that says there is more after a sign-in | the REQ waits for a challenge | it is sent anew once signed in | the same | user: asking, with the challenge that was kept or the next new one. own: the REQ waits for a challenge | it waits |
 | Time passes until the signer may be asked | | | | | user: asking. own: nothing |
 | The socket closes | ends | the question is dropped | ends | ends | ends |
 
@@ -648,3 +648,28 @@ a personal gateway at an outside relay, whose signer may be asked only now and t
      1,440 times a day.
 102. **The check is the same for both keys**, with the relay and the challenge as the only two tags, in this
      order. A signer that sorts them or adds one has not signed what it was asked to.
+103. **A place of its own for the person.** Signed in as somebody, a connection is another place in the watch
+     set than the anonymous one to the same relay: with its own waiting after a refusal, its own
+     checkpoints, and one person's questions only. A second person at the same relay would get a third
+     one. `max_extra_relays` relays, those of two lists and both kinds of connection are 60 at most.
+104. **Which relays want a sign-in for posts** is learned from what they do (`CLOSED auth-required:`, NIP-11,
+     `auth` in an `EOSE`) and kept in the checkpoints, so that a restart does not have to be refused again.
+     Not learned: a relay that leaves out what the public may not see and says nothing. Its other posts
+     ring, and nobody knows what is missing.
+105. **How often a signer is asked.** Once for each connection to a relay that wants a sign-in; a connection
+     holds for hours or days. One that ends every connection after a minute, or refuses again after each
+     sign-in, gets six answers at once and then one in ten minutes: 150 a day at most, for this relay
+     alone. A signer that does not answer is asked again after 5, 10, 20 minutes and so on up to 6 hours,
+     that is 10 times on the first day and 4 on each day after it. A no is not asked again until the
+     person taps, pairs again, or the gateway is started anew: it is not written down.
+106. **The user is there** when they tap "Send a test notification", which needs their device's token.
+     It asks once more at every relay that waits for the signer, also after a no.
+107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted, since the
+     relay may have refused it for hours. For messages from the moment there is a signer: what lay
+     there before is taken for read, as with every first question for gift wraps (75).
+108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
+     them, and who takes the right away should not find it in the database. Another signer for the
+     same person goes on where the one before was.
+109. **Both connections bring a post** where the relay shows some of it to everybody: the seen ids sort that
+     out. If the signed-in one is first, the event is asked for by its id on the anonymous one, and rings
+     with name and text if it is there.

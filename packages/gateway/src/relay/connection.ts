@@ -66,6 +66,8 @@ export interface ConnectionHandlers {
   /** True: it answers an open question and its signature holds (`Inflow` lets more of these in). */
   onEvent(subId: string, event: unknown): unknown;
   onEose(subId: string): void;
+  /** After its `EOSE`: the relay has more for those who sign in (NIP-67). */
+  onMore?(subId: string): void;
   onClosed(subId: string, message: string): void;
   onPong?(): void;
   /** A `NOTICE` (relay text; withheld for a dialed relay). Never log it. */
@@ -226,6 +228,8 @@ export class RelayConnection {
   #open: string | undefined;
   /** The question to the signer that has no answer yet. */
   #asking: AbortController | undefined;
+  /** Signed in, and the relay wants another sign-in all the same: its next challenge is answered. */
+  #wanted = false;
   /**
    * At an outside relay: questions whose answer has not ended, and whether we closed them. The rest of
    * such an answer is on its way already, and is no flood.
@@ -242,7 +246,13 @@ export class RelayConnection {
 
   /** The last attempt to connect failed, or the socket was lost and is not back yet. */
   get failing(): boolean {
-    return this.#opts.guest?.patience.waits ?? this.#retry > 0;
+    return this.#opts.guest ? this.#opts.guest.patience.waits || this.signerWaits : this.#retry > 0;
+  }
+
+  /** A person's signer is not to be asked now, so there is nothing to connect for. */
+  get signerWaits(): boolean {
+    const { signIn } = this.#opts;
+    return signIn?.sparing === true && !signIn.may(true);
   }
 
   /** True when REQs may be sent (the socket is open). */
@@ -528,6 +538,11 @@ export class RelayConnection {
           patience?.answered();
           this.#unfinished.delete(a);
           this.#handlers.onEose(a);
+          if (Array.isArray(b) && b.includes("auth")) {
+            // NIP-67: there is more for those who sign in.
+            this.#handlers.onMore?.(a);
+            this.#refusedToUs();
+          }
         }
         break;
       case "CLOSED":
@@ -599,15 +614,16 @@ export class RelayConnection {
     this.#heard.add(challenge);
     this.challenged = true;
     this.#open = challenge;
-    if (!(signIn.sparing && this.state === "authenticated" && !this.authPending)) {
+    if (!signIn.sparing || this.state !== "authenticated" || this.authPending || this.#wanted) {
       this.#signIn(signIn, true);
     }
   }
 
-  /** A sparing sign-in that held until now is not enough any more: the challenge that came since is. */
+  /** A sign-in that held until now is not enough any more: with the challenge that came since, or comes. */
   #refusedToUs(): void {
     const { signIn } = this.#opts;
     if (signIn?.sparing && this.state === "authenticated" && !this.authPending) {
+      this.#wanted = true;
       this.#signIn(signIn, true);
     }
   }
@@ -668,6 +684,7 @@ export class RelayConnection {
     this.#asking = undefined;
     this.#open = undefined;
     this.#authEventId = undefined;
+    this.#wanted = false;
     this.authPending = false;
   }
 }

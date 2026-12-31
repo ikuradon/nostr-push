@@ -4,6 +4,7 @@ coverage/
 .tmp/
 *.sqlite
 *.sqlite-*
+*.keys
 *.db
 .env
 *.env

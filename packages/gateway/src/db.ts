@@ -3,6 +3,7 @@
  * endpoint revisions, lists, checkpoints, seen ids, the push queue, storm counters, gaps,
  * NIP-9A callbacks and NIP-98 replay ids (GUIDE §1.4 rule 8).
  */
+import { chmodSync, closeSync, openSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   dropLegacyOff,
@@ -258,6 +259,27 @@ export const pushHostOf = (endpoint: string): string => {
     return new URL(endpoint).host;
   } catch {
     return "invalid";
+  }
+};
+
+/** The files of a database, those that SQLite adds included. */
+export const databaseFiles = (path: string): string[] =>
+  path === ":memory:" ? [] : ["", "-wal", "-shm"].map((end) => `${path}${end}`);
+
+/**
+ * Before a database is opened that only its owner may read: SQLite gives a new file to everybody on the
+ * machine, and the files it adds the rights of the first one.
+ */
+export const keepPrivate = (path: string): void => {
+  for (const [i, file] of databaseFiles(path).entries()) {
+    try {
+      if (i === 0) {
+        closeSync(openSync(file, "a", 0o600));
+      }
+      chmodSync(file, 0o600);
+    } catch {
+      // Not there, or a disk that knows no rights. If it cannot be written, SQLite says so.
+    }
   }
 };
 

@@ -14,6 +14,9 @@ import { checkDialUrl, checkRelayUrl, RelayRefused } from "./relay/connection.ts
 import { LIMIT_FIELDS, LIMIT_RANGES, type LimitField, type LimitValues } from "./relay/planner.ts";
 import { VERSION } from "./version.ts";
 
+/** Where the database lies unless `DB_PATH` says otherwise. */
+export const DEFAULT_DB_PATH = "nostr-push.sqlite";
+
 export type MayReadMode =
   | { type: "deny" }
   | { type: "p-tag" }
@@ -774,6 +777,11 @@ const ownerOf = (env: Record<string, string | undefined>): string | undefined =>
   return ownerPubkey(required(env, "OWNER"));
 };
 
+/** `OPERATOR_CONTACT` where only a link will do, else the page that shows it. */
+const contactLink = (env: Record<string, string | undefined>): string =>
+  [env.OPERATOR_CONTACT, env.GATEWAY_CONTACT].find((c) => c && /^(mailto:|https:)/.test(c)) ??
+  required(env, "GATEWAY_ORIGIN");
+
 /** Whether anything can bring direct messages: an attached relay, one that calls, or outside ones. */
 export const offersDm = (c: Pick<GatewayConfig, "dm" | "externalDm">): boolean =>
   c.dm || c.externalDm;
@@ -813,7 +821,11 @@ export const loadConfig = (
     vapid: {
       publicKey: required(env, "VAPID_PUBLIC_KEY"),
       privateKey: required(env, "VAPID_PRIVATE_KEY"),
-      subject: required(env, "VAPID_SUBJECT"),
+      // Whom a push service can write to. With one person there is one contact.
+      subject:
+        owner === undefined
+          ? required(env, "VAPID_SUBJECT")
+          : env.VAPID_SUBJECT || contactLink(env),
     },
     attachedRelays,
     pushOrigins,
@@ -846,7 +858,7 @@ export const loadConfig = (
     ...(env.OPERATOR_CONTACT ? { operatorContact: env.OPERATOR_CONTACT } : {}),
     blockedRelays: list(env.BLOCKED_RELAYS),
     rateLimitPerMinute: int(env.RATE_LIMIT_PER_MINUTE, 600),
-    dbPath: env.DB_PATH ?? "nostr-push.sqlite",
+    dbPath: env.DB_PATH ?? DEFAULT_DB_PATH,
     mayRead,
     ...(dm !== undefined ? { dm } : {}),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),

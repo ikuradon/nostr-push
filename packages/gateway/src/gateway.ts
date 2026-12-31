@@ -25,7 +25,13 @@ import {
 } from "./bridge.ts";
 import { Callbacks } from "./callbacks.ts";
 import { type GatewayConfig, offersDm } from "./config.ts";
-import { type CallbackFault, type ConnRole, Store, type SubscriptionRow } from "./db.ts";
+import {
+  type CallbackFault,
+  type ConnRole,
+  keepPrivate,
+  Store,
+  type SubscriptionRow,
+} from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
@@ -127,6 +133,9 @@ export class Gateway {
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
     this.startedAt = this.now();
     this.logger = opts.logger ?? createLogger({ level: config.logLevel, salt: config.logSalt });
+    if (config.owner !== undefined) {
+      keepPrivate(config.dbPath);
+    }
     this.store = new Store(config.dbPath);
     this.policy = opts.policy ?? policyFromConfig(config.mayRead);
     this.privateMutes = new PrivateMuteCache(config.secretKey, {

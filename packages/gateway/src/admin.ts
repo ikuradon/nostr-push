@@ -6,6 +6,7 @@
  */
 import { existsSync } from "node:fs";
 import { endpointOrigin } from "@nostr-push/protocol";
+import { DEFAULT_DB_PATH } from "./config.ts";
 import { Store, type SubscriptionRow } from "./db.ts";
 
 export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
@@ -42,7 +43,7 @@ const entry = (s: SubscriptionRow) => ({
 /** Runs one admin command; returns the exit code (0 ok, 1 not found, 2 usage, setup or database). */
 export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
   const args = [...argv];
-  let db = io.env.DB_PATH ?? "nostr-push.sqlite";
+  let db = io.env.DB_PATH ?? DEFAULT_DB_PATH;
   const dbAt = args.indexOf("--db");
   if (dbAt >= 0) {
     const v = args[dbAt + 1];

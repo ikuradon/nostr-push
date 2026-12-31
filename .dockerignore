@@ -10,5 +10,6 @@
 !**/.env.example
 **/*.sqlite
 **/*.sqlite-*
+**/*.keys
 **/*.db
 smoke/test-results

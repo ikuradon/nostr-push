@@ -2,7 +2,7 @@
  * The text of a push `preview` (GUIDE §1.6). Dependency-free: the Service Worker runs
  * `previewLine` over what another gateway sent.
  */
-import { KIND, PREVIEW_MAX_CODE_POINTS } from "./constants.ts";
+import { KIND, PREVIEW_MAX_CODE_POINTS, ZAP_REQUEST } from "./constants.ts";
 import type { NostrEvent } from "./event.ts";
 
 /**
@@ -79,11 +79,11 @@ const cut = (line: string): string => {
 /** How much of a post is looked at: it can be a megabyte, and is read once for each recipient. */
 const READ_AT_MOST = 65536;
 
-const PREVIEW_KINDS: readonly number[] = [KIND.note, KIND.comment, KIND.longForm];
+const PREVIEW_KINDS: readonly number[] = [KIND.note, KIND.comment, KIND.longForm, ZAP_REQUEST];
 
 /**
- * Plain-text preview (one line, at most 280 code points) for notes without `content-warning`,
- * else `undefined`. Callers must also check anonymous readability and NIP-70.
+ * Plain-text preview (one line, at most 280 code points) for notes and for what somebody wrote with a
+ * zap (its request, not the receipt), without `content-warning`, else `undefined`. Callers must also check anonymous readability and NIP-70.
  */
 export const previewText = (
   e: Pick<NostrEvent, "kind" | "tags" | "content">,

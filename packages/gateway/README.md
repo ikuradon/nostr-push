@@ -53,7 +53,8 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Intake** (`src/intake.ts`): classification (GUIDE §1.3; a quote of a user's post is a `quote` for whoever
   named that category, and the `mention` it always was for the others), preferences, `follows`, mutes
   (people, words, hashtags and conversations, from the registration and the public `kind:10000`:
-  `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, and one
+  `src/mutes.ts`; private mutes, people only, see below), suppress ids, NIP-40 expiration, freshness by gateway clock, the
+  receipt of a zap (see **Zaps**), and one
   transaction for seen id + queued push + live checkpoint, checked against the live lease
   (renew, re-create and endpoint changes apply at once). A post can name hundreds of
   registrations: they are judged one after the other, with a turn for sockets, HTTP and the
@@ -90,7 +91,7 @@ node --env-file=.env packages/gateway/dist/main.js
 - **Endpoint rules** (`src/net.ts`): `https:` only, no userinfo, DNS-resolved addresses checked
   against private/loopback/link-local/CGNAT/multicast/ULA ranges at connect time, no redirects,
   5 s connect / 15 s total timeouts. Bridge key documents are fetched under the same rules, also those
-  of a bridge nobody listed (see **Bridges of phone apps**).
+  of a bridge nobody listed (see **Bridges of phone apps**), and the documents of lightning addresses.
 
 ## DM notifications
 
@@ -121,6 +122,37 @@ who may read. With DM off:
   message `dm notifications are not offered by this gateway` unless the relay already reported
   one. A PATCH must drop `dm`; the SDK's
   manager does that on the next edit.
+
+## Zaps
+
+`ZAPS=1` offers the category `zap`: a push for each payment somebody makes for a user's post or profile
+([NIP-57](https://github.com/nostr-protocol/nips/blob/master/57.md)), with the sum, who paid and what they
+wrote. It is off by default, and on with `MODE=personal`. It stands in `opt_in_categories` of the metadata, not
+in `categories`, so nobody gets zaps who has not turned them on: a browser app from before sees nothing new,
+and registrations that are stored stay as they are.
+
+Anybody can publish a receipt for a payment that never was. So the gateway tells only one that holds (GUIDE §1.3,
+`src/zap-receipt.ts`, `src/zap-keys.ts`): the payer's request in it is signed, the invoice was made for
+this request, and the receipt is signed by the server of the user's lightning address. Who that is stands in a
+document at this server, which the gateway loads:
+
+- **From where**: the host in the user's profile (`kind:0`, `lud16` or `lud06`), which their client sends along
+  or a relay brings. So **strangers name a host that the gateway asks**: `https:` at its usual port and public
+  addresses only, one `GET` that says nothing of a payment, 64 KiB and ten seconds at most.
+- **How often**: once a day for each address, ahead of any payment, twenty a minute at most. Because of receipts
+  five more at once for one person, then one a minute, 300 a minute for everybody, and never the same
+  address twice in five minutes. The copies are in memory; after a restart they are loaded anew.
+- **When the server is away**, yesterday's copy counts until its day is over. Without one a push waits three
+  seconds, then the zap is dropped, and it does not come later.
+
+Without a profile in its lists a registration gets no zaps, and its diagnostics have `0` in `missing_lists`. One
+whose profile names no lightning address gets none either. `nostr_push_events_evaluated_total` counts what was
+not told: `outcome="zap-invalid"` for a receipt that does not hold, `outcome="zap-unchecked"` for one that nobody
+could check. `nostr_push_zap_documents_total` counts the documents, `result="read"` or `"failed"`. If all of them
+fail, your firewall may keep `https:` in.
+
+**Turned off again**, whoever has `zap` on keeps it in their settings and gets none. No relay is asked for
+receipts then, and no server for documents.
 
 ## NIP-9A callbacks
 
@@ -219,9 +251,9 @@ stays exactly as it is. None of these relays has agreed to anything, so (GUIDE �
   a client asks. **Registrations that are stored stay as they are** when you turn the switch on or
   add relays to a list nobody asked for: no connection is opened until a client changes `relays`.
   Whoever has `fallback` on follows the list as you change it.
-- **It tells a relay little.** There are two kinds of questions, with reposts and reactions and
-  without; everything else somebody chose is sorted in the gateway. A relay still sees which keys are
-  watched from this address.
+- **It tells a relay little.** There are three kinds of questions: without reposts and reactions, with them,
+  and with zaps too, for whoever has these on. Everything else somebody chose is sorted in the gateway. A
+  relay still sees which keys are watched from this address.
 
 How it goes:
 
@@ -577,7 +609,7 @@ docker compose exec gateway node dist/admin-main.js stats
 The proxy passes on `/`, `/v1/` and `/.well-known/nostr-push.json`, hands the client's address on
 (`TRUST_PROXY=1`), and keeps no access log. "Running a public gateway" holds here too: metrics, backups,
 the admin tool. If your firewall asks: the gateway needs outbound `wss:` to any public address, and `https:`
-to relays and push services.
+to relays and push services, with `ZAPS=1` also to the servers of lightning addresses.
 
 **Which relays to watch.** `FALLBACK_RELAYS` are read for everybody who turned them on, all the time. So
 take few, three to eight, that many of your users write to: an event has to reach one of them, not all.
@@ -591,12 +623,13 @@ one can send:
 > Hello,
 >
 > we run a push gateway for Nostr at https://push.example.com. It rings people's phones and browsers when
-> somebody replies to them, mentions, reposts or reacts to them, for those who ask for it in their app.
+> somebody replies to them, mentions, reposts or reacts to them, or sends them a zap, for those who ask for it
+> in their app.
 > We would like to add [relay] to the relays it watches for all of them. Is that all right with you?
 >
 > What you would see: one connection from [address], open all the time, with the user agent
 > `nostr-push-gateway/[version] (+https://push.example.com; [contact])`. It has a few subscriptions with up
-> to 1,000 public keys each (`#p`, kinds 1, 6, 7, 16, 1111 and 30023), one empty question a minute to see
+> to 1,000 public keys each (`#p`, kinds 1, 6, 7, 16, 1111, 9735 and 30023), one empty question a minute to see
 > that the connection lives, and once a day a question for these people's public lists. For [number] people
 > that is about [number × 20] events a day. It never signs in and never writes. It keeps to the limits in
 > your NIP-11 document and backs off when you answer `rate-limited:`, `429` or `Retry-After`.
@@ -643,7 +676,8 @@ told otherwise. For 10,000 give it 1 GB. The disk matters more than the processo
 written before it is sent.
 
 **What the operator can see**, and should say in the terms: the public keys of those who registered,
-the relays they are watched on, whom they follow and mute as far as their settings need it, the address of
+the relays they are watched on, whom they follow and mute as far as their settings need it, with zaps their
+profile, the address of
 their browser or phone at its push service, and when something came for them, with the ids of these
 events for four days. Not what somebody reads or writes elsewhere, and nobody's closed messages. Names and
 texts of public posts pass through and are not kept, but for those waiting to be pushed. The log has
@@ -652,7 +686,7 @@ salted hash for each person. `nostr-push-admin list --pubkey <hex>` shows one pe
 they ask for it.
 
 **What the relays can see**: that this gateway watches these keys. A relay does not learn which
-app somebody uses, what they turned on beyond "with or without reactions", or what they read.
+app somebody uses, what they turned on beyond "with or without reactions" and "with zaps", or what they read.
 
 **Gateway and bridge in one hand.** Whoever publishes a phone app may run its bridge as well. Then keep the
 two apart, as "Bridges of phone apps" says: whoever holds both databases can join a person to a phone.
@@ -811,8 +845,8 @@ when, but not what.
 
 ## Not yet
 
-Zaps and posts of chosen people (`zap` and `post` of the NIP's `opt_in_categories`; the metadata
-name each of them once this gateway can judge it), words, hashtags and conversations in private mutes, `/suppress`
+Posts of chosen people (`post` of the NIP's `opt_in_categories`; the metadata name it once this gateway can
+judge it), words, hashtags and conversations in private mutes, `/suppress`
 (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

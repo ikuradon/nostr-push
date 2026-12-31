@@ -42,6 +42,8 @@ describe("MODE=personal", () => {
     try {
       expect(gateway.metadata()).toMatchObject({ access: "closed", features: ["user_auth"] });
       expect(gateway.metadata().preferences.categories).toContain("dm");
+      // The only lightning address is the owner's own.
+      expect(gateway.metadata().preferences.opt_in_categories).toContain("zap");
       // The owner's key is nobody's business.
       expect(JSON.stringify(gateway.metadata())).not.toContain(owner);
     } finally {
@@ -60,6 +62,8 @@ describe("MODE=personal", () => {
     expect(() => load({ DM_NOTIFICATIONS: "0" })).toThrow("MODE=personal contradicts");
     expect(() => load({ OPERATOR_CONTACT: "" })).toThrow("MODE=personal needs OPERATOR_CONTACT");
     expect(() => load({ ACCESS: "closed", WATCH_EXTERNAL: "1" })).not.toThrow();
+    // That one is theirs to choose.
+    expect(load({ ZAPS: "0" }).zaps).toBe(false);
   });
 
   it("takes the address from a variable of the platform it runs at", () => {

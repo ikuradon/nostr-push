@@ -25,6 +25,11 @@ describe("bridges nobody listed", () => {
     expect(make({ acceptBridges: true, pushOrigins: [] })).not.toThrow();
   });
 
+  it("ZAPS has to be turned on where strangers name the servers", () => {
+    expect(make({})().zaps).toBe(false);
+    expect(make({ zaps: true })().zaps).toBe(true);
+  });
+
   it("REFUSED_HOSTS takes names, not addresses of the web", () => {
     expect(make({ refusedHosts: ["Bridge.Example.net."] })().refusedHosts).toEqual([
       "bridge.example.net",

@@ -10,15 +10,22 @@
  * leaves a list as old as it was.
  */
 import { KIND, type NostrEvent } from "@nostr-push/protocol";
+import type { GatewayConfig } from "../config.ts";
 import type { SubscriptionRow } from "../db.ts";
+import { categoriesOf } from "../opt-in.ts";
 import { type EffectiveLimits, type PackedWire, pack } from "./planner.ts";
 
 /**
  * The lists a registration's settings need, and no others: the SDK promises its users that the
- * operator gets the follow list only while a category uses `follows`.
+ * operator gets the follow list only while a category uses `follows`. The profile (`kind:0`) names the
+ * lightning address by which zaps are checked.
  */
-export const neededLists = (sub: Pick<SubscriptionRow, "preferences" | "relays">): number[] => {
-  const { categories, from, public_mute_list } = sub.preferences;
+export const neededLists = (
+  sub: Pick<SubscriptionRow, "preferences" | "relays">,
+  config: Pick<GatewayConfig, "zaps">,
+): number[] => {
+  const { from, public_mute_list } = sub.preferences;
+  const categories = categoriesOf(sub.preferences, config);
   const { nip65_read, dm_relays } = sub.relays;
   const senders: unknown[] = typeof from === "object" ? Object.values(from) : [from];
   return [
@@ -26,11 +33,12 @@ export const neededLists = (sub: Pick<SubscriptionRow, "preferences" | "relays">
     ...(public_mute_list ? [KIND.muteList] : []),
     ...(nip65_read ? [KIND.relayList] : []),
     ...(dm_relays && categories.includes("dm") ? [KIND.dmRelayList] : []),
+    ...(categories.includes("zap") ? [KIND.metadata] : []),
   ];
 };
 
 /** Replaceable events, so an answer holds at most one of each kind for each person. */
-const LISTS_PER_PERSON = 4;
+const LISTS_PER_PERSON = 5;
 /** Filters in one question, where the relay allows more. */
 export const MAX_FILTERS = 50;
 /** Bytes that `authors` in place of the planner's `#p` adds to a filter, and some more. */

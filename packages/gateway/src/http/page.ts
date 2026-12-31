@@ -14,7 +14,7 @@ const linked = (contact: string): string =>
     : escaped(contact);
 
 export const operatorPage = (config: GatewayConfig): string => {
-  const { name, userAgent = "", operatorContact = "", guest, owner } = config;
+  const { name, userAgent = "", operatorContact = "", guest, owner, zaps } = config;
   const contact = linked(operatorContact);
   // Whose it is stands nowhere here: the relays they sign in at know, and nobody else has to.
   const personal = owner !== undefined;
@@ -30,7 +30,7 @@ export const operatorPage = (config: GatewayConfig): string => {
       ? "one person, who runs it or had it set up, and rings their phone or browser when something comes for them"
       : `people who
 asked for that in their app, and rings their phone or browser when somebody replies to them, mentions,
-reposts or reacts to them`
+reposts or reacts to them${zaps ? ", or sends them a zap" : ""}`
   }.</p>
 <h2>If you run a relay and found this in your log</h2>
 <p>${

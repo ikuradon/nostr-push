@@ -823,7 +823,8 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
 ## Categories that have to be named (`opt_in_categories`)
 
 A proposal. The reference gateway advertises each of the three from the version on that can judge it: `quote` always,
-for it needs nothing but the event. A client from before finds a field it does not know, and nothing else changes.
+for it needs nothing but the event, `zap` where the operator has it on (151). A client from before finds a field it
+does not know, and nothing else changes.
 
 134. **Why a second field.** A create without `categories` means "all advertised but `dm`", and the SDK in use offers
      its users what it finds in `categories` and knows by name, `zap` among them. A new name there would ring on
@@ -881,3 +882,28 @@ for it needs nothing but the event. A client from before finds a field it does n
      that says otherwise: the address is what the quoted post is found by. With several `q` tags one that names a post
      of the user is enough. Neither the author nor the quoted post is looked up, so whoever writes a false author makes a
      mention look like a quote, as they could already make one look like a reply. The two are told alike.
+151. **Zaps are the operator's to offer** (`ZAPS`, off unless `MODE=personal`). To check a receipt the gateway asks a
+     server that a user names. An operator who updates should not find such requests in a log without having
+     asked for them, as with bridges that nobody listed and outside relays. Turned off, the category stays in stored
+     settings, as the NIP wants, and neither a relay nor an address server is asked for it.
+152. **`lud16` before `lud06`.** The NIP says "or". Clients show and change `lud16`; an old `lud06` often stays
+     behind it and names a server the user has left. So `lud06` counts only where there is no usable `lud16`.
+153. **The document lies in memory only**, and is read ahead at the start and once a minute for whoever needs it, not at the
+     moment something changes. A restart costs one more question for each address, and a zap in that minute waits
+     three seconds at most. In the database it would have been one more thing to upgrade and to delete. A server
+     that does not answer in time gets no second try for the same zap.
+154. **Two reasons, two counters.** `zap-invalid`: the receipt contradicts itself, or a key signed it that the document
+     does not name. `zap-unchecked`: there is no address, or its server gave no document. Many of the second say
+     something about the gateway's way to the Internet, many of the first about somebody who tries.
+155. **What of an invoice is read**: its checksum, the amount, the payment hash and the description hash. Not its
+     signature, which says who gets the money, and not the network it is for: both are the business of the
+     server that signs the receipt. A `p` or `e` tag that a receipt has and its request has not makes it invalid.
+156. **Once for each payment, on each phone.** The payment hash is kept beside the seen ids of a registration, so
+     somebody with two phones hears of a zap on both. Only a zap that was told is remembered: if the first receipt
+     was forged or late, the next one still rings.
+157. **Three kinds of questions at outside relays.** The text had receipts in a filter of their own. Each question has
+     its own checkpoint here, and a second one for each user with `zap` would cost relays more than the reposts and
+     reactions that are asked for along with receipts and sorted out here.
+158. **A missing profile** makes `readiness.public` `degraded` at outside relays, like a missing follow list with
+     `follows`: without it no zap rings. One that is there and names no lightning address does not, and the
+     diagnostics have no word for it. A client that offers the switch can look into its user's profile itself.

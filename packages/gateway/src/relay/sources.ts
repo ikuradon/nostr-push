@@ -12,6 +12,7 @@ import {
 } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
 import type { SubscriptionRow } from "../db.ts";
+import { categoriesOf } from "../opt-in.ts";
 import { isBlocked } from "./blocked.ts";
 import { checkRelayUrl } from "./connection.ts";
 
@@ -36,10 +37,13 @@ export interface WatchedRelays {
 }
 
 /** The filter groups a registration's categories need. */
-export const enabledGroups = (sub: Pick<SubscriptionRow, "preferences">): FilterGroup[] => {
-  const { categories } = sub.preferences;
+export const enabledGroups = (
+  sub: Pick<SubscriptionRow, "preferences">,
+  config: Pick<GatewayConfig, "zaps">,
+): FilterGroup[] => {
+  const categories = categoriesOf(sub.preferences, config);
   return [
-    ...(categories.some((c) => c !== "dm" && c !== "zap") ? (["public"] as const) : []),
+    ...(categories.some((c) => c !== "dm") ? (["public"] as const) : []),
     ...(categories.includes("dm") ? (["dm"] as const) : []),
   ];
 };
@@ -66,6 +70,7 @@ type Settings = Pick<
   | "blockedRelays"
   | "allowInsecureEndpoints"
   | "limits"
+  | "zaps"
 >;
 
 /** Why the gateway may not open a relay that a user names, if so. */
@@ -97,7 +102,7 @@ export const watchedRelays = (
   config: Settings,
 ): WatchedRelays => {
   const { attached, nip65_read, dm_relays, extra, fallback } = sub.relays;
-  const enabled = enabledGroups(sub);
+  const enabled = enabledGroups(sub, config);
   const watch: WatchedRelays["watch"] = new Map();
   const leftOut: WatchedRelays["leftOut"] = new Map();
   const add = (

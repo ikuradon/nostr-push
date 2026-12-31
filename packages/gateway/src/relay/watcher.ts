@@ -58,6 +58,7 @@ import type { ConnRole, Store, SubscriptionRow } from "../db.ts";
 import type { Intake, Phase } from "../intake.ts";
 import type { Logger } from "../log.ts";
 import type { Metrics } from "../metrics.ts";
+import { categoriesOf } from "../opt-in.ts";
 import { KeySigner } from "../signer.ts";
 import type { Verifier } from "../verified.ts";
 import { type Guest, RelayConnection } from "./connection.ts";
@@ -100,13 +101,13 @@ const NAMED_AFTER_LEAVING = 3600;
 const OUTSIDE_PAGES = 3;
 
 /**
- * What outside relays are asked for: everything, or without reposts and reactions. What else
- * somebody chose is sorted here, so that no relay reads their settings from a filter.
+ * What outside relays are asked for: what is said, with reposts and reactions, or with zaps too. What
+ * else somebody chose is sorted here, so that a relay reads no more of their settings from a filter.
  */
-const WITH_TAPS = [...PUBLIC_KINDS].sort((a, b) => a - b);
-const WITHOUT_TAPS = WITH_TAPS.filter(
-  (k) => ![KIND.repost, KIND.genericRepost, KIND.reaction].includes(k as never),
-);
+const EVERYTHING = [...PUBLIC_KINDS].sort((a, b) => a - b);
+const without = (kinds: number[], ...left: number[]) => kinds.filter((k) => !left.includes(k));
+const WITH_TAPS = without(EVERYTHING, KIND.zapReceipt);
+const WITHOUT_TAPS = without(WITH_TAPS, KIND.repost, KIND.genericRepost, KIND.reaction);
 
 const BOTH: readonly FilterGroup[] = ["public", "dm"];
 
@@ -337,15 +338,15 @@ export interface Person {
 }
 
 /** The filter groups a subscription's categories need (`dm` only while `dm` is on). */
-const groupsOf = (sub: SubscriptionRow, dm: boolean): Map<FilterGroup, number[]> => {
+const groupsOf = (categories: Category[], dm: boolean): Map<FilterGroup, number[]> => {
   const out = new Map<FilterGroup, number[]>();
   const pub = new Set<number>();
-  for (const c of sub.preferences.categories as Category[]) {
+  for (const c of categories) {
     if (c === "dm") {
       if (dm) {
         out.set("dm", [...DM_KINDS]);
       }
-    } else if (c !== "zap") {
+    } else {
       for (const k of CATEGORY_KINDS[c] ?? []) {
         pub.add(k);
       }
@@ -986,13 +987,15 @@ export class RelayWatcher {
   /** The kinds a subscription is watched for here, by group. */
   #wants(sub: SubscriptionRow): Map<FilterGroup, number[]> {
     const { dm, externalDm } = this.#d.config;
-    const wants = groupsOf(sub, this.#outside ? externalDm : dm);
+    const categories = categoriesOf(sub.preferences, this.#d.config);
+    const wants = groupsOf(categories, this.#outside ? externalDm : dm);
     const here = this.#groups.get(sub.id) ?? BOTH;
     for (const [group, kinds] of wants) {
       if (!here.includes(group)) {
         wants.delete(group);
       } else if (this.#outside && group === "public") {
-        wants.set(group, kinds.every((k) => WITHOUT_TAPS.includes(k)) ? WITHOUT_TAPS : WITH_TAPS);
+        const holds = (set: number[]) => kinds.every((k) => set.includes(k));
+        wants.set(group, [WITHOUT_TAPS, WITH_TAPS].find(holds) ?? EVERYTHING);
       }
     }
     return wants;
@@ -1200,7 +1203,7 @@ export class RelayWatcher {
       this.#listsOf = new Map();
       const needs = new Map<string, { kinds: number[]; again: boolean }>();
       for (const sub of this.#subs.values()) {
-        const kinds = neededLists(sub);
+        const kinds = neededLists(sub, this.#d.config);
         this.#listsOf.set(sub.id, kinds);
         if (kinds.length > 0) {
           const n = needs.get(sub.pubkey) ?? { kinds: [], again: false };
@@ -1219,7 +1222,7 @@ export class RelayWatcher {
   #needing(pubkey: string, kind: number): SubscriptionRow[] {
     return [...(this.#devices.get(pubkey) ?? [])]
       .flatMap((id) => this.#subs.get(id) ?? [])
-      .filter((sub) => neededLists(sub).includes(kind));
+      .filter((sub) => neededLists(sub, this.#d.config).includes(kind));
   }
 
   /** The age of the oldest copy held of a person's list, if each of their subscriptions has one. */

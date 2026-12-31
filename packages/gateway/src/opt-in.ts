@@ -3,18 +3,39 @@
  * gateway offers is said here and nowhere else: the metadata follow it, and the check of every
  * create and change follows the metadata.
  */
-import { OPT_IN_CATEGORIES, type OptInCategory } from "@nostr-push/protocol";
+import {
+  type Category,
+  OPT_IN_CATEGORIES,
+  type OptInCategory,
+  type Preferences,
+} from "@nostr-push/protocol";
 import type { GatewayConfig } from "./config.ts";
+
+type Switches = Pick<GatewayConfig, "zaps">;
 
 /**
  * Under which settings a category is offered. It gets its entry with the code that judges its events
  * and not before: a client shows a switch for what it finds in the metadata, and one that does nothing
  * looks to its user like posts that nobody writes.
  */
-const OFFERED: Partial<Record<OptInCategory, (config: GatewayConfig) => boolean>> = {
+const OFFERED: Partial<Record<OptInCategory, (config: Switches) => boolean>> = {
+  zap: ({ zaps }) => zaps,
   // Judged from the event alone, so there is nothing that an operator would have to weigh.
   quote: () => true,
 };
 
-export const optInCategories = (config: GatewayConfig): OptInCategory[] =>
+export const optInCategories = (config: Switches): OptInCategory[] =>
   OPT_IN_CATEGORIES.filter((c) => OFFERED[c]?.(config) === true);
+
+/**
+ * The categories of a registration that count. One that the operator offers no longer stays in its
+ * settings, and nothing is asked or loaded for it.
+ */
+export const categoriesOf = (
+  { categories }: Pick<Preferences, "categories">,
+  config: Switches,
+): Category[] => {
+  const offered: readonly string[] = optInCategories(config);
+  const named: readonly string[] = OPT_IN_CATEGORIES;
+  return categories.filter((c) => !named.includes(c) || offered.includes(c));
+};

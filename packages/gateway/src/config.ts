@@ -45,6 +45,11 @@ export interface GatewayConfig {
    * document and the proof holds (NIP-WP "Bridges"). Off by default.
    */
   acceptBridges: boolean;
+  /**
+   * `ZAPS`: offer the `zap` category. For it the gateway loads the document of a user's lightning
+   * address, from a host this user names (NIP-WP "Zaps"). Off by default, but for a personal gateway.
+   */
+  zaps: boolean;
   /** Hosts, each with all below it, whose endpoints are refused unless `pushOrigins` names them. */
   refusedHosts: string[];
   /** Activation pushes of an hour that may be unanswered at one bridge nobody listed. */
@@ -701,6 +706,7 @@ export const makeConfig = (
     attachedRelays,
     pushOrigins: c.pushOrigins,
     acceptBridges,
+    zaps: c.zaps ?? c.owner !== undefined,
     refusedHosts: (c.refusedHosts ?? []).map(refusedHost),
     maxPendingPerBridge,
     access: c.access ?? "open",
@@ -852,6 +858,7 @@ export const loadConfig = (
     attachedRelays,
     pushOrigins,
     acceptBridges: flag("ACCEPT_BRIDGES", env.ACCEPT_BRIDGES, false),
+    zaps: flag("ZAPS", env.ZAPS, owner !== undefined),
     refusedHosts: list(env.REFUSED_HOSTS),
     maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
     ...(owner === undefined ? {} : { owner }),

@@ -72,7 +72,7 @@ const quotes = (e: TaggedEvent, recipient: string): boolean =>
 /**
  * The category an event has for `recipient`, or `undefined` if it is no candidate.
  * Events authored by the recipient never notify. Zap receipts are returned as `zap`
- * candidates; full NIP-57 validation is the caller's job. Give the `content` too: without it a
+ * candidates; full NIP-57 validation is the caller's job, and so is the look at who sent it. Give the `content` too: without it a
  * dislike cannot be told from a reaction. `on`: the recipient's categories. Only with `quote` among
  * them is a quote one, otherwise it is the mention it is for everybody else.
  */
@@ -91,7 +91,8 @@ const classify = (
   e: TaggedEvent & Partial<Pick<NostrEvent, "content">>,
   recipient: string,
 ): Category | undefined => {
-  if (e.pubkey === recipient) {
+  // Who signed a receipt is a server, which can be the recipient's own. Who sent the zap it says inside.
+  if (e.pubkey === recipient && e.kind !== KIND.zapReceipt) {
     return undefined;
   }
   const ps = pTags(e);

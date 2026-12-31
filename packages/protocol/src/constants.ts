@@ -24,6 +24,12 @@ export const KIND = {
   nip9aSubscription: 30390,
 } as const;
 
+/**
+ * The request to pay for a zap (NIP-57). It is never published: it stands in the receipt. Not in `KIND`,
+ * which every client carries whole.
+ */
+export const ZAP_REQUEST = 9734;
+
 export const CATEGORIES = ["dm", "reply", "mention", "repost", "reaction", "zap"] as const;
 /** `quote` stands apart from the list: a gateway tells it only to whom asks for it by name. */
 export type Category = (typeof CATEGORIES)[number] | "quote";
@@ -84,6 +90,7 @@ export const PUBLIC_KINDS: readonly number[] = [
   KIND.repost,
   KIND.genericRepost,
   KIND.reaction,
+  KIND.zapReceipt,
   KIND.longForm,
 ];
 

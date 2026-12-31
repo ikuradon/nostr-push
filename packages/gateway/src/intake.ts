@@ -1,7 +1,7 @@
 /**
  * Evaluates one event for one subscription and commits the result durably
  * (GUIDE §1.3, §1.4, §1.6, §1.8): classification, read authorisation, preferences, mutes,
- * freshness, then seen id + queued push (+ live checkpoint) in one transaction.
+ * freshness, for a zap its receipt, then seen id + queued push (+ live checkpoint) in one transaction.
  */
 import {
   type Category,
@@ -9,6 +9,7 @@ import {
   type EventPayload,
   expirationOf,
   type FilterGroup,
+  firstTag,
   fromFor,
   groupOfCategory,
   isProtected,
@@ -23,8 +24,10 @@ import type { ConnRole, Store, StormClass, SubscriptionRow } from "./db.ts";
 import type { Logger } from "./log.ts";
 import type { Metrics } from "./metrics.ts";
 import { mutesPost, oncePerEvent } from "./mutes.ts";
+import { categoriesOf } from "./opt-in.ts";
 import type { PrivateMuteCache } from "./private-mutes.ts";
 import { ANONYMOUS, type ReadPolicy } from "./read-policy.ts";
+import { readZap, type Zap } from "./zap-receipt.ts";
 
 const TWO_DAYS = 2 * 86400;
 /** For how long registrations are judged before everything else gets a turn (ms). */
@@ -83,6 +86,10 @@ export type Outcome =
   | "muted"
   | "suppressed"
   | "stale"
+  /** A zap receipt that does not hold: what it says, or who signed it. */
+  | "zap-invalid"
+  /** A zap receipt that cannot be checked: no lightning address, or its server gave no document. */
+  | "zap-unchecked"
   /** Past its NIP-40 expiration. */
   | "event-expired"
   /** The subscription is no longer active, or the relay that called was taken away. */
@@ -119,6 +126,8 @@ export interface IntakeDeps {
   policy: ReadPolicy;
   /** Whether an anonymous read finds the event on the relay (GUIDE §1.6). */
   anonymousLookup: (relay: string, id: string) => Promise<boolean>;
+  /** Whether `pubkey` signs the receipts of a user's zaps; `undefined`: that cannot be found out. */
+  signsZaps: (sub: SubscriptionRow, pubkey: string) => Promise<boolean | undefined>;
   metrics: Metrics;
   logger: Logger;
   /** Called after a push was queued. */
@@ -178,7 +187,8 @@ export class Intake {
     if (store.isSeen(sub.id, event.id)) {
       return "duplicate";
     }
-    const category = classifyEvent(event, sub.pubkey, sub.preferences.categories);
+    const categories = categoriesOf(sub.preferences, config);
+    const category = classifyEvent(event, sub.pubkey, categories);
     if (!category || groupOfCategory(category) !== ctx.group) {
       this.#commitSeen(ctx, event.id);
       return "not-candidate";
@@ -228,7 +238,23 @@ export class Intake {
       return "denied";
     }
 
-    const filtered = this.#filter(sub, category, event);
+    if (!categories.includes(category)) {
+      this.#commitSeen(ctx, event.id);
+      return "filtered";
+    }
+    const zap = category === "zap" ? readZap(event) : undefined;
+    if (category === "zap" && zap?.to !== sub.pubkey) {
+      this.#commitSeen(ctx, event.id);
+      return "zap-invalid";
+    }
+    if (zap?.request.pubkey === sub.pubkey) {
+      // The user's own, as other events of theirs.
+      this.#commitSeen(ctx, event.id);
+      return "not-candidate";
+    }
+    // Who sent it and what they say: a receipt is signed by a server, and the zap is in it.
+    const said = zap?.request ?? event;
+    const filtered = this.#filter(sub, category, event.id, said);
     if (filtered) {
       this.#commitSeen(ctx, event.id);
       return filtered;
@@ -264,6 +290,19 @@ export class Intake {
       return "stale";
     }
 
+    if (zap) {
+      // Last of all, or anybody could have the server at the address asked for nothing.
+      const signed = await this.#d.signsZaps(sub, event.pubkey);
+      await this.turn();
+      if (store.isSeen(sub.id, event.id)) {
+        return "duplicate";
+      }
+      if (!signed) {
+        this.#commitSeen(ctx, event.id);
+        return signed === false ? "zap-invalid" : "zap-unchecked";
+      }
+    }
+
     const { isPublic } = ctx;
     if (typeof isPublic !== "boolean" && isPublic && category !== "dm" && !protectedEvent) {
       anonymousReadable = await (isPublic === "ask"
@@ -289,31 +328,36 @@ export class Intake {
     if (category !== "dm") {
       payload.created_at = event.created_at;
       if (anonymousReadable && !protectedEvent) {
-        payload.from = event.pubkey;
-        const preview = previewOf(event);
+        // Some clients sign a zap without a name with a key made for it, and say so.
+        if (!zap || !firstTag(said, "anon")) {
+          payload.from = said.pubkey;
+        }
+        const preview = previewOf(said);
         if (preview !== undefined) {
           payload.preview = preview;
         }
+        if (zap) {
+          payload.amount = Math.floor(zap.msats / 1000);
+        }
       }
     }
-    const outcome = this.#commitPush(ctx, event.id, category, payload, expiration);
+    const outcome = this.#commitPush(ctx, event.id, category, payload, expiration, zap);
     if (outcome === "queued") {
       this.#d.onQueued();
     }
     return outcome;
   }
 
+  /** `event` is what somebody said, which for a zap is not the event of this `id`. */
   #filter(
     sub: SubscriptionRow,
     category: Category,
+    id: string,
     event: NostrEvent,
   ): "filtered" | "muted" | "suppressed" | undefined {
     const { store } = this.#d;
     const prefs = sub.preferences;
-    if (!prefs.categories.includes(category)) {
-      return "filtered";
-    }
-    if (store.isSuppressed(sub.id, event.id)) {
+    if (store.isSuppressed(sub.id, id)) {
       return "suppressed";
     }
     if (category === "dm") {
@@ -367,7 +411,8 @@ export class Intake {
     category: Category,
     payload: EventPayload,
     expiration: number,
-  ): "queued" | "coalesced" | "expired" {
+    zap: Zap | undefined,
+  ): "queued" | "coalesced" | "expired" | "duplicate" {
     const { store, config } = this.#d;
     const now = ctx.receivedAt;
     const { burstLimit, burstWindowSeconds } = config.timing;
@@ -389,6 +434,14 @@ export class Intake {
       const role = advances(ctx);
       if (role) {
         store.advanceCheckpoint(sub.id, ctx.relay, ctx.group, role, now);
+      }
+      if (zap) {
+        // Beside the ids, and as long as these: a server may publish a receipt again, with another id.
+        const payment = `zap:${zap.paymentHash}`;
+        if (store.isSeen(sub.id, payment)) {
+          return "duplicate";
+        }
+        store.markSeen(sub.id, payment, now);
       }
       const storm = store.getStorm(sub.id, cls);
       const inWindow = storm !== undefined && now < storm.window_start + burstWindowSeconds;

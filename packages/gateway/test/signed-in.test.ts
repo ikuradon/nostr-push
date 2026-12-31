@@ -1,25 +1,17 @@
 /** A personal gateway that signs in at relays as the one person it is for (GUIDE §1.15). */
-import {
-  type Diagnostics,
-  finalizeEvent,
-  generateSecretKey,
-  getPublicKey,
-  unixNow,
-} from "@nostr-push/protocol";
+import { type Diagnostics, finalizeEvent, unixNow } from "@nostr-push/protocol";
 import { TEST_SECRET_KEYS } from "@nostr-push/protocol/fixtures";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ConfigInput } from "../src/config.ts";
 import type { GatewayOptions } from "../src/gateway.ts";
 import { note, sleep, waitFor } from "./support/harness.ts";
-import { asked, listOf, mention, on, outsideWorld, type Person } from "./support/outside.ts";
-import type { TestRelay } from "./support/relay.ts";
+import { asked, listOf, mention, on } from "./support/outside.ts";
+import { personalWorld, pk, sk } from "./support/person.ts";
 import { MadeUpSigner } from "./support/signer.ts";
 
-const world = outsideWorld();
-const { relay, diagnostics, at, told } = world;
+const { world, relay, membersOnly, diagnostics, at, told, me, wrap, ...they } = personalWorld();
+const { stateAt, becomes, test, questions } = they;
 
-const sk = TEST_SECRET_KEYS.alice;
-const pk = getPublicKey(sk);
 let signer: MadeUpSigner;
 /** Seconds that the gateway's clock runs ahead. */
 let ahead: number;
@@ -31,42 +23,6 @@ beforeEach(() => {
 const options = (): GatewayOptions => ({ signer, now: () => unixNow() + ahead });
 const settings = (over: ConfigInput = {}): ConfigInput => on({ owner: pk, ...over });
 const start = (over: ConfigInput = {}) => world.h.start(settings(over), options());
-
-/** The person, with relays for posts and for messages. */
-const me = async (
-  posts: TestRelay[],
-  messages: TestRelay[],
-  relays: Record<string, unknown> = {},
-): Promise<Person> => {
-  const device = `phone${world.next()}`;
-  const s = await world.h.subscribe(sk, await world.h.push.device(device), {
-    preferences: { categories: ["mention", "dm"], public_mute_list: false },
-    relays: { nip65_read: posts.length > 0, dm_relays: messages.length > 0, ...relays },
-    lists: [listOf(sk, posts), listOf(sk, messages, unixNow(), 10050)],
-  });
-  return { ...s, sk, pk, device };
-};
-const wrap = () => note(generateSecretKey(), [["p", pk]], "sealed", unixNow() - 1000, 1059);
-const stateAt = async (p: Person, r: TestRelay, g: "public" | "dm") => {
-  const o = await at(p, r);
-  return [o?.state[g], o?.message];
-};
-const becomes = (p: Person, r: TestRelay, g: "public" | "dm", state: string) =>
-  waitFor(async () => (await stateAt(p, r, g))[0] === state, 8000, `${g} ${state}`);
-const test = (p: Person) => world.h.bearer(p.token, "POST", `/subscriptions/${p.id}/test`);
-const questions = (result: string): number =>
-  Number(
-    new RegExp(`nostr_push_signer_questions_total{result="${result}"} (\\d+)`).exec(
-      world.h.gateway.metricsText(),
-    )?.[1] ?? 0,
-  );
-
-/** Shows posts and messages only to whoever is signed in. */
-const membersOnly = async (): Promise<TestRelay> => {
-  const r = await relay();
-  r.authRequiredForAll = true;
-  return r;
-};
 
 describe("signed in as the person", () => {
   it("their messages ring, from a relay that shows them to nobody else", async () => {
@@ -271,6 +227,24 @@ describe("a signer that does not do what it should", () => {
     ahead = 1000;
     await becomes(p, r, "dm", "quiet");
     expect(signer.asked).toHaveLength(3);
+  });
+
+  it("silent: a relay that hangs up on whoever does not sign in makes no wait shorter", async () => {
+    const r = await relay();
+    signer.does = "hold";
+    await start(quick);
+    await me([], [r]);
+    await waitFor(() => questions("silent") === 1);
+    r.dropConnections();
+    ahead = 310;
+    await waitFor(() => questions("silent") === 2);
+    r.dropConnections();
+    await sleep(200);
+    ahead = 800;
+    await sleep(1000);
+    expect(signer.asked).toHaveLength(2);
+    ahead = 1000;
+    await waitFor(() => questions("silent") === 3);
   });
 
   it("a no holds until the person is there, whatever the relay does", async () => {

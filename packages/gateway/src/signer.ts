@@ -19,6 +19,10 @@ export interface AuthSigner {
    * as no answer. The challenge is the relay's and not for a log.
    */
   signIn(relay: string, challenge: string): Promise<unknown>;
+  /** False while no question would get to it: then it is asked none. Absent: it is always there. */
+  readonly reachable?: boolean;
+  /** Its person is at their device now. */
+  userIsThere?(): void;
 }
 
 /** The person behind the signer said no. They are not asked again until they are there. */

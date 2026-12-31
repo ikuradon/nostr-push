@@ -249,10 +249,14 @@ export class RelayConnection {
     return this.#opts.guest ? this.#opts.guest.patience.waits || this.signerWaits : this.#retry > 0;
   }
 
-  /** A person's signer is not to be asked now, so there is nothing to connect for. */
+  /**
+   * A person's signer is not to be asked now, so there is nothing to connect for. Each connection brings a
+   * new challenge, but that is our doing: at a relay that hangs up on whoever does not sign in, it would
+   * end every wait after five minutes.
+   */
   get signerWaits(): boolean {
     const { signIn } = this.#opts;
-    return signIn?.sparing === true && !signIn.may(true);
+    return signIn?.sparing === true && !signIn.may(false);
   }
 
   /** True when REQs may be sent (the socket is open). */

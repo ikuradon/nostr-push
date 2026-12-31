@@ -103,6 +103,18 @@ export interface CallbackBodyRow {
   received_at: number;
 }
 
+/** The remote signer of a person (NIP-46): what a personal gateway needs to ask it again after a start. */
+export interface PairingRow {
+  /** As whom it signs. */
+  pubkey: string;
+  /** The secret key the signer knows this gateway by, sealed with the gateway's own (`pairing.ts`). */
+  client_key: string;
+  /** The key the signer talks with, which may be another one than the person's. */
+  signer: string;
+  relays: string[];
+  created_at: number;
+}
+
 export interface CheckpointRow {
   sub_id: string;
   relay: string;
@@ -128,7 +140,7 @@ export interface CheckpointRow {
 export type ConnRole = "anon" | "anon-b" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /** How long a statement waits for a lock that another connection holds. */
 const BUSY_MS = 5000;
@@ -216,6 +228,13 @@ CREATE TABLE IF NOT EXISTS callback_bodies (
   body TEXT NOT NULL, received_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS callback_bodies_callback ON callback_bodies(sub_id, relay);
+CREATE TABLE IF NOT EXISTS pairings (
+  pubkey TEXT PRIMARY KEY, client_key TEXT NOT NULL, signer TEXT NOT NULL, relays TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sign_in_refusals (
+  pubkey TEXT NOT NULL, relay TEXT NOT NULL, PRIMARY KEY (pubkey, relay)
+);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -279,6 +298,7 @@ export class Store {
    * 5 → 6: the tables for NIP-9A callbacks, which `SCHEMA` has made by then.
    * 6 → 7: subscriptions gain `proven`. Which of the older ones came with a proof nobody noted;
    * their bridges stand in `PUSH_ORIGINS`, and the sender asks there as well.
+   * 7 → 8: the tables for remote signers, which `SCHEMA` has made by then.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -549,6 +569,70 @@ export class Store {
       this.db.prepare("DELETE FROM subscriptions WHERE id = ?").run(id);
     });
     this.emptyLog();
+  }
+
+  // --- signers ---------------------------------------------------------------------------
+
+  /** In place of the signer before, whose noes do not count for this one. */
+  savePairing(p: PairingRow): void {
+    this.tx(() => {
+      this.#dropPairing(p.pubkey);
+      this.db
+        .prepare(
+          "INSERT INTO pairings (pubkey, client_key, signer, relays, created_at) VALUES (?,?,?,?,?)",
+        )
+        .run(p.pubkey, p.client_key, p.signer, JSON.stringify(p.relays), p.created_at);
+    });
+    this.emptyLog();
+  }
+
+  getPairing(pubkey: string): PairingRow | undefined {
+    const r = this.db.prepare("SELECT * FROM pairings WHERE pubkey = ?").get(pubkey) as
+      | (Omit<PairingRow, "relays"> & { relays: string })
+      | undefined;
+    return r && { ...r, relays: JSON.parse(r.relays) as string[] };
+  }
+
+  /** Everybody a signer is kept for. */
+  pairedPubkeys(): string[] {
+    const rows = this.db.prepare("SELECT pubkey FROM pairings").all() as { pubkey: string }[];
+    return rows.map((r) => r.pubkey);
+  }
+
+  /** The signer wants to be asked at other relays from now on. */
+  setPairingRelays(pubkey: string, relays: readonly string[]): void {
+    this.db
+      .prepare("UPDATE pairings SET relays = ? WHERE pubkey = ?")
+      .run(JSON.stringify(relays), pubkey);
+  }
+
+  deletePairing(pubkey: string): void {
+    this.tx(() => this.#dropPairing(pubkey));
+    this.emptyLog();
+  }
+
+  #dropPairing(pubkey: string): void {
+    this.db.prepare("DELETE FROM pairings WHERE pubkey = ?").run(pubkey);
+    this.db.prepare("DELETE FROM sign_in_refusals WHERE pubkey = ?").run(pubkey);
+  }
+
+  /** Whether the person said no to a sign-in at this relay when they were last asked. */
+  signInRefused(pubkey: string, relay: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM sign_in_refusals WHERE pubkey = ? AND relay = ?")
+        .get(pubkey, relay) !== undefined
+    );
+  }
+
+  setSignInRefused(pubkey: string, relay: string, refused: boolean): void {
+    this.db
+      .prepare(
+        refused
+          ? "INSERT OR IGNORE INTO sign_in_refusals (pubkey, relay) VALUES (?, ?)"
+          : "DELETE FROM sign_in_refusals WHERE pubkey = ? AND relay = ?",
+      )
+      .run(pubkey, relay);
   }
 
   // --- private mutes ---------------------------------------------------------------------

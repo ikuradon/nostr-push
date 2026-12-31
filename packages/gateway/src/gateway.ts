@@ -183,6 +183,7 @@ export class Gateway {
     });
     this.signIns = new SignIns({
       serves: (pubkey) => pubkey === config.owner,
+      refusals: this.store,
       now: this.now,
       timeoutMs: config.timing.signerTimeoutSeconds * 1000,
       onQuestion: (result) => this.metrics.inc("nostr_push_signer_questions_total", { result }),

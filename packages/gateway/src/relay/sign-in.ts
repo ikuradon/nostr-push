@@ -65,25 +65,35 @@ const checked = (
   return { id, pubkey, created_at, kind, tags, content, sig };
 };
 
-/** Asks a signer once. */
+const REFUSED = "your signer refused to sign in at this relay";
+
+/** Asks a signer once. `onLate`: what it said after all, when nobody waited for it any more. */
 export const askSigner = async (
   signer: AuthSigner,
   relay: string,
   challenge: string,
   timeoutMs: number,
+  onLate: (result: "signed" | "refused") => void = () => {},
 ): Promise<NostrEvent> => {
   let timer: NodeJS.Timeout | undefined;
+  const asked = signer.signIn(relay, challenge);
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("late")), timeoutMs);
+    timer = setTimeout(() => {
+      reject(new Error("late"));
+      asked.then(
+        () => onLate("signed"),
+        (e: unknown) => e instanceof SignerRefused && onLate("refused"),
+      );
+    }, timeoutMs);
     timer.unref();
   });
   let answer: unknown;
   try {
-    answer = await Promise.race([signer.signIn(relay, challenge), late]);
+    answer = await Promise.race([asked, late]);
   } catch (e) {
     // Not its words: they may name the signer, or what it was asked.
     throw e instanceof SignerRefused
-      ? new SignInFailed("refused", "your signer refused to sign in at this relay")
+      ? new SignInFailed("refused", REFUSED)
       : new SignInFailed("silent", "your signer did not answer");
   } finally {
     clearTimeout(timer);
@@ -127,6 +137,7 @@ const LONGEST_WAIT = 6 * 3600;
 const AT_ONCE = 6;
 const REFILL = 600;
 
+const UNREACHABLE = "your signer cannot be reached: none of its relays answers";
 const TOO_OFTEN = "this relay asks for a sign-in more often than your signer is asked here";
 const NOT_TAKEN = "the relay did not take the sign-in";
 /** A challenge is a random word. Something longer is for the signer's owner to wonder about. */
@@ -141,7 +152,7 @@ const TOO_LONG = "what this relay wants signed is too long for a sign-in";
 export class PersonSignIn implements SignIn {
   readonly sparing = true;
   readonly #signer: AuthSigner;
-  readonly #d: SignInDeps;
+  readonly #d: PersonDeps;
   /** The question that has no answer yet, also if the relay has gone meanwhile. */
   #open: Promise<unknown> | undefined;
   #left = AT_ONCE;
@@ -149,21 +160,29 @@ export class PersonSignIn implements SignIn {
   #askedAt = Number.NEGATIVE_INFINITY;
   #wait = 0;
   #until = 0;
-  #refused = false;
+  #refused: boolean;
   #there = false;
+  /** An answer came too late, and was followed by another question at once. */
+  #hurried = false;
   #why = "";
 
-  constructor(signer: AuthSigner, deps: SignInDeps) {
+  constructor(signer: AuthSigner, deps: PersonDeps) {
     this.#signer = signer;
     this.#d = deps;
     this.#filledAt = deps.now();
+    this.#refused = deps.refused;
+    this.#why = deps.refused ? REFUSED : "";
   }
 
   get message(): string {
-    return this.#why || TOO_OFTEN;
+    return this.#signer.reachable === false ? UNREACHABLE : this.#why || TOO_OFTEN;
   }
 
   may(fresh: boolean): boolean {
+    if (this.#signer.reachable === false) {
+      // It would never hear of it. That is no silence of its person, and no reason to wait for longer.
+      return false;
+    }
     if (this.#there) {
       return true;
     }
@@ -195,7 +214,8 @@ export class PersonSignIn implements SignIn {
     }
     this.#left = Math.max(0, this.#left - 1);
     this.#askedAt = this.#d.now();
-    const question = askSigner(this.#signer, relay, challenge, this.#d.timeoutMs);
+    const { timeoutMs } = this.#d;
+    const question = askSigner(this.#signer, relay, challenge, timeoutMs, (r) => this.#late(r));
     this.#open = question.then(
       () => this.#ended("signed"),
       (e: unknown) => {
@@ -211,6 +231,7 @@ export class PersonSignIn implements SignIn {
     if (accepted) {
       this.#wait = 0;
       this.#until = 0;
+      this.#hurried = false;
       this.#why = "";
     } else {
       this.#failed(NOT_TAKEN);
@@ -224,8 +245,29 @@ export class PersonSignIn implements SignIn {
 
   #ended(result: "signed" | SignInFailed["reason"]): void {
     this.#open = undefined;
-    this.#refused = result === "refused";
+    this.#setRefused(result === "refused");
     this.#d.onQuestion(result);
+  }
+
+  /**
+   * An answer to a question that was given up. Its person has found their phone, so they are asked anew at
+   * once, once: a signer that is always late would be asked in a circle. A no is a no.
+   */
+  #late(result: "signed" | "refused"): void {
+    if (result === "refused") {
+      this.#setRefused(true);
+      this.#why = REFUSED;
+    } else if (!this.#hurried) {
+      this.#hurried = true;
+      this.#until = 0;
+    }
+  }
+
+  #setRefused(refused: boolean): void {
+    if (this.#refused !== refused) {
+      this.#refused = refused;
+      this.#d.onRefused(refused);
+    }
   }
 
   #failed(why: string): void {
@@ -243,16 +285,33 @@ export interface SignInDeps {
   onQuestion: (result: "signed" | SignInFailed["reason"]) => void;
 }
 
+interface PersonDeps extends SignInDeps {
+  /** They said no here before the last start. */
+  refused: boolean;
+  onRefused: (refused: boolean) => void;
+}
+
+/** Where people said no, so that no start of the gateway asks them once more. */
+export interface Refusals {
+  signInRefused(pubkey: string, relay: string): boolean;
+  setSignInRefused(pubkey: string, relay: string, refused: boolean): void;
+}
+
+interface SignInsDeps extends SignInDeps {
+  serves: (pubkey: string) => boolean;
+  refusals: Refusals;
+}
+
 /**
  * The signers of the people a gateway may sign in as. That is one person today, and nothing here counts
  * on it. Whoever comes, changes or goes is told on (`onChange`), and what was signed in as them ends.
  */
 export class SignIns {
-  readonly #d: SignInDeps & { serves: (pubkey: string) => boolean };
+  readonly #d: SignInsDeps;
   readonly #people = new Map<string, { signer: AuthSigner; at: Map<string, PersonSignIn> }>();
   onChange: (pubkey: string) => void = () => {};
 
-  constructor(deps: SignInDeps & { serves: (pubkey: string) => boolean }) {
+  constructor(deps: SignInsDeps) {
     this.#d = deps;
   }
 
@@ -282,14 +341,24 @@ export class SignIns {
     if (!person) {
       return undefined;
     }
-    const known = person.at.get(relay) ?? new PersonSignIn(person.signer, this.#d);
-    person.at.set(relay, known);
+    let known = person.at.get(relay);
+    if (!known) {
+      const { refusals } = this.#d;
+      known = new PersonSignIn(person.signer, {
+        ...this.#d,
+        refused: refusals.signInRefused(pubkey, relay),
+        onRefused: (refused) => refusals.setSignInRefused(pubkey, relay, refused),
+      });
+      person.at.set(relay, known);
+    }
     return known;
   }
 
   /** The person is at their device: what their signer left open or refused is asked again now. */
   userIsThere(pubkey: string): void {
-    for (const signIn of this.#people.get(pubkey)?.at.values() ?? []) {
+    const person = this.#people.get(pubkey);
+    person?.signer.userIsThere?.();
+    for (const signIn of person?.at.values() ?? []) {
       signIn.userIsThere();
     }
   }

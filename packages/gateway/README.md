@@ -26,7 +26,7 @@ node --env-file=.env packages/gateway/dist/main.js
   (`PRAGMA user_version`; see `#migrate`). Schema 4 rewrites a stored legacy `from: none`
   (category off) as the category left out, as a create or PATCH now stores it (GUIDE §1.3).
   Schema 5 keeps the storm counters by class, schema 6 adds the NIP-9A callbacks, schema 8
-  the remote signer of a personal gateway. An older gateway does not work on an upgraded
+  the remote signer and the setup page of a personal gateway. An older gateway does not work on an upgraded
   file: copy the database before an update (see **Backup**) to be able to go back.
 - **Relays** (`src/relay`): per attached relay one **privileged** connection that answers
   NIP-42 `AUTH` as the gateway key (restricted kinds `1059`/`4`, plus `PRIVILEGED_PUBLIC_KINDS`
@@ -502,7 +502,8 @@ available in CI.
 - **HTTP metrics.** `nostr_push_http_requests_total{route,method,status}`: the route is the
   registered pattern (`/v1/subscriptions/:id`, never an id; `unmatched` for none), so `429`s
   from the rate limit and from limits show per route.
-- **Admin CLI** (`nostr-push-admin`, `dist/admin-main.js`; no HTTP admin surface): `stats`,
+- **Admin CLI** (`nostr-push-admin`, `dist/admin-main.js`; no HTTP admin surface but the setup page of **A
+  gateway for one person**, which has commands of its own): `stats`,
   `list [--pubkey <hex>]` (one JSON line each, endpoint origin only), `delete <id>...` or
   `delete --pubkey <hex>`, and `clear-private-mutes`, on `--db <path>`, else `DB_PATH`. Safe while the gateway runs (SQLite
   WAL, busy timeout): a deleted subscription answers `404` at once and is taken off the relays
@@ -541,7 +542,7 @@ available in CI.
   `dist` the deploy copies), runs as the image's `node` user with the application read-only,
   and keeps the database in the `/data` volume (`DB_PATH=/data/gateway.sqlite`: an env file
   made from `.env.example` must leave `DB_PATH` out). Nothing is
-  baked in: keys and `LOG_SALT` come from the environment at run time, and `.dockerignore`
+  baked in: keys and `LOG_SALT` come from the environment at run time (a personal gateway makes its own), and `.dockerignore`
   keeps `.env` files and databases out of the build context. The health check calls `/healthz`.
 - **Backup.** `sqlite3 gateway.sqlite "VACUUM INTO '/backup/gateway-<date>.sqlite'"` from a
   separate connection is safe on the live database (the image has no `sqlite3`; there, use
@@ -662,17 +663,59 @@ members of a relay read (GUIDE §1.15).
 MODE=personal
 # Your public key.
 OWNER=npub1…
+# Where your phone and your browser reach it. It has to be https:.
+GATEWAY_ORIGIN=https://push.example.com
 # Relays see it, and the page at GATEWAY_ORIGIN shows it.
 OPERATOR_CONTACT=mailto:you@example.com
-# Or nothing: then it signs in nowhere.
-OWNER_KEY_FILE=/run/secrets/owner.key
+# Behind a proxy of your own.
+TRUST_PROXY=1
 ```
 
-and the keys, `GATEWAY_ORIGIN` and `LOG_SALT` as for every gateway. The switches of the other modes stay
-out: this one turns on what it needs, and does not start with settings that say otherwise.
-`ATTACHED_RELAYS` and `PUSH_ORIGINS` may stay empty. Only `OWNER` can register, ten browsers and phones at
-most, in a database that nobody else is in. A second account is a second gateway, with a database and a
-`GATEWAY_SECRET_KEY` of its own.
+That is all it needs. The switches of the other modes stay out: this one turns on what it needs, and does
+not start with settings that say otherwise. `ATTACHED_RELAYS` and `PUSH_ORIGINS` may stay empty. Only `OWNER`
+can register, ten browsers and phones at most, in a database that nobody else is in. A second account is
+a second gateway, with a database and keys of its own.
+
+**Setting it up.** The program prints a code when it starts (`docker logs`). Open `/setup` at your address and
+enter it. The page pairs your signer, shows your relays with what each of them does, and has the address of
+the gateway to scan with your phone. A proxy in front has to pass on `/setup` and what is below it, beside
+`/`, `/v1/` and `/.well-known/nostr-push.json`.
+
+- The code works until a signer is paired, and each start until then prints a new one. After that the page
+  opens with your signature (a browser with an extension that signs, NIP-07), or with a new code from
+  `setup-code` below, which is good for an hour and for one time. Whoever is in stays in for an hour.
+- The page says to nobody whose gateway it is before they are in. Five codes a minute from one address.
+- Whoever has the code can see your relays, end the pairing and delete everything. They cannot give the
+  right to sign in to anybody else: only a signer of `OWNER` can be paired.
+
+The same without a browser, with the settings of the gateway in the environment (`docker exec` has them):
+
+```sh
+docker exec <container> node dist/admin-main.js status
+docker exec <container> node dist/admin-main.js setup-code
+docker exec <container> node dist/admin-main.js pair 'bunker://…'
+docker exec -t <container> node dist/admin-main.js pair --relay wss://relay.example.com   # shows a code to scan
+docker exec <container> node dist/admin-main.js unpair
+```
+
+**Its keys** (`GATEWAY_SECRET_KEY`, the VAPID pair, `LOG_SALT`) it makes itself at the first start, unless you
+set them. They lie beside the database, in `/data/gateway.sqlite.keys` in the image, and only the
+gateway's user can read them and the database. **Keep the volume.** With an empty one it is a new gateway:
+each phone and browser has to register anew, the signer has to be paired anew, and the old gateway stays in
+your signer's list until you take it out. **Back up both files together** (see **Backup** for the
+database), or none: with one of them alone the phones have to register anew all the same. Treat the two
+together like a password. The key of the pairing is in the database, sealed with a key from the other
+file, so whoever has both can sign in to relays as you until you end that at your signer. They can
+neither write as you nor open your messages.
+
+**How your phone finds it, and why it can trust it.** Your app asks for the address, `https://push.example.com`,
+typed or scanned from the page. There is nothing secret in the code: it is the address and nothing more. Your
+app knows the gateway by its certificate, so do not go on if it warns you of that. The gateway knows you by
+your signature: whatever somebody else asks for, they get `403 closed`. Nothing it says to the public names
+you, neither its description nor its pages or its errors; `GATEWAY_NAME` and `OPERATOR_CONTACT` are public, so
+do not write there who you are if you would rather not. A phone app gets its pushes through a bridge of
+its publisher. Without `PUSH_ORIGINS` every bridge and every browser is taken, once the device has answered
+a first push. If you set `PUSH_ORIGINS`, name the bridge there or set `ACCEPT_BRIDGES=1`.
 
 In the client turn on direct messages, the relays of your list, those of your messages (`dm_relays`), and up
 to ten more (`extra`). The managed API of the SDK in this repository turns on the relays of your list only;
@@ -681,17 +724,17 @@ for messages an app needs `NostrPushClient` with `relays: { dm_relays: true }`.
 **What to sign in with.** There are two ways, and only one of them at a time.
 
 **A remote signer (NIP-46) is the better one**: your key stays where it is, you see what is asked for, and you
-can take the right back. The gateway asks it for the permission `sign_event:22242`, to sign in at
+can take the right back. Pair it on the setup page or with `pair`, in one of two ways. Either the signer
+shows an address (`bunker://…`) and you paste it; it brings the signer's relays along. Or the gateway shows
+one (`nostrconnect://…`), as a code to scan and as text; then you name a relay that your signer uses, and
+`SIGNER_RELAYS` can name some that the page proposes. The gateway asks the signer for the permission `sign_event:22242`, to sign in at
 relays, and for nothing else. Do not allow it more, above all not `nip44_decrypt`: the gateway would not
 use it, but whoever gets into its machine could open your messages with it. The gateway keeps the key
 that the signer knows it by, sealed with `GATEWAY_SECRET_KEY`, the signer's key and its relays. Whoever
 has the database *and* `GATEWAY_SECRET_KEY` can sign in as you until you end the pairing at the signer. A
 new `GATEWAY_SECRET_KEY` ends it here.
 
-**There is no page and no command to pair with yet.** So far only a program that embeds the gateway can do
-it, with `gateway.pairings`: `pair` for a `bunker://` address, `offer` for a `nostrconnect://` one, `unpair`.
-
-**Until then there is `OWNER_KEY_FILE`**, a file with your secret key (`nsec1…` or 64 hex digits). **Whoever
+**The other way is `OWNER_KEY_FILE`**, a file with your secret key (`nsec1…` or 64 hex digits). **Whoever
 gets this file is you: they can write as you, read your messages, and nothing you do takes that back, for
 ever.** So does whoever gets into the machine, or into a backup that holds the file. Try it with an
 account made for that first, and think twice before you do it with yours. If you do:
@@ -699,7 +742,7 @@ account made for that first, and think twice before you do it with yours. If you
 ```sh
 umask 077; cat > owner.key      # paste the key, Enter, Ctrl-D: it is in no shell history
 chmod 400 owner.key; sudo chown 1000 owner.key      # the user of the Docker image
-docker run … -v "$PWD/owner.key:/run/secrets/owner.key:ro" …
+docker run … -v "$PWD/owner.key:/run/secrets/owner.key:ro" -e OWNER_KEY_FILE=/run/secrets/owner.key …
 ```
 
 The gateway does not start with a file that others can read, or with the key of somebody else than `OWNER`.
@@ -723,16 +766,22 @@ it. Each question runs out after five minutes, so there is one for each relay at
 
 **When it does not work** the diagnostics of your client say `auth-required` with the reason: "you have given this
 server no signer", "your signer did not answer", "your signer cannot be reached" (none of its relays answers),
-"your signer refused", or what the relay said. Posts that need no sign-in go on ringing. "Send a test
-notification" tries again at once: have the signer open when you tap it, an answer counts for 20 seconds.
-By itself the gateway tries after 5 minutes, then twice as long each time, up to 6 hours, and after a "no"
+"your signer refused", or what the relay said. The setup page calls that "needs you". Posts that need no
+sign-in go on ringing. "Send a test notification" and "Ask my signer again" on the page try at once: have the
+signer open when you tap, an answer counts for 20 seconds. By itself the gateway tries after 5 minutes, then twice as long each time, up to 6 hours, and after a "no"
 never. `nostr_push_signer_questions_total` counts how it went.
 
-**To end it** with a signer, end the pairing here: the key it knew the gateway by is deleted, and what was
-signed in closes at once, also while the signer is away. Taking the right away at the signer counts too, and
-is what counts if the machine is lost; what is signed in by then stays so until its connection ends.
+**To end it** with a signer, end the pairing, on the page or with `unpair`: the key it knew the gateway by is
+deleted, and what was signed in closes at once, also while the signer is away. If the gateway does not run,
+`unpair` deletes the key from its database, but nobody tells the signer then. **Taking the right away at
+the signer counts too, and is what counts if the machine is lost**; what is signed in by then stays so
+until its connection ends.
 With a file, take `OWNER_KEY_FILE` out, delete the file and restart. Either way the gateway signs in nowhere
 any more, and forgets how far it had read as you. It cannot forget the secret key for whoever has copied it.
+
+**"Delete everything"** on the page ends the pairing, deletes the database and the keys the gateway made, and
+ends the program. If Docker starts it again it is a new gateway with a new code. Your backups are yours to
+delete, and so are keys in its settings and `OWNER_KEY_FILE`.
 
 **What whoever holds the machine can read**: when you get a message and at which relay, but not from whom or
 what it says (an old one, `kind:4`, shows from whom); whom you follow and mute, as far as your settings need
@@ -742,7 +791,6 @@ when, but not what.
 
 ## Not yet
 
-A page and commands to pair a remote signer with, zaps, words, hashtags and conversations in private
-mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
+Zaps, words, hashtags and conversations in private mutes, `/suppress` (account-wide), VAPID rotation. Design reference: [coracle-social/nps](https://github.com/coracle-social/nps)
 (MIT) was reviewed; its architecture differs (per-device channel registration rather than
 NIP-WP subscriptions), so no code was copied.

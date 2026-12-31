@@ -1,0 +1,13 @@
+# TLS in front of the gateway. There is no `log` line on purpose: an access log would hold the address
+# of your phone, each time it comes.
+{$DOMAIN} {
+	# `/setup` is for you, `/` tells the operators of relays who asks them. `/healthz` and `/metrics`
+	# stay inside.
+	@public path / /setup /setup/* /v1/* /.well-known/nostr-push.json
+	handle @public {
+		reverse_proxy gateway:8080
+	}
+	handle {
+		respond 404
+	}
+}

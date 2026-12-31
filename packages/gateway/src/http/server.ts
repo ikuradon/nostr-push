@@ -28,6 +28,8 @@ export interface Response {
   text?: string;
   contentType?: string;
   headers?: Record<string, string>;
+  /** Called once the answer has gone, or whoever asked has. */
+  onSent?: () => void;
 }
 
 export type Handler = (req: Request) => Promise<Response> | Response;
@@ -56,13 +58,15 @@ interface Route {
   keys: string[];
   methods: Map<string, Handler>;
   admission: Admission | undefined;
+  /** For the gateway's own page alone: no CORS headers, so no other site can read the answers. */
+  own: boolean;
 }
 
 export class Router {
   readonly #routes: Route[] = [];
 
-  /** `admission` holds for every method of the path. */
-  add(method: string, path: string, handler: Handler, admission?: Admission): this {
+  /** `admission` and `own` hold for every method of the path. */
+  add(method: string, path: string, handler: Handler, admission?: Admission, own = false): this {
     const keys: string[] = [];
     const pattern = new RegExp(
       `^${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/:(\w+)/g, (_m, k: string) => {
@@ -72,7 +76,7 @@ export class Router {
     );
     let route = this.#routes.find((r) => r.pattern.source === pattern.source);
     if (!route) {
-      route = { path, pattern, keys, methods: new Map(), admission };
+      route = { path, pattern, keys, methods: new Map(), admission, own };
       this.#routes.push(route);
     }
     route.methods.set(method, handler);
@@ -106,8 +110,8 @@ export interface ServerOptions {
   logger: Logger;
   /** Requests per minute per client (IPv4 address or IPv6 /64). */
   rateLimitPerMinute?: number;
-  /** Take the client address from the last `X-Forwarded-For` hop (behind a proxy). */
-  trustProxy?: boolean;
+  /** Behind a proxy: take the client address from the last `X-Forwarded-For` hop, or this header. */
+  trustProxy?: boolean | string;
   /**
    * Called once per answered request with the registered route (`unmatched` for none), the
    * method (`other` for an unusual one) and the status. Never the raw path: ids stay out.
@@ -171,10 +175,8 @@ export const clientKey = (ip: string): string => {
     : ip;
 };
 
-const baseHeaders = (): Record<string, string> => ({ ...CORS_HEADERS });
-
-const send = (res: http.ServerResponse, r: Response): void => {
-  const headers: Record<string, string> = { ...baseHeaders(), ...r.headers };
+const send = (res: http.ServerResponse, r: Response, own: boolean): void => {
+  const headers: Record<string, string> = { ...(own ? {} : CORS_HEADERS), ...r.headers };
   let payload: string | undefined;
   if (r.text !== undefined) {
     payload = r.text;
@@ -182,6 +184,9 @@ const send = (res: http.ServerResponse, r: Response): void => {
   } else if (r.body !== undefined) {
     payload = JSON.stringify(r.body);
     headers["Content-Type"] = "application/json";
+  }
+  if (r.onSent) {
+    res.once("close", r.onSent);
   }
   res.writeHead(r.status, headers);
   res.end(payload);
@@ -199,8 +204,9 @@ export const createServer = (opts: ServerOptions): http.Server => {
   return http.createServer((req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
     let route = "unmatched";
+    let own = false;
     const answer = (r: Response) => {
-      send(res, r);
+      send(res, r, own);
       try {
         opts.onResponse?.(route, METHODS.has(method) ? method : "other", r.status);
       } catch {
@@ -215,8 +221,8 @@ export const createServer = (opts: ServerOptions): http.Server => {
       if (!m) {
         return errorResponse(new ApiError(404, "not_found", "no such route"));
       }
-      route = m.route.path;
-      if (method === "OPTIONS") {
+      ({ path: route, own } = m.route);
+      if (method === "OPTIONS" && !own) {
         return {
           status: 204,
           headers: {
@@ -232,15 +238,16 @@ export const createServer = (opts: ServerOptions): http.Server => {
         return {
           status: 405,
           body: { error: "bad_request", message: "method not allowed" },
-          headers: { Allow: [...m.route.methods.keys(), "OPTIONS"].join(", ") },
+          headers: { Allow: [...m.route.methods.keys(), ...(own ? [] : ["OPTIONS"])].join(", ") },
         };
       }
-      const forwarded = req.headers["x-forwarded-for"];
+      const { trustProxy } = opts;
+      const forwarded = req.headers[trustProxy === true ? "x-forwarded-for" : trustProxy || ""];
       const hops = (Array.isArray(forwarded) ? forwarded.join(",") : (forwarded ?? ""))
         .split(",")
         .map((h) => h.trim())
         .filter(Boolean);
-      const ip = (opts.trustProxy ? hops.at(-1) : undefined) ?? req.socket.remoteAddress ?? "";
+      const ip = hops.at(-1) ?? req.socket.remoteAddress ?? "";
       const countClient = () => {
         if (!allow(clientKey(ip))) {
           throw new ApiError(429, "rate", "rate limited", {}, 60);

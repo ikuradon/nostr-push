@@ -18,7 +18,7 @@ import {
   waitFor,
   wireReqs,
 } from "./support/harness.ts";
-import { relayPolicy } from "./support/relay.ts";
+import { relayPolicy, TestRelay } from "./support/relay.ts";
 
 const { alice, bob } = TEST_SECRET_KEYS;
 const A = TEST_PUBKEYS.alice;
@@ -141,6 +141,33 @@ describe("per-connection checkpoints", () => {
     // Restricted to the recipient: never a preview.
     expect(p?.preview).toBeUndefined();
   });
+});
+
+it("a relay that was down since the registration comes back while another is away: no gap", async () => {
+  const late = new TestRelay();
+  await late.start();
+  try {
+    late.privilegedReaders.add(TEST_PUBKEYS.gateway);
+    late.refuse = { status: 503 };
+    await h.start({ attachedRelays: [h.relay.url, late.url] });
+    const sub = await h.subscribe(alice, await h.push.device("phone"), {
+      preferences: { categories: ["mention", "dm"] },
+    });
+    const at = async (url: string) => {
+      const { body } = await h.bearer(sub.token, "GET", `/subscriptions/${sub.id}/relays`);
+      const { gap, relays } = body as { gap: unknown; relays: Record<string, unknown>[] };
+      return { gap, state: relays.find((r) => r.url === url)?.state as Record<string, string> };
+    };
+    await waitFor(async () => (await at(h.relay.url)).state.dm === "quiet");
+    h.relay.refuse = { status: 503 };
+    h.relay.dropConnections();
+    late.store(note(generateSecretKey(), [["p", A]], "sealed", unixNow() - 1000, 1059));
+    late.refuse = undefined;
+    await waitFor(async () => (await at(late.url)).state.dm === "caught-up", 15000);
+    expect((await at(late.url)).gap).toBeNull();
+  } finally {
+    await late.stop();
+  }
 });
 
 describe("anonymous-read lookups", () => {

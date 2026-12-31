@@ -46,7 +46,7 @@ export class Patience {
   known: boolean;
   /** It was tried since the last start. */
   tried = false;
-  readonly #now: () => number;
+  readonly now: () => number;
   readonly #random: () => number;
   #refusals = 0;
   /** End and length of the last wait after a refusal. */
@@ -60,17 +60,17 @@ export class Patience {
 
   constructor(known: boolean, now: () => number, random: () => number = Math.random) {
     this.known = known;
-    this.#now = now;
+    this.now = now;
     this.#random = random;
   }
 
   get waits(): boolean {
-    return this.#now() < this.until;
+    return this.now() < this.until;
   }
 
   /** Whether the next attempt is so far away that somebody else can have the relay's place. */
   get rests(): boolean {
-    return this.until - this.#now() > HOUR * 1.25;
+    return this.until - this.now() > HOUR * 1.25;
   }
 
   /** Nothing to remember: a relay that is wanted again one day begins like this. */
@@ -79,13 +79,13 @@ export class Patience {
   }
 
   opened(): void {
-    this.#openedAt = this.#now();
+    this.#openedAt = this.now();
   }
 
   /** It answered a question. */
   answered(): void {
     this.known = true;
-    this.#answeredAt = this.#now();
+    this.#answeredAt = this.now();
     this.#silentSince = undefined;
     const { until, wait } = this.#refused;
     if (this.#refusals > 0 && this.#answeredAt - until >= Math.min(HOUR, wait)) {
@@ -123,7 +123,7 @@ export class Patience {
       // We hung up, or it did after it refused.
       return;
     }
-    const now = this.#now();
+    const now = this.now();
     if (opened !== undefined && (this.#answeredAt ?? 0) >= opened && now - opened >= GOOD) {
       this.#misses = 0;
     }
@@ -152,7 +152,7 @@ export class Patience {
 
   /** By chance a little longer, so that not everybody comes back at once, and never earlier. */
   #wait(seconds: number, state: GroupState): void {
-    this.until = this.#now() + seconds * (1 + this.#random() / 4);
+    this.until = this.now() + seconds * (1 + this.#random() / 4);
     this.state = state;
   }
 }

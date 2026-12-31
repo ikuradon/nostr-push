@@ -6,6 +6,7 @@
  */
 import { existsSync } from "node:fs";
 import { endpointOrigin } from "@nostr-push/protocol";
+import { DEFAULT_DB_PATH } from "./config.ts";
 import { Store, type SubscriptionRow } from "./db.ts";
 
 export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
@@ -14,6 +15,12 @@ export const ADMIN_USAGE = `usage: nostr-push-admin [--db <path>] <command>
   delete <id>...              delete subscriptions by id
   delete --pubkey <hex>       delete every subscription of a pubkey
   clear-private-mutes         delete every stored private-mutes payload (prints the count)
+For a gateway with MODE=personal, with its settings in the environment:
+  status                      its signer, its devices and its relays
+  setup-code                  a new code for its setup page
+  pair <bunker://...>         pair a remote signer by the signer's address
+  pair --relay <wss://...>    pair one by an address of the gateway, at a relay the signer uses
+  unpair                      end the pairing: it signs in nowhere any more
 The database is --db, else DB_PATH, else ./nostr-push.sqlite (as the gateway).
 A deleted subscription is gone for good, but a client may register again (the SDK re-creates a
 missing subscription on a repair in the foreground). Use ACCESS=closed to keep someone out.
@@ -42,7 +49,7 @@ const entry = (s: SubscriptionRow) => ({
 /** Runs one admin command; returns the exit code (0 ok, 1 not found, 2 usage, setup or database). */
 export const runAdmin = (argv: readonly string[], io: AdminIo): number => {
   const args = [...argv];
-  let db = io.env.DB_PATH ?? "nostr-push.sqlite";
+  let db = io.env.DB_PATH ?? DEFAULT_DB_PATH;
   const dbAt = args.indexOf("--db");
   if (dbAt >= 0) {
     const v = args[dbAt + 1];

@@ -91,6 +91,8 @@ export interface ApiContext {
   onRefreshed(sub: SubscriptionRow): void;
   /** Newer lists of a subscription were stored: they may name other relays. */
   onLists(id: string): void;
+  /** The user tapped "Send a test notification": they are there, and so may their signer be. */
+  onTest(sub: SubscriptionRow): void;
   /** Queue a control push (activation or test). */
   enqueueControl(sub: SubscriptionRow, payload: object): void;
   diagnostics(sub: SubscriptionRow): Diagnostics;
@@ -119,25 +121,34 @@ const parse = <T>(schema: JsonSchema, body: string | undefined): T => {
   return r.value;
 };
 
+/** Who signed a request (NIP-98), once for each signature. */
+export const signerOf = async (req: Request, store: Store, now: number): Promise<string> => {
+  const res = await verifyNip98(req.headers.authorization, {
+    url: req.url,
+    method: req.method,
+    // The exact bytes received, never a re-encoding of the decoded text.
+    body: req.rawBody,
+    now,
+    checkAndRemember: (id) => store.checkAndRememberNip98(id, now + NIP98_REMEMBER_SECONDS),
+  });
+  if (!res.ok) {
+    throw new ApiError(401, "auth", `NIP-98 ${res.reason}`, { time: now });
+  }
+  return res.pubkey;
+};
+
 export const buildRouter = (ctx: ApiContext): Router => {
   const { config, store, callbacks } = ctx;
   const api = config.apiPath;
   const r = new Router();
 
   const nip98 = async (req: Request): Promise<string> => {
-    const now = ctx.now();
-    const res = await verifyNip98(req.headers.authorization, {
-      url: req.url,
-      method: req.method,
-      // The exact bytes received, never a re-encoding of the decoded text.
-      body: req.rawBody,
-      now,
-      checkAndRemember: (id) => store.checkAndRememberNip98(id, now + NIP98_REMEMBER_SECONDS),
-    });
-    if (!res.ok) {
-      throw new ApiError(401, "auth", `NIP-98 ${res.reason}`, { time: now });
+    const pubkey = await signerOf(req, store, ctx.now());
+    if (config.owner !== undefined) {
+      // Nobody else has anything here, and nobody learns from a 404 what there is.
+      checkAccess(pubkey);
     }
-    return res.pubkey;
+    return pubkey;
   };
 
   /** A live (not expired) subscription or 404. */
@@ -431,7 +442,8 @@ export const buildRouter = (ctx: ApiContext): Router => {
   /** `METRICS_TOKEN`, compared as SHA-256 digests (constant time, any length). */
   const metricsAllowed = (req: Request): boolean => {
     if (config.metricsToken === null) {
-      return true;
+      // With one person they say when that person gets a message.
+      return config.owner === undefined;
     }
     const given = createHash("sha256")
       .update(bearerToken(req) ?? "")
@@ -785,6 +797,7 @@ export const buildRouter = (ctx: ApiContext): Router => {
       admitActivation(sub.endpoint);
     }
     store.updateSubscription(sub.id, { last_test_at: now });
+    ctx.onTest(sub);
     ctx.enqueueControl(
       sub,
       sub.status === "pending_activation" && sub.activation_code

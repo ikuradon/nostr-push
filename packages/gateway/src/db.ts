@@ -3,6 +3,7 @@
  * endpoint revisions, lists, checkpoints, seen ids, the push queue, storm counters, gaps,
  * NIP-9A callbacks and NIP-98 replay ids (GUIDE §1.4 rule 8).
  */
+import { chmodSync, closeSync, openSync } from "node:fs";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import {
   dropLegacyOff,
@@ -103,6 +104,18 @@ export interface CallbackBodyRow {
   received_at: number;
 }
 
+/** The remote signer of a person (NIP-46): what a personal gateway needs to ask it again after a start. */
+export interface PairingRow {
+  /** As whom it signs. */
+  pubkey: string;
+  /** The secret key the signer knows this gateway by, sealed with the gateway's own (`pairing.ts`). */
+  client_key: string;
+  /** The key the signer talks with, which may be another one than the person's. */
+  signer: string;
+  relays: string[];
+  created_at: number;
+}
+
 export interface CheckpointRow {
   sub_id: string;
   relay: string;
@@ -120,13 +133,16 @@ export interface CheckpointRow {
  *   never used once the relay asks for AUTH.
  * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
  *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
+ *   At an outside relay `priv` is the REQ signed in as the registration's user (GUIDE §1.15), and
+ *   `priv-b` since when it is read so. For their messages `priv-u` is how far the relay has shown them
+ *   without that sign-in, also where it asks for one: no coverage, but what it shows so later is new.
  * - `anon-b`: since when the registration wants this outside relay (GUIDE §1.14); fixed. The first
  *   anonymous REQ there catches up from here, and none goes further back.
  */
 export type ConnRole = "anon" | "anon-b" | "priv" | "priv-u" | "priv-b";
 
 /** Bumped with every schema change; `#migrate` upgrades older files. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 /** How long a statement waits for a lock that another connection holds. */
 const BUSY_MS = 5000;
@@ -214,6 +230,16 @@ CREATE TABLE IF NOT EXISTS callback_bodies (
   body TEXT NOT NULL, received_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS callback_bodies_callback ON callback_bodies(sub_id, relay);
+CREATE TABLE IF NOT EXISTS pairings (
+  pubkey TEXT PRIMARY KEY, client_key TEXT NOT NULL, signer TEXT NOT NULL, relays TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sign_in_refusals (
+  pubkey TEXT NOT NULL, relay TEXT NOT NULL, PRIMARY KEY (pubkey, relay)
+);
+CREATE TABLE IF NOT EXISTS setup_access (
+  hash TEXT PRIMARY KEY, kind TEXT NOT NULL, expires_at INTEGER
+);
 `;
 
 type Row = Record<string, SQLInputValue>;
@@ -237,6 +263,27 @@ export const pushHostOf = (endpoint: string): string => {
     return new URL(endpoint).host;
   } catch {
     return "invalid";
+  }
+};
+
+/** The files of a database, those that SQLite adds included. */
+export const databaseFiles = (path: string): string[] =>
+  path === ":memory:" ? [] : ["", "-wal", "-shm"].map((end) => `${path}${end}`);
+
+/**
+ * Before a database is opened that only its owner may read: SQLite gives a new file to everybody on the
+ * machine, and the files it adds the rights of the first one.
+ */
+export const keepPrivate = (path: string): void => {
+  for (const [i, file] of databaseFiles(path).entries()) {
+    try {
+      if (i === 0) {
+        closeSync(openSync(file, "a", 0o600));
+      }
+      chmodSync(file, 0o600);
+    } catch {
+      // Not there, or a disk that knows no rights. If it cannot be written, SQLite says so.
+    }
   }
 };
 
@@ -277,6 +324,7 @@ export class Store {
    * 5 → 6: the tables for NIP-9A callbacks, which `SCHEMA` has made by then.
    * 6 → 7: subscriptions gain `proven`. Which of the older ones came with a proof nobody noted;
    * their bridges stand in `PUSH_ORIGINS`, and the sender asks there as well.
+   * 7 → 8: the tables for remote signers and the setup page, which `SCHEMA` has made by then.
    */
   #migrate(): void {
     const version = (this.db.prepare("PRAGMA user_version").get() as { user_version: number })
@@ -549,6 +597,126 @@ export class Store {
     this.emptyLog();
   }
 
+  // --- signers ---------------------------------------------------------------------------
+
+  /** In place of the signer before, whose noes do not count for this one. */
+  savePairing(p: PairingRow): void {
+    this.tx(() => {
+      this.#dropPairing(p.pubkey);
+      this.db
+        .prepare(
+          "INSERT INTO pairings (pubkey, client_key, signer, relays, created_at) VALUES (?,?,?,?,?)",
+        )
+        .run(p.pubkey, p.client_key, p.signer, JSON.stringify(p.relays), p.created_at);
+    });
+    this.emptyLog();
+  }
+
+  getPairing(pubkey: string): PairingRow | undefined {
+    const r = this.db.prepare("SELECT * FROM pairings WHERE pubkey = ?").get(pubkey) as
+      | (Omit<PairingRow, "relays"> & { relays: string })
+      | undefined;
+    return r && { ...r, relays: JSON.parse(r.relays) as string[] };
+  }
+
+  /** Everybody a signer is kept for. */
+  pairedPubkeys(): string[] {
+    const rows = this.db.prepare("SELECT pubkey FROM pairings").all() as { pubkey: string }[];
+    return rows.map((r) => r.pubkey);
+  }
+
+  /** The signer wants to be asked at other relays from now on. */
+  setPairingRelays(pubkey: string, relays: readonly string[]): void {
+    this.db
+      .prepare("UPDATE pairings SET relays = ? WHERE pubkey = ?")
+      .run(JSON.stringify(relays), pubkey);
+  }
+
+  deletePairing(pubkey: string): void {
+    this.tx(() => this.#dropPairing(pubkey));
+    this.emptyLog();
+  }
+
+  #dropPairing(pubkey: string): void {
+    this.db.prepare("DELETE FROM pairings WHERE pubkey = ?").run(pubkey);
+    this.db.prepare("DELETE FROM sign_in_refusals WHERE pubkey = ?").run(pubkey);
+  }
+
+  /** Whether the person said no to a sign-in at this relay when they were last asked. */
+  signInRefused(pubkey: string, relay: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM sign_in_refusals WHERE pubkey = ? AND relay = ?")
+        .get(pubkey, relay) !== undefined
+    );
+  }
+
+  setSignInRefused(pubkey: string, relay: string, refused: boolean): void {
+    this.db
+      .prepare(
+        refused
+          ? "INSERT OR IGNORE INTO sign_in_refusals (pubkey, relay) VALUES (?, ?)"
+          : "DELETE FROM sign_in_refusals WHERE pubkey = ? AND relay = ?",
+      )
+      .run(pubkey, relay);
+  }
+
+  // --- the setup page --------------------------------------------------------------------
+
+  /** One code at a time. `until`: null for the first one, which holds until a signer is paired. */
+  setSetupCode(hash: string, until: number | null): void {
+    this.tx(() => {
+      this.dropSetupCodes();
+      this.db
+        .prepare("INSERT INTO setup_access (hash, kind, expires_at) VALUES (?, 'code', ?)")
+        .run(hash, until);
+    });
+  }
+
+  /** Whether it is the code, which is used up unless it is the first one. */
+  takeSetupCode(hash: string, now: number): boolean {
+    const row = this.db
+      .prepare("SELECT expires_at FROM setup_access WHERE hash = ? AND kind = 'code'")
+      .get(hash) as { expires_at: number | null } | undefined;
+    if (row && row.expires_at !== null) {
+      this.dropSetupCodes();
+    }
+    return row !== undefined && (row.expires_at === null || row.expires_at > now);
+  }
+
+  /** `first`: only the one that a start has printed. */
+  dropSetupCodes(first = false): void {
+    this.db
+      .prepare(
+        `DELETE FROM setup_access WHERE kind = 'code'${first ? " AND expires_at IS NULL" : ""}`,
+      )
+      .run();
+  }
+
+  addSetupSession(hash: string, until: number): void {
+    this.db
+      .prepare("INSERT INTO setup_access (hash, kind, expires_at) VALUES (?, 'session', ?)")
+      .run(hash, until);
+  }
+
+  hasSetupSession(hash: string, now: number): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM setup_access WHERE hash = ? AND kind = 'session' AND expires_at > ?",
+        )
+        .get(hash, now) !== undefined
+    );
+  }
+
+  dropSetupSession(hash: string): void {
+    this.db.prepare("DELETE FROM setup_access WHERE hash = ? AND kind = 'session'").run(hash);
+  }
+
+  pruneSetupAccess(now: number): void {
+    this.db.prepare("DELETE FROM setup_access WHERE expires_at <= ?").run(now);
+  }
+
   // --- private mutes ---------------------------------------------------------------------
 
   /** The stored NIP-44 payload (ciphertext only), read live: a PATCH changes it at once. */
@@ -719,10 +887,48 @@ export class Store {
       .run(subId, JSON.stringify(relays));
   }
 
+  /** Forgets how far a relay was read for a group, anonymously or signed in. */
+  dropCheckpoints(subId: string, relay: string, grp: string, side: "anon" | "priv"): void {
+    const roles = side === "anon" ? ["anon", "anon-b"] : ["priv", "priv-u", "priv-b"];
+    this.db
+      .prepare(
+        "DELETE FROM checkpoints WHERE sub_id = ? AND relay = ? AND grp = ? AND conn IN (SELECT value FROM json_each(?))",
+      )
+      .run(subId, relay, grp, JSON.stringify(roles));
+  }
+
+  /**
+   * Forgets until when somebody's registrations were read signed in as them, whatever their state. How far
+   * messages were shown without that stays, for the anonymous question. An attached relay is none of
+   * theirs: the gateway signs in there itself.
+   */
+  dropSignedIn(pubkey: string, attached: readonly string[]): void {
+    const theirs = `relay NOT IN (SELECT value FROM json_each(?))
+      AND sub_id IN (SELECT id FROM subscriptions WHERE pubkey = ?)`;
+    const which = [JSON.stringify(attached), pubkey];
+    this.db
+      .prepare(
+        `UPDATE OR IGNORE checkpoints SET conn = 'anon'
+         WHERE conn = 'priv-u' AND grp = 'dm' AND ${theirs}`,
+      )
+      .run(...which);
+    this.db
+      .prepare(`DELETE FROM checkpoints WHERE conn IN ('priv', 'priv-u', 'priv-b') AND ${theirs}`)
+      .run(...which);
+  }
+
   /** Relays that have answered a question for a registration's posts or messages. */
   answeredRelays(): string[] {
     const rows = this.db
-      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn = 'anon'")
+      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn IN ('anon', 'priv', 'priv-u')")
+      .all() as { relay: string }[];
+    return rows.map((r) => r.relay);
+  }
+
+  /** Relays that were read signed in for posts. */
+  signedInRelays(): string[] {
+    const rows = this.db
+      .prepare("SELECT DISTINCT relay FROM checkpoints WHERE conn = 'priv-b' AND grp = 'public'")
       .all() as { relay: string }[];
     return rows.map((r) => r.relay);
   }

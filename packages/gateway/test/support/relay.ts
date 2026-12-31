@@ -86,6 +86,8 @@ export class TestRelay {
   readonly privilegedReaders = new Set<string>();
   /** Received REQ log (for assertions). */
   readonly reqs: { authed: string | undefined; subId: string; filters: Filter[] }[] = [];
+  /** Say with each `EOSE` that there is more after a sign-in (NIP-67). */
+  hintsAtMore = false;
   /** Stop answering anything while keeping sockets open (a half-open connection). */
   silent = false;
   /** Answer anonymous-read lookups (`lk:` REQs) on the authenticated sockets instead. */
@@ -98,8 +100,11 @@ export class TestRelay {
   challengePerReq = false;
   /** AUTH events received so far. */
   auths = 0;
+  readonly authEvents: NostrEvent[] = [];
   /** Never send an AUTH challenge and serve every event to everyone (an open relay). */
   noChallenge = false;
+  /** Challenge everyone, and serve every event to everyone all the same. */
+  servesAnyway = false;
   /** Send challenges but never answer an AUTH event (the challenge stays outstanding). */
   ignoreAuth = false;
   /** Send the AUTH challenge only after this many ms (0: at once). */
@@ -110,7 +115,9 @@ export class TestRelay {
   holdReqs: ((subId: string) => boolean) | undefined;
   readonly held: { subId: string; send: () => void }[] = [];
   /** The `CLOSED` text for a REQ this relay does not take, if it is one. */
-  refuseReq: ((subId: string, filters: Filter[]) => string | undefined) | undefined;
+  refuseReq:
+    | ((subId: string, filters: Filter[], authed: string | undefined) => string | undefined)
+    | undefined;
   /** Connections accepted so far. */
   connections = 0;
   /** The relay's public service URL: when set, AUTH must carry it as the `relay` tag. */
@@ -283,10 +290,15 @@ export class TestRelay {
     }
   }
 
+  /** The challenge of each open connection. */
+  get challenges(): string[] {
+    return [...this.#clients].map((c) => c.challenge);
+  }
+
   /** Sends a fresh AUTH challenge on every open connection (an earlier AUTH still stands). */
-  rechallenge(): void {
+  rechallenge(challenge?: string): void {
     for (const c of this.#clients) {
-      c.challenge = randomBytes(16).toString("hex");
+      c.challenge = challenge ?? randomBytes(16).toString("hex");
       c.ws.send(JSON.stringify(["AUTH", c.challenge]));
     }
   }
@@ -299,7 +311,7 @@ export class TestRelay {
   }
 
   #mayRead(c: Client, e: NostrEvent): boolean {
-    if (this.noChallenge || !isRestricted(e)) {
+    if (this.noChallenge || this.servesAnyway || !isRestricted(e)) {
       return true;
     }
     if (c.authed && this.privilegedReaders.has(c.authed)) {
@@ -346,7 +358,7 @@ export class TestRelay {
         const subId = rest[0] as string;
         const filters = rest.slice(1) as Filter[];
         this.reqs.push({ authed: c.authed, subId, filters });
-        const no = this.refuseReq?.(subId, filters);
+        const no = this.refuseReq?.(subId, filters, c.authed);
         if (no !== undefined) {
           ws.send(JSON.stringify(["CLOSED", subId, no]));
           return;
@@ -422,7 +434,8 @@ export class TestRelay {
           }
           const eose = () => {
             if (ws.readyState === ws.OPEN) {
-              ws.send(JSON.stringify(["EOSE", subId]));
+              const more = this.hintsAtMore && c.authed === undefined;
+              ws.send(JSON.stringify(["EOSE", subId, ...(more ? [["auth"]] : [])]));
             }
           };
           if (this.eoseDelayMs > 0) {
@@ -440,6 +453,7 @@ export class TestRelay {
         c.subs.delete(rest[0] as string);
       } else if (type === "AUTH") {
         this.auths++;
+        this.authEvents.push(rest[0] as NostrEvent);
         if (this.ignoreAuth) {
           return;
         }

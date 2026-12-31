@@ -6,6 +6,7 @@ import {
   type FilterGroup,
   KIND,
   type NostrEvent,
+  normalizeRelayUrl,
   type SourceName,
   tryNormalizeRelayUrl,
 } from "@nostr-push/protocol";
@@ -79,12 +80,23 @@ const refusal = (url: string, config: Settings): string | undefined => {
   }
 };
 
+/** Whether a registration turned a source on that lies outside the gateway's own relays. */
+export const readsOutside = (
+  { relays }: Pick<SubscriptionRow, "relays">,
+  { watchExternal, limits }: Pick<GatewayConfig, "watchExternal" | "limits">,
+): boolean =>
+  watchExternal &&
+  (relays.nip65_read ||
+    relays.dm_relays ||
+    relays.fallback ||
+    (relays.extra.length > 0 && limits.max_extra_relays > 0));
+
 export const watchedRelays = (
   sub: Pick<SubscriptionRow, "preferences" | "relays">,
   listOf: (kind: number) => NostrEvent | undefined,
   config: Settings,
 ): WatchedRelays => {
-  const { attached, nip65_read, dm_relays, fallback } = sub.relays;
+  const { attached, nip65_read, dm_relays, extra, fallback } = sub.relays;
   const enabled = enabledGroups(sub);
   const watch: WatchedRelays["watch"] = new Map();
   const leftOut: WatchedRelays["leftOut"] = new Map();
@@ -108,7 +120,7 @@ export const watchedRelays = (
       read(url, "attached", enabled);
     }
   }
-  if (!config.watchExternal || !(nip65_read || dm_relays || fallback)) {
+  if (!readsOutside(sub, config)) {
     return { watch, leftOut };
   }
   const max = config.limits.max_read_relays;
@@ -132,6 +144,18 @@ export const watchedRelays = (
         add(l, on ? source : undefined, [group]);
         leftOut.set(url, l);
       }
+    }
+  }
+  // The client named these one by one, and none of them stands in a list.
+  const named = enabled.includes("public") ? extra.slice(0, config.limits.max_extra_relays) : [];
+  for (const url of new Set(named.map(normalizeRelayUrl))) {
+    const message = refusal(url, config);
+    if (message === undefined) {
+      read(url, "extra", ["public"]);
+    } else {
+      const l = leftOut.get(url) ?? { sources: [], groups: [], message };
+      add(l, "extra", ["public"]);
+      leftOut.set(url, l);
     }
   }
   if (fallback && enabled.includes("public")) {

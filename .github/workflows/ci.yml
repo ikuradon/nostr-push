@@ -58,6 +58,74 @@ jobs:
           docker run --rm --entrypoint id nostr-push-gateway -u | grep -qvx 0
           docker run --rm --entrypoint node nostr-push-gateway -e 'import("/app/dist/index.js").then(() => console.log("ok"))'
           (docker run --rm --entrypoint node nostr-push-gateway dist/admin-main.js 2>&1 || true) | grep -q '^usage: nostr-push-admin'
+      - name: A gateway for one person runs without rights on a read-only root, and makes its keys once
+        run: |
+          start() {
+            docker run -d --name gateway --read-only --tmpfs /tmp --cap-drop ALL \
+              --security-opt no-new-privileges -v data:/data -e MODE=personal \
+              -e OWNER=npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul \
+              -e GATEWAY_ORIGIN=https://push.example.com -e OPERATOR_CONTACT=mailto:admin@example.com \
+              nostr-push-gateway
+            for _ in $(seq 20); do
+              sleep 1
+              docker exec gateway node dist/admin-main.js status && return 0
+            done
+            docker logs gateway
+            return 1
+          }
+          keys() { docker exec gateway sha256sum /data/gateway.sqlite.keys; }
+          start
+          docker logs gateway | grep -q 'enter the code'
+          test "$(docker exec gateway stat -c %a /data/gateway.sqlite.keys /data/gateway.sqlite | sort -u)" = 600
+          before=$(keys)
+          docker rm -f gateway
+          start
+          test "$(keys)" = "$before"
+          docker rm -f gateway
+      - name: On a volume that belongs to root it takes the volume over and gives up its rights
+        run: |
+          docker build --build-arg START_AS=root -f packages/gateway/Dockerfile -t started-as-root .
+          # Not empty, or Docker would give it the owner that /data has in the image.
+          docker run --rm -u 0 --entrypoint sh -v rooted:/data nostr-push-gateway \
+            -c 'mkdir /data/lost+found && chown -R root:root /data'
+          docker run -d --name rooted -v rooted:/data -e MODE=personal \
+            -e OWNER=npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul \
+            -e GATEWAY_ORIGIN='https://$NAME.example.com' -e NAME=push \
+            -e OPERATOR_CONTACT=mailto:admin@example.com started-as-root
+          for _ in $(seq 20); do
+            sleep 1
+            docker exec rooted node dist/admin-main.js status && break
+          done
+          docker logs rooted | grep -q 'https://push.example.com/setup'
+          docker exec rooted grep -E '^(Uid|Gid|CapEff|NoNewPrivs)' /proc/1/status | tee status
+          test "$(grep -cE '^[UG]id:(\s+1000){4}$' status)" = 2
+          grep -qE '^CapEff:\s+0+$' status
+          docker rm -f rooted
+      - name: The compose file for one person serves the setup page over TLS, and its volume can be moved
+        working-directory: packages/gateway/examples/personal
+        run: |
+          # For this name Caddy makes a certificate itself, and asks nobody.
+          sed -e 's/^DOMAIN=.*/DOMAIN=localhost/' \
+            -e 's/^OWNER=.*/OWNER=npub1rwzv24nmzfjypx2a8m264ws9vht3uxp5vpypnluuzl67n4waq78suk0wul/' \
+            .env.example > .env
+          up() {
+            docker compose up -d --build
+            curl -ksS --retry 20 --retry-delay 1 --retry-all-errors --fail https://localhost/.well-known/nostr-push.json
+          }
+          status() { curl -ks -o /dev/null -w '%{http_code}' "https://localhost$1"; }
+          up | grep -q user_auth || { docker compose logs; exit 1; }
+          test "$(status /setup)" = 200
+          test "$(status /healthz)$(status /metrics)" = 404404
+          docker compose exec -T gateway node dist/admin-main.js status
+          before=$(docker compose exec -T gateway sha256sum /data/gateway.sqlite.keys)
+          # As its README says.
+          docker compose stop gateway
+          docker compose run --rm --no-deps -T --entrypoint tar gateway -c -f - -C /data . > gateway.tar
+          docker compose down -v
+          docker compose run --rm --no-deps -T --entrypoint tar gateway -x -f - -C /data < gateway.tar
+          up | grep -q user_auth || { docker compose logs; exit 1; }
+          test "$(docker compose exec -T gateway sha256sum /data/gateway.sqlite.keys)" = "$before"
+          docker compose down -v
       - name: Build the bridge image
         run: docker build -f packages/bridge/Dockerfile -t nostr-push-bridge .
       - name: Non-root, and the deployed protocol package loads

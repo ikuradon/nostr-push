@@ -38,10 +38,16 @@ export interface IntakeContext {
   sub: SubscriptionRow;
   relay: string;
   group: FilterGroup;
-  /** Which REQ brought it, or that the relay called with it (NIP-9A). */
-  conn: "anon" | "priv" | "callback";
-  /** Of a callback's event: whether everybody may read it; `ask` the relay that called. */
-  isPublic?: boolean | "ask";
+  /**
+   * Which REQ brought it: an anonymous one, one signed in as the gateway (`priv`) or as the user
+   * themselves (`user`). Or the relay called with it (NIP-9A).
+   */
+  conn: "anon" | "priv" | "user" | "callback";
+  /**
+   * Of what the user alone was given: whether everybody may read it. `ask`: the relay that called; a
+   * function asks another way.
+   */
+  isPublic?: boolean | "ask" | ((id: string) => Promise<boolean>);
   /** The stored body it came in. Taken away with its relay, the event is not told any more. */
   body?: number;
   /**
@@ -65,7 +71,7 @@ const advances = (ctx: IntakeContext): ConnRole | false => {
     return false;
   }
   const p = typeof ctx.primary === "function" ? ctx.primary() : ctx.primary;
-  return p === true ? ctx.conn : p;
+  return p === true ? (ctx.conn === "anon" ? "anon" : "priv") : p;
 };
 
 export type Outcome =
@@ -189,9 +195,9 @@ export class Intake {
     if (ctx.conn === "anon") {
       recipientMay = true;
       anonymousReadable = !protectedEvent;
-    } else if (ctx.conn === "callback") {
-      // The relay called for this user, so they may read it. Whether everybody may, it has not
-      // said: it is asked below, once it is clear that the event will be told.
+    } else if (ctx.conn === "callback" || ctx.conn === "user") {
+      // The relay called for this user or gave it to them, so they may read it. Whether everybody
+      // may, it has not said: it is asked below, once it is clear that the event will be told.
       recipientMay = true;
     } else {
       if (PUBLIC_KINDS.includes(event.kind) && !protectedEvent) {
@@ -257,13 +263,16 @@ export class Intake {
       return "stale";
     }
 
-    if (ctx.isPublic === "ask" && category !== "dm" && !protectedEvent) {
-      anonymousReadable = await this.#d.anonymousLookup(ctx.relay, event.id);
+    const { isPublic } = ctx;
+    if (typeof isPublic !== "boolean" && isPublic && category !== "dm" && !protectedEvent) {
+      anonymousReadable = await (isPublic === "ask"
+        ? this.#d.anonymousLookup(ctx.relay, event.id)
+        : isPublic(event.id));
       await this.turn();
       if (store.isSeen(sub.id, event.id)) {
         return "duplicate";
       }
-    } else if (ctx.isPublic === true) {
+    } else if (isPublic === true) {
       anonymousReadable = true;
     }
 

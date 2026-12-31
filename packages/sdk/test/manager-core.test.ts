@@ -216,6 +216,7 @@ describe("device-wide gateway", () => {
 
   it("setGateway loads gateway info; clearGateway forgets an unused one", async () => {
     const t = createTestPush({ configuredGateway: null });
+    t.gateway.meta.features = ["user_auth"];
     await t.push.start();
     expect(t.push.state.gateway).toBeNull();
     const r = await t.push.setGateway(`${t.gateway.origin}/some/path`);
@@ -225,6 +226,7 @@ describe("device-wide gateway", () => {
         origin: t.gateway.origin,
         dmOffered: true,
         categories: ["reply", "mention", "repost", "reaction"],
+        features: ["user_auth"],
       },
     });
     expect(await t.push.setGateway("not a url")).toMatchObject({

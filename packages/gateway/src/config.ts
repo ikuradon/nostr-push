@@ -8,10 +8,14 @@ import {
   normalizeRelayUrl,
   type PushOrigin,
 } from "@nostr-push/protocol";
+import { ownerPubkey, personal } from "./personal.ts";
 import { type BlockedRelays, blockedRelays, isBlocked } from "./relay/blocked.ts";
 import { checkDialUrl, checkRelayUrl, RelayRefused } from "./relay/connection.ts";
 import { LIMIT_FIELDS, LIMIT_RANGES, type LimitField, type LimitValues } from "./relay/planner.ts";
 import { VERSION } from "./version.ts";
+
+/** Where the database lies unless `DB_PATH` says otherwise. */
+export const DEFAULT_DB_PATH = "nostr-push.sqlite";
 
 export type MayReadMode =
   | { type: "deny" }
@@ -73,7 +77,8 @@ export interface GatewayConfig {
   privateMutes: boolean;
   /**
    * `METRICS_TOKEN`: when set, `GET /metrics` needs `Authorization: Bearer <token>`. Required
-   * with private mutes: delivery counters on a quiet gateway can reveal a mute decision.
+   * with private mutes: delivery counters on a quiet gateway can reveal a mute decision. A personal
+   * gateway shows none without it: its counters say when its one person gets something.
    */
   metricsToken: string | null;
   /**
@@ -115,6 +120,21 @@ export interface GatewayConfig {
    * more get `429 rate`. 0 means no bound, the default without `watchExternal`.
    */
   createsPerHour: { perClient: number; perPushOrigin: number };
+  /**
+   * `MODE=personal` with `OWNER`: the pubkey of the one person this gateway is for, as whom it may
+   * sign in at relays (GUIDE §1.15).
+   */
+  owner: string | undefined;
+  /**
+   * `OWNER_KEY_FILE`: where the owner's secret key lies, to sign in with. The key itself is in no
+   * setting: `owner-key.ts` alone reads it.
+   */
+  ownerKeyFile: string | undefined;
+  /**
+   * `SIGNER_RELAYS`: where the owner's remote signer can meet this gateway, for an address the gateway
+   * makes (`nostrconnect://`). The setup page proposes them, and none is used unless its reader agrees.
+   */
+  signerRelays: string[];
   /** Salt for hashing pubkeys in logs. */
   logSalt: string;
   logLevel: "debug" | "info" | "warn" | "error";
@@ -133,8 +153,11 @@ export interface GatewayConfig {
    * private addresses. Never logged.
    */
   relayDialUrls: Record<string, string>;
-  /** Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop. */
-  trustProxy: boolean;
+  /**
+   * Behind a reverse proxy: take the client address from the last `X-Forwarded-For` hop, or from the
+   * header of this name (in lower case).
+   */
+  trustProxy: boolean | string;
   timing: GatewayTiming;
   reqPlanning: ReqPlanning;
 }
@@ -238,6 +261,10 @@ export interface GatewayTiming {
   anonymousLingerMs: number;
   /** How long an outside relay stays connected after the last registration left it (seconds). */
   outsideLingerSeconds: number;
+  /** How long a signer has to answer a challenge (seconds). */
+  signerTimeoutSeconds: number;
+  /** How long a person has for each step when they pair a signer (seconds). */
+  pairingSeconds: number;
 }
 
 export const DEFAULT_TIMING: GatewayTiming = {
@@ -253,6 +280,8 @@ export const DEFAULT_TIMING: GatewayTiming = {
   anonymousFetchTimeoutMs: 3000,
   anonymousLingerMs: 30000,
   outsideLingerSeconds: 600,
+  signerTimeoutSeconds: 20,
+  pairingSeconds: 300,
 };
 
 export const DEFAULT_LIMITS: Required<GatewayLimits> = {
@@ -533,13 +562,14 @@ export interface ConfigInput
 
 /** Builds a config from explicit values (tests, embedding). */
 export const makeConfig = (
-  c: ConfigInput & {
+  input: ConfigInput & {
     origin: string;
     secretKey: Uint8Array;
     vapid: GatewayConfig["vapid"];
     attachedRelays: string[];
   },
 ): GatewayConfig => {
+  const c = input.owner === undefined ? input : personal(input, input.owner);
   const origin = new URL(c.origin).origin;
   const vapidBytes = vapidKeyBytes(c.vapid.publicKey, "public");
   if (vapidBytes.length !== 65 || vapidBytes[0] !== 4) {
@@ -579,10 +609,11 @@ export const makeConfig = (
   const operatorContact = watchExternal ? contactOf(c.operatorContact || c.contact) : undefined;
   if (watchExternal && operatorContact === undefined) {
     throw new Error(
-      "WATCH_EXTERNAL=1 needs OPERATOR_CONTACT: whom the operator of a relay can write to",
+      `${c.owner === undefined ? "WATCH_EXTERNAL=1" : "MODE=personal"} needs OPERATOR_CONTACT: whom the operator of a relay can write to`,
     );
   }
-  if (watchExternal && !c.pushOrigins) {
+  // Only strangers would use a gateway that pushes anywhere.
+  if (watchExternal && !c.pushOrigins && c.owner === undefined) {
     throw new Error("WATCH_EXTERNAL=1 needs PUSH_ORIGINS (without it every origin is accepted)");
   }
   const blocked = blockedRelays(c.blockedRelays ?? []);
@@ -653,6 +684,10 @@ export const makeConfig = (
       throw new Error(`${name} must be a non-negative integer (0: no cap)`);
     }
   }
+  const pubkey = getPublicKey(c.secretKey);
+  if (c.owner === pubkey) {
+    throw new Error("OWNER is the gateway itself: GATEWAY_SECRET_KEY has to be a key of its own");
+  }
   return {
     origin,
     apiPath: c.apiPath ?? "/v1",
@@ -661,7 +696,7 @@ export const makeConfig = (
     name: c.name ?? "Nostr Push Gateway",
     ...(c.contact ? { contact: c.contact } : {}),
     secretKey: c.secretKey,
-    pubkey: getPublicKey(c.secretKey),
+    pubkey,
     vapid,
     attachedRelays,
     pushOrigins: c.pushOrigins,
@@ -694,6 +729,9 @@ export const makeConfig = (
     blockedRelays: blocked,
     guest,
     createsPerHour,
+    owner: c.owner,
+    ownerKeyFile: c.ownerKeyFile,
+    signerRelays: c.signerRelays ?? [],
     logSalt: c.logSalt ?? "",
     logLevel: c.logLevel ?? "info",
     allowInsecureEndpoints: c.allowInsecureEndpoints ?? false,
@@ -733,6 +771,39 @@ const dmNotifications = (
   return on;
 };
 
+/** `MODE` and `OWNER`: the person a personal gateway is for. */
+const ownerOf = (env: Record<string, string | undefined>): string | undefined => {
+  if (env.MODE && env.MODE !== "personal") {
+    throw new Error("MODE takes personal, or nothing");
+  }
+  if (!env.MODE) {
+    for (const name of ["OWNER", "OWNER_KEY_FILE"]) {
+      if (env[name]) {
+        throw new Error(`${name} needs MODE=personal`);
+      }
+    }
+    return undefined;
+  }
+  return ownerPubkey(required(env, "OWNER"));
+};
+
+/**
+ * `GATEWAY_ORIGIN`. `$NAME` in it stands for that variable: a hosting platform chooses the address when
+ * it makes the service, and tells the program so.
+ */
+export const originOf = (env: Record<string, string | undefined>): string =>
+  new URL(
+    required(env, "GATEWAY_ORIGIN").replace(/\$(\w+)/g, (_, name: string) => required(env, name)),
+  ).origin;
+
+/** `TRUST_PROXY`: 1, or the header in which a platform names the client. */
+const trusted = (v = ""): boolean | string => (v.includes("-") ? v.toLowerCase() : v === "1");
+
+/** `OPERATOR_CONTACT` where only a link will do, else the page that shows it. */
+const contactLink = (env: Record<string, string | undefined>): string =>
+  [env.OPERATOR_CONTACT, env.GATEWAY_CONTACT].find((c) => c && /^(mailto:|https:)/.test(c)) ??
+  originOf(env);
+
 /** Whether anything can bring direct messages: an attached relay, one that calls, or outside ones. */
 export const offersDm = (c: Pick<GatewayConfig, "dm" | "externalDm">): boolean =>
   c.dm || c.externalDm;
@@ -744,19 +815,25 @@ export const loadConfig = (
   const pushOrigins = env.PUSH_ORIGINS ? (JSON.parse(env.PUSH_ORIGINS) as PushOrigin[]) : undefined;
   const contact = env.GATEWAY_CONTACT;
   const mayRead = parseMayRead(env.MAY_READ);
-  const acceptNip9a = flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, false);
-  const watchExternal = flag("WATCH_EXTERNAL", env.WATCH_EXTERNAL, false);
-  const externalDm = flag("EXTERNAL_DM", env.EXTERNAL_DM, false);
+  const owner = ownerOf(env);
+  // What a personal gateway leaves unset, the mode sets; what it sets may contradict the mode.
+  const acceptNip9a = flag("ACCEPT_NIP9A", env.ACCEPT_NIP9A, owner !== undefined);
+  const watchExternal = flag("WATCH_EXTERNAL", env.WATCH_EXTERNAL, owner !== undefined);
+  const externalDm = flag("EXTERNAL_DM", env.EXTERNAL_DM, owner !== undefined);
   // A gateway that relays call, or that reads others, needs none of its own.
   const attachedRelays = list(
-    acceptNip9a || watchExternal ? env.ATTACHED_RELAYS : required(env, "ATTACHED_RELAYS"),
+    acceptNip9a || watchExternal || owner !== undefined
+      ? env.ATTACHED_RELAYS
+      : required(env, "ATTACHED_RELAYS"),
   );
   const dm = dmNotifications(env.DM_NOTIFICATIONS, mayRead, attachedRelays.length > 0);
   if (dm === false && watchExternal && externalDm) {
-    throw new Error("EXTERNAL_DM=1 contradicts DM_NOTIFICATIONS=0");
+    throw new Error(
+      `${owner === undefined ? "EXTERNAL_DM=1" : "MODE=personal"} contradicts DM_NOTIFICATIONS=0`,
+    );
   }
   return makeConfig({
-    origin: required(env, "GATEWAY_ORIGIN"),
+    origin: originOf(env),
     apiPath: env.GATEWAY_API_PATH ?? "/v1",
     listenHost: env.LISTEN_HOST ?? "0.0.0.0",
     port: int(env.PORT, 8080),
@@ -766,22 +843,31 @@ export const loadConfig = (
     vapid: {
       publicKey: required(env, "VAPID_PUBLIC_KEY"),
       privateKey: required(env, "VAPID_PRIVATE_KEY"),
-      subject: required(env, "VAPID_SUBJECT"),
+      // Whom a push service can write to. With one person there is one contact.
+      subject:
+        owner === undefined
+          ? required(env, "VAPID_SUBJECT")
+          : env.VAPID_SUBJECT || contactLink(env),
     },
     attachedRelays,
     pushOrigins,
     acceptBridges: flag("ACCEPT_BRIDGES", env.ACCEPT_BRIDGES, false),
     refusedHosts: list(env.REFUSED_HOSTS),
     maxPendingPerBridge: int(env.MAX_PENDING_PER_BRIDGE, 300),
-    access: env.ACCESS === "closed" ? "closed" : "open",
+    ...(owner === undefined ? {} : { owner }),
+    ...(env.OWNER_KEY_FILE ? { ownerKeyFile: env.OWNER_KEY_FILE } : {}),
+    signerRelays: list(env.SIGNER_RELAYS),
+    ...(owner === undefined || env.ACCESS
+      ? { access: env.ACCESS === "closed" ? ("closed" as const) : ("open" as const) }
+      : {}),
     approvedPubkeys: new Set(list(env.APPROVED_PUBKEYS)),
     limits: {
-      max_subscriptions_per_pubkey: int(env.MAX_SUBSCRIPTIONS_PER_PUBKEY, 10),
+      ...given("max_subscriptions_per_pubkey", env.MAX_SUBSCRIPTIONS_PER_PUBKEY),
       max_expiry_seconds: int(env.MAX_EXPIRY_SECONDS, 30 * 86400),
       max_payload_bytes: int(env.MAX_PAYLOAD_BYTES, 2400),
       max_body_bytes: int(env.MAX_BODY_BYTES, 524288),
       max_nip9a_relays: int(env.MAX_NIP9A_RELAYS, DEFAULT_LIMITS.max_nip9a_relays),
-      max_read_relays: int(env.MAX_READ_RELAYS, DEFAULT_LIMITS.max_read_relays),
+      ...given("max_read_relays", env.MAX_READ_RELAYS),
     },
     capacity: {
       ...given("maxSubscriptions", env.MAX_SUBSCRIPTIONS_TOTAL),
@@ -795,7 +881,7 @@ export const loadConfig = (
     ...(env.OPERATOR_CONTACT ? { operatorContact: env.OPERATOR_CONTACT } : {}),
     blockedRelays: list(env.BLOCKED_RELAYS),
     rateLimitPerMinute: int(env.RATE_LIMIT_PER_MINUTE, 600),
-    dbPath: env.DB_PATH ?? "nostr-push.sqlite",
+    dbPath: env.DB_PATH ?? DEFAULT_DB_PATH,
     mayRead,
     ...(dm !== undefined ? { dm } : {}),
     privilegedPublicKinds: list(env.PRIVILEGED_PUBLIC_KINDS).map((k) => int(k, 0)),
@@ -811,7 +897,7 @@ export const loadConfig = (
     allowInsecureEndpoints: env.ALLOW_INSECURE_ENDPOINTS === "1",
     allowPrivateRelays: env.ALLOW_PRIVATE_RELAYS === "1",
     relayDialUrls: parseDialUrls(env.RELAY_DIAL_URLS),
-    trustProxy: env.TRUST_PROXY === "1",
+    trustProxy: trusted(env.TRUST_PROXY),
     reqPlanning: {
       batchWindowMs: int(env.REQ_BATCH_WINDOW_MS, DEFAULT_REQ_PLANNING.batchWindowMs),
       maxPubkeysPerFilter: int(

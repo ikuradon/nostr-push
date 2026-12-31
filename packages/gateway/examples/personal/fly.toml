@@ -1,0 +1,52 @@
+# A gateway for one person at Fly.io. README.md in packages/gateway/examples/personal says how. Change the first
+# four values.
+
+# Its address becomes https://<this name>.fly.dev, so the name has to be free.
+app = "my-push-server"
+# The region next to you (fly platform regions).
+primary_region = "fra"
+
+[env]
+  # Your public key, npub1…, never the secret one.
+  OWNER = ""
+  # Whom the operator of a relay can write to: mailto: or https:. It is public.
+  OPERATOR_CONTACT = "mailto:you@example.com"
+
+  MODE = "personal"
+  GATEWAY_ORIGIN = "https://$FLY_APP_NAME.fly.dev"
+  TRUST_PROXY = "fly-client-ip"
+
+[build]
+  dockerfile = "packages/gateway/Dockerfile"
+
+  # Only to take over the volume: the program runs as a user without rights.
+  [build.args]
+    START_AS = "root"
+
+[mounts]
+  source = "data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # It has to stay awake: it is the one that keeps the connections to your relays.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+
+# Also after "Delete everything", which ends the program: then it is a new gateway.
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

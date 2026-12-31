@@ -2,6 +2,7 @@
  * Composition of the reference gateway: attached relays that it reads, relays that call it
  * (NIP-9A), and outside relays that it reads for whoever wants it (`watches_external`).
  */
+import { rmSync } from "node:fs";
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -25,23 +26,37 @@ import {
 } from "./bridge.ts";
 import { Callbacks } from "./callbacks.ts";
 import { type GatewayConfig, offersDm } from "./config.ts";
-import { type CallbackFault, type ConnRole, Store, type SubscriptionRow } from "./db.ts";
+import {
+  type CallbackFault,
+  type ConnRole,
+  databaseFiles,
+  keepPrivate,
+  Store,
+  type SubscriptionRow,
+} from "./db.ts";
 import { httpTransport, type PushTransport, Sender } from "./delivery/sender.ts";
 import { buildRouter } from "./http/routes.ts";
 import { createServer } from "./http/server.ts";
+import { addSetup } from "./http/setup.ts";
 import { Inbox } from "./inbox.ts";
+import { keysFileOf } from "./instance-keys.ts";
 import { Intake } from "./intake.ts";
 import { createLogger, type Logger } from "./log.ts";
 import { Metrics } from "./metrics.ts";
+import { ownerSigner } from "./owner-key.ts";
+import { Pairings } from "./pairing.ts";
 import { PrivateMuteCache } from "./private-mutes.ts";
 import { policyFromConfig, type ReadPolicy } from "./read-policy.ts";
 import { Asker } from "./relay/asker.ts";
 import { isBlocked } from "./relay/blocked.ts";
 import { Doors } from "./relay/doors.ts";
 import { neededLists } from "./relay/lists.ts";
-import { enabledGroups } from "./relay/sources.ts";
+import { SignIns } from "./relay/sign-in.ts";
+import { enabledGroups, readsOutside } from "./relay/sources.ts";
 import { WatchSet } from "./relay/watch-set.ts";
 import type { RelayWatcher } from "./relay/watcher.ts";
+import { Setup } from "./setup.ts";
+import type { AuthSigner } from "./signer.ts";
 import { Verifier } from "./verified.ts";
 
 /** `meta` key: the gateway pubkey at the last start, which private mutes are encrypted to. */
@@ -65,7 +80,25 @@ export interface GatewayOptions {
   transport?: PushTransport;
   bridgeKeys?: KeyFetcher;
   now?: () => number;
+  /** Signs in as the person of a personal gateway (`config.owner`). */
+  signer?: AuthSigner;
+  /** Its owner had everything deleted: this gateway has stopped, and the program should end. */
+  onWiped?: () => void;
 }
+
+/** What signs in as the owner of a personal gateway. Two ways would hide which one was used. */
+const signerOf = (
+  { owner, ownerKeyFile }: GatewayConfig,
+  signer: AuthSigner | undefined,
+): AuthSigner | undefined => {
+  if (owner === undefined || ownerKeyFile === undefined) {
+    return signer;
+  }
+  if (signer) {
+    throw new Error("OWNER_KEY_FILE and a signer are both given: take the file away");
+  }
+  return ownerSigner(ownerKeyFile, owner);
+};
 
 export class Gateway {
   readonly config: GatewayConfig;
@@ -86,18 +119,35 @@ export class Gateway {
   readonly asker: Asker;
   /** Every relay that is read. */
   readonly relays: WatchSet;
+  /**
+   * Whom the gateway may sign in as, and with what: the person of a personal gateway. A signer that is
+   * set or taken away here counts at once.
+   */
+  readonly signIns: SignIns;
+  /** Their remote signer (NIP-46): how it comes and goes. */
+  readonly pairings: Pairings;
+  /** What the owner of a personal gateway sees and does at `/setup`. */
+  readonly setup: Setup | undefined;
   /** The attached ones among them. */
   readonly watchers: RelayWatcher[];
   readonly server: http.Server;
   readonly now: () => number;
   readonly startedAt: number;
   #maintenance: NodeJS.Timeout | undefined;
+  readonly #onWiped: () => void;
+  #wiped: Promise<void> | undefined;
 
   constructor(config: GatewayConfig, opts: GatewayOptions = {}) {
+    // First of all: a key that others can read stops everything.
+    const signer = signerOf(config, opts.signer);
     this.config = config;
+    this.#onWiped = opts.onWiped ?? (() => {});
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
     this.startedAt = this.now();
     this.logger = opts.logger ?? createLogger({ level: config.logLevel, salt: config.logSalt });
+    if (config.owner !== undefined) {
+      keepPrivate(config.dbPath);
+    }
     this.store = new Store(config.dbPath);
     this.policy = opts.policy ?? policyFromConfig(config.mayRead);
     this.privateMutes = new PrivateMuteCache(config.secretKey, {
@@ -155,6 +205,13 @@ export class Gateway {
       logger: this.logger,
       now: this.now,
     });
+    this.signIns = new SignIns({
+      serves: (pubkey) => pubkey === config.owner,
+      refusals: this.store,
+      now: this.now,
+      timeoutMs: config.timing.signerTimeoutSeconds * 1000,
+      onQuestion: (result) => this.metrics.inc("nostr_push_signer_questions_total", { result }),
+    });
     this.relays = new WatchSet({
       config,
       store: this.store,
@@ -164,7 +221,20 @@ export class Gateway {
       verifier: this.verifier,
       now: this.now,
       doors,
+      signIns: this.signIns,
     });
+    this.pairings = new Pairings({
+      config,
+      store: this.store,
+      signIns: this.signIns,
+      logger: this.logger,
+      now: this.now,
+      doors,
+      onPaired: () => this.setup?.paired(),
+    });
+    if (signer) {
+      this.signIns.set(signer);
+    }
     this.watchers = this.relays.attached;
     const bridge = new BridgeVerifier(
       opts.bridgeKeys ?? httpKeyFetcher({ allowInsecure: config.allowInsecureEndpoints }),
@@ -188,11 +258,20 @@ export class Gateway {
       onRemoved: (id) => this.#removed(id),
       onRefreshed: (sub) => this.relays.refresh(sub),
       onLists: (id) => this.relays.listChanged(id),
+      onTest: (sub) => this.signIns.userIsThere(sub.pubkey),
       enqueueControl: (sub, payload) => this.enqueueControl(sub, payload),
       diagnostics: (sub) => this.diagnostics(sub),
       health: () => this.health(),
       metricsText: () => this.metricsText(),
     });
+    const { owner } = config;
+    if (owner !== undefined) {
+      const { store, now, logger, pairings, signIns } = this;
+      const diagnostics = (sub: SubscriptionRow) => this.diagnostics(sub);
+      this.setup = new Setup({ config, owner, store, pairings, signIns, diagnostics, now });
+      const wipe = () => void this.wipe();
+      addSetup(router, { config, owner, store, setup: this.setup, logger, now, wipe });
+    }
     this.server = createServer({
       router,
       origin: config.origin,
@@ -222,6 +301,10 @@ export class Gateway {
     this.metrics.describe(
       "nostr_push_outside_events_dropped_total",
       "Dropped at once: too long, late (for a question that was closed meanwhile), not asked for, or with a wrong signature",
+    );
+    this.metrics.describe(
+      "nostr_push_signer_questions_total",
+      "Challenges a person's signer was asked to sign, by what came of it",
     );
     this.metrics.describe(
       "nostr_push_lists_read_total",
@@ -279,8 +362,30 @@ export class Gateway {
     }
   }
 
+  /**
+   * A personal gateway is for one person, and `access` stops only who comes anew. Those who are stored
+   * already, from another mode or another `OWNER`, would be served on with nobody knowing, and the way
+   * to somebody else's signer would lie there for nothing.
+   */
+  #onlyTheOwner(): void {
+    const { owner } = this.config;
+    const others = (pubkeys: string[]) => owner !== undefined && pubkeys.some((p) => p !== owner);
+    if (others(this.store.listSubscriptions().map((s) => s.pubkey))) {
+      throw new Error(
+        "the database has registrations of others than OWNER: give this gateway its own",
+      );
+    }
+    if (others(this.store.pairedPubkeys())) {
+      throw new Error(
+        "the database has the signer of somebody else than OWNER: give this gateway its own",
+      );
+    }
+  }
+
   /** Starts relays, sender, maintenance and the HTTP server. Resumes committed pushes. */
   async start(): Promise<void> {
+    this.#onlyTheOwner();
+    this.pairings.resume();
     this.#sweepAfterKeyChange();
     this.#leaveRefusedHosts();
     // Together, or each registration would wait for the disk.
@@ -317,11 +422,38 @@ export class Gateway {
     // First, so that what it has asked the relays is still answered.
     await this.inbox.stop();
     this.asker.stop();
+    this.pairings.stop();
     await this.relays.stop();
     await this.sender.stop();
     this.#stillAlive();
     this.policy.close();
     this.store.close();
+  }
+
+  /**
+   * Leaves nothing of a personal gateway: its pairing, its registrations, the database and the keys it
+   * made itself. What the operator has set by hand is not ours to delete.
+   */
+  wipe(): Promise<void> {
+    // Once, however often somebody clicks.
+    this.#wiped ??= this.#wipe();
+    return this.#wiped;
+  }
+
+  async #wipe(): Promise<void> {
+    const { dbPath } = this.config;
+    // The signer is told while there still is a connection to it.
+    this.pairings.unpair();
+    try {
+      await this.stop();
+    } finally {
+      const keys = keysFileOf(dbPath);
+      for (const file of [keys, `${keys}.new`, ...databaseFiles(dbPath)]) {
+        rmSync(file, { force: true });
+      }
+    }
+    this.logger.info("everything deleted by the owner");
+    this.#onWiped();
   }
 
   /**
@@ -384,6 +516,8 @@ export class Gateway {
         ...(c.acceptBridges ? ["activation", "bridges"] : []),
         // Of no meaning where no proof is asked for.
         ...(c.acceptBridges || c.pushOrigins?.some((o) => o.proof) ? ["blinded_proof"] : []),
+        // The mode, not whether a signer is there: that is for its owner's eyes (diagnostics).
+        ...(c.owner !== undefined ? ["user_auth"] : []),
       ],
       ...(c.contact ? { contact: c.contact } : {}),
     };
@@ -441,6 +575,8 @@ export class Gateway {
         this.enqueueControl(sub, expiringPayload(sub.pubkey, sub.id, sub.expires_at));
       }
     }
+    this.pairings.noticeEnd();
+    this.store.pruneSetupAccess(now);
     this.store.pruneSeen(now - timing.seenRetentionSeconds);
     this.store.pruneNip98(now);
     this.inbox.sweep();
@@ -486,8 +622,7 @@ export class Gateway {
     const gap = this.store.getGap(sub.id);
     const held = this.store.listRefs(sub.id).map((l) => l.kind);
     const missing = neededLists(sub).filter((kind) => !held.includes(kind));
-    const { nip65_read, dm_relays, fallback } = sub.relays;
-    const outside = this.config.watchExternal && (nip65_read || dm_relays || fallback);
+    const outside = readsOutside(sub, this.config);
     // The attached relays and those that call need no lists for readiness.
     const needs: Record<FilterGroup, number[]> = {
       public: outside ? [KIND.contacts, KIND.relayList] : [],
@@ -623,7 +758,7 @@ export class Gateway {
           name: "nostr_push_outside_relays",
           labels: { state },
           value,
-          help: "Outside relays that registrations want, by what they do (left_alone: they refused, are silent or flood; waiting: for a place or a turn)",
+          help: "Outside relays that registrations want, by what they do (left_alone: they refused, are silent or flood; waiting: for a place or a turn). One that is read anonymously and signed in counts twice",
         });
       }
       gauges.push({

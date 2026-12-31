@@ -523,6 +523,16 @@ The draft was read once more before this was written: PR #2194 still stands at `
     gateway keeps the time at which a registration came to want an outside relay (`anon-b` among
     the checkpoints) and begins there. For messages, whose dates are blurred, nothing can be told from
     before the first REQ: they are marked as seen, and a wait of more than an hour is a `gap`.
+    They are seen for the whole registration, so that no copy rings from elsewhere. But if a relay that was
+    read before is away, or waits for a phone that sleeps (107), one of them may be what it got meanwhile,
+    and it does not ring from there any more. A personal gateway tells that as a `gap` too, if the date of
+    the message allows it: since the relay was last read, or, where the person was never signed in, since
+    that was wanted. What such a relay shows without a sign-in does not count, because it may hold others
+    back, and one that never asks for a sign-in is no exception. One that has waited for less than a minute
+    owes nothing yet: of two new relays one is always the first, and nothing was missed. A gateway for many
+    tells nobody, so there such a message is lost without a word: whether there was one cannot be known,
+    most often there was none, and a `gap` never clears (17). To let it ring, the seen ids would have to say
+    where they were found.
 76. **Lists and readiness.** The NIP wants "no list the group needs" missing, and says which only for
     relays without outside sources. Read here: the relay list of an enabled source, and
     `kind:3` where `follows` is used. A missing mute list does not count, because a client cannot
@@ -584,3 +594,228 @@ The draft was read once more before this was written: PR #2194 still stands at `
 93. **`message` and `rejected` in the NIP.** The NIP had `message` as the relay's text except with two
     states, but a refused connection or a NIP-11 document has no text to quote. It now says that
     either may speak. `rejected` was an extension of the reference gateway and is in the table now.
+
+## Personal gateways
+
+94. **"Never AUTH" is about the gateway's own key.** The NIP forbade every sign-in at an external relay,
+    because a gateway for strangers has nothing to sign in with but itself, and that is nobody a
+    relay knows. A gateway for one person can be given that person's word. The rule now names the
+    key that may not be used, and says where the user's may.
+95. **`quiet` as the user.** The NIP let only a connection with the read grant claim it. A relay that took
+    the user's sign-in and has nothing says so to the person it would tell, so it counts as covered.
+96. **No new state.** A signer that is silent, refuses or signs something else is `auth-required`, which is
+    true: the relay wants a sign-in and has none. `message` says whose turn it is.
+97. **`user_auth` stands for the mode, not for a pairing.** Whether a signer is there right now would tell
+    everybody who reads the metadata when the owner's messages are not watched. The owner reads it in
+    the diagnostics.
+98. **Fallback relays get no sign-in**, also with the user's word at hand: they are the operator's choice
+    and stand in no list of the user. The same address in the user's own list gets one.
+99. **Open: a fuller push for one's own gateway.** What was read as the user rings without `from` and
+    `preview`, because the NIP keeps them for what the public may read. The body of a push is
+    encrypted for the user's own device, so a personal gateway could put the name and text of a
+    members' post in it and tell nobody new, except where a bridge or a Service Worker keeps
+    more than it should. Nothing is built; it needs a rule in the NIP first, and a word on lock screens.
+
+## The sign-in
+
+The state table of a connection that may sign in (`packages/gateway/src/relay/connection.ts`, `#onChallenge` to
+`#forgetSignIn`). It is on paper because a mistake here costs messages or signs too much. Somebody who did
+not write it has checked it against the code, state by state, and found one fault (105); a change is to
+be checked in the same way. "Own" is the gateway's own key at an attached relay; "user" is a personal
+gateway at an outside relay, whose signer may be asked only now and then (105).
+
+| State | `authPending` | What the relay sends on it counts |
+| --- | --- | --- |
+| **open**: no challenge yet | no | as `unverified` |
+| **asking**: the signer has the newest challenge | yes | not |
+| **sent**: `AUTH` is out, `OK` is not in | yes | not |
+| **signed in** | no | as verified |
+| **failed**: the newest challenge has no answer the relay took | no | not |
+
+| What happens | open | asking | sent | signed in | failed |
+| --- | --- | --- | --- | --- | --- |
+| A new challenge | asking, or failed if the signer may not be asked: the first one of a connection makes no wait shorter | the open question is dropped; asking with the new one, once the signer is done with the old | as in asking; the late `OK` is ignored | own: asking. user: kept, nothing else happens | asking, or failed |
+| The same challenge again | does not happen | nothing | nothing | nothing | nothing |
+| The signer answers, and the check holds | | sent | an answer to a dropped question: thrown away | as before it | as before it |
+| It is silent for 20 s, says no, or the check fails | | failed | | | |
+| It answers after these 20 s | | | | | the answer is not sent. user: signed, it may be asked again at once (112); a no counts as one. If they have said the opposite to a newer question, neither (113) |
+| user: they tap for it (106) | the next question needs no wait | the question goes to the signer once more | as in open | as in open | asking. While two questions have no answer (113), the newer one goes to the signer once more |
+| No relay of a remote signer is there | nothing | failed after 20 s | nothing | nothing | user: not asked until one is back |
+| `OK` true for our event | | | signed in; every REQ goes out anew | | |
+| `OK` false for our event | | | failed | | |
+| user: `CLOSED restricted:` to a REQ | a refusal, as at any outside relay | as `auth-required:` | as `auth-required:` | a refusal, as at any outside relay | as `auth-required:` |
+| `CLOSED auth-required:` to a REQ, or an `EOSE` that says there is more after a sign-in | the REQ waits for a challenge | it is sent anew once signed in | the same | user: asking, with the challenge that was kept or the next new one. own: the REQ waits for a challenge | it waits |
+| Time passes until the signer may be asked | | | | | user: asking. own: nothing |
+| The socket closes | ends | the question is dropped | ends | ends | ends |
+
+- An answer is used only if the question is still the connection's: each question has a token of its own,
+  and a new challenge, a new socket and the end of a connection drop it. So nothing signed for one socket is
+  sent on another, and nothing for a challenge that is not good any more.
+- Every new question makes a new epoch. A REQ from an earlier epoch never moves a checkpoint.
+- A relay that takes `AUTH` and never says `OK` leaves it at "sent": nothing counts, until the socket closes.
+- "Counts" is about coverage, and what the diagnostics may claim. A new message that a relay brings without a
+  sign-in rings in every state. So a closed socket is opened again whatever the signer does, with the waiting of
+  any outside relay. One case is left out: the relay sent a challenge, there was no sign-in, and it has never
+  sent an `EOSE` without one. There is nothing to read there, and it waits until the signer may be asked, or
+  for an hour, in case the connection was only cut off too early to tell.
+- How far messages were shown without a sign-in is kept in a checkpoint of its own (`priv-u`), which claims
+  nothing and is no coverage (107).
+- "Restricted" is what some relays say to whoever is not signed in ("does not serve kind-4 to unauthenticated
+  users"). Taken for a refusal, it ended the connection on which the signer was being asked, each time anew.
+  Said after the sign-in, it means the user. Said before any challenge, there is nothing to sign.
+
+100. **A challenge that names another relay.** It is a text like any other. The `relay` tag is the address we
+     connected to, so what is signed is worth nothing at the relay it names, unless that one does not look
+     at the tag. NIP-42 tells relays to look.
+101. **A second challenge on a connection that is signed in.** NIP-42 says a sign-in holds for as long as the
+     connection. The gateway's own key answers all the same, as ever; it costs nothing. A user's signer is
+     asked only once the relay refuses something, or a relay with a new challenge each minute would ask it
+     1,440 times a day.
+102. **The check is the same for both keys**, with the relay and the challenge as the only two tags, in this
+     order. A signer that sorts them or adds one has not signed what it was asked to.
+103. **A place of its own for the person.** Signed in as somebody, a connection is another place in the watch
+     set than the anonymous one to the same relay: with its own waiting after a refusal, its own
+     checkpoints, and one person's questions only. A second person at the same relay would get a third
+     one. `max_extra_relays` relays, those of two lists and both kinds of connection are 60 at most.
+104. **Which relays want a sign-in for posts** is learned from what they do (`CLOSED auth-required:`, NIP-11,
+     `auth` in an `EOSE`) and kept in the checkpoints, so that a restart does not have to be refused again.
+     Not learned: a relay that leaves out what the public may not see and says nothing. Its other posts
+     ring, and nobody knows what is missing.
+105. **How often a signer is asked.** Once for each connection to a relay that wants a sign-in; a connection
+     holds for hours or days. One that ends every connection after a minute, or refuses again after each
+     sign-in, gets six answers at once and then one in ten minutes: 150 a day at most, for this relay alone.
+     A signer that does not answer is asked again after 5, 10, 20 minutes and so on up to 6 hours, that is
+     10 times on the first day and 4 on each day after it. A challenge that comes meanwhile may end the wait
+     after five minutes, but not one that comes because we connected again: at a relay that hangs up on
+     whoever does not sign in, each wait would be five minutes long. The price of one in ten minutes: a
+     relay that ends every connection after a minute and shows nothing without a sign-in is read one minute
+     in ten, and rings that much later. A key file has nobody to spare, so it may sign every 30 seconds,
+     which is enough for such a relay. A no is not asked again until the person taps or pairs again. It is
+     written down, so an update does not ask either.
+106. **The user is there** when they tap "Send a test notification", which needs their device's token.
+     It asks once more at every relay that waits for the signer. A no is taken back by such a tap or by a
+     yes, and by nothing else: that another question has no answer does not make it a maybe.
+107. **From when on, signed in.** For posts from where the anonymous connection came to, or was wanted,
+     since the relay may have refused it for hours. For messages from the moment there is a signer: what lay
+     there before is taken for read, as with every first question for gift wraps (75). Between that moment
+     and the first sign-in lies a person who has to find their phone, and not only a connection. Dates are
+     blurred into the past, never into the future: a gift wrap dated after the moment is new, and rings. One
+     dated in the two days before it may be either. It does not ring, and if the first sign-in took more
+     than a minute it is told as a `gap`, without the hour of note 75. Where there is no such message at a
+     relay, its sign-in leaves no `gap`, unless it took nearly two days: the question cannot reach back that
+     far then (17). The exception is a relay that answers for messages without a sign-in too. What it had was
+     seen when it first did, so what it shows that way later is new, and rings: after a lost connection, a
+     restart, or a signer that came meanwhile. A connection is always asked before the sign-in, so this needs
+     no knowledge whether a relay shows all, some or nothing without one. If the sign-in is faster than that
+     first answer, what is not seen yet may be either, and is a `gap` if the relay was last read more than a
+     minute before. One that is being read when the signer comes was read until then, though its checkpoint
+     may be ten minutes old (86). The limit of that is a connection that is dead without anybody having
+     noticed, for one probe interval at most: it counts as read until the signer came too. A message that was
+     lost on it in that moment may neither ring nor be told, if the sign-in is then faster than the relay's
+     first answer. If the right was gone for more than a minute and is given again, a message that came
+     meanwhile to a relay that refuses everybody without a sign-in is told as a `gap` too (108).
+108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
+     them, and who takes the right away should not find it in the database. That holds for each of their
+     registrations, also one that is `gone` or has messages turned off, and if nothing runs when the right
+     goes, it is done at the next start. Each relay is asked without the sign-in from then on, and what it
+     shows so rings if it is new. Whether a relay answers so is not known before: the first question for a
+     device that comes while the relay is signed in goes out signed in, and a slow answer may come after the
+     sign-in. But no time is needed to tell what is new. Everything that was read is among the seen ids, and
+     these go back four days, of which a gift wrap's date takes two. So the anonymous question goes on from a
+     day before the right went, or from the first question if that was later, or from how far the relay was
+     last read without the sign-in. A relay that never answers without one leaves only that in the database:
+     when the right went, and since when somebody was read, but not until when. If they had not been read for
+     more than a day by then, because the gateway stood still or the relay was away, that much can be seen: the
+     question goes on from two days before, as far as the seen ids can tell, and the rest is told as a `gap`. A
+     registration that is not read just then keeps only how far the relay was read without the sign-in. Where
+     that never was, it begins anew when it comes back, and what came meanwhile is taken for read without a
+     word. Another signer for the same person goes on where the one before was.
+109. **Both connections bring a post** where the relay shows some of it to everybody: the seen ids sort that
+     out. If the signed-in one is first, the event is asked for by its id on the anonymous one, and rings
+     with name and text if it is there.
+110. **A client of our own for NIP-46.** `nostr-tools` has one. It opens sockets without looking where a name
+     leads, numbers its questions in a row, and asks into the void when no relay is there. Its
+     encryption and its writer of `nostrconnect://` addresses are used, the rest is written here.
+111. **What a signer allows cannot be read.** NIP-46 has no answer that lists it. So "not more than was asked"
+     is kept on our side: five methods have a name in the program (`connect`, `get_public_key`,
+     `sign_event`, `switch_relays`, `logout`), `sign_event` is only sent for a sign-in, and nothing about
+     permissions is stored.
+112. **A late answer.** The question to a phone lives for five minutes, of which the relay's side waits for
+     20 seconds. What comes after that cannot be sent any more, but somebody has just looked at their phone:
+     the next question follows at once, and they can say "always". Only once until a sign-in worked or they
+     tap, or a signer that needs 25 seconds each time would be asked without end.
+113. **Two for one relay** can lie on a phone if its owner taps "Send a test notification" or "Ask my signer
+     again", or opens the setup page, within five minutes of a question they did not see. However often they
+     do, there is no third: they answer one of the two, and the one that can still be used follows (112).
+     Without them the one before has run out (`expiration`, NIP-40), for signers and relays that look at it.
+     Relays are not expected to keep such events at all, so for a signer that was closed both may be lost, and
+     nobody here can know. A tap therefore sends the newer one again: the same question with the same id, by
+     which a signer that has it knows it, in an event of its own that is good for a minute, since a relay
+     may pass the same event on only once. If two were answered, the newer one counts. Whoever approves
+     that and then clears the other one away with a no has signed in, and has not refused.
+114. **A signer whose relays are gone** is not asked, and its silence does not count: nobody has to wait six
+     hours after an outage of one hour. The diagnostics say that it cannot be reached.
+115. **Relays of a signer that want a sign-in themselves** cannot be used. The key the gateway has for its
+     signer could do that and tell them nothing new, but it would be a third key that signs in
+     somewhere. Whoever pairs finds out at once, and takes another relay.
+116. **The key of a pairing is sealed with the gateway's key**, as private mutes are, so a copy of the database
+     alone cannot ask the signer anything. A new gateway key therefore ends the pairing, without a
+     `logout`: the old session stays in the signer's list until its owner takes it out.
+117. **Any error is a no.** Signers have their own words for "not allowed", "locked" and "I do not know you",
+     and none of them is better asked again by itself.
+118. **An end at the signer** is noticed at the next question. To ask now and then whether it still holds would
+     wake a phone for nothing, so what is signed in lasts until its connection ends. Whoever wants it to
+     end at once does it here.
+
+## Setting up a personal gateway
+
+119. **The first code is printed, not logged.** The log has no secrets, and is what people send to somebody who
+     helps them. The code goes to the standard output beside it, where `docker logs` shows both. It opens a
+     page that shows its owner's relays and can end a pairing, but cannot give the right to sign in to
+     anybody else: only a signer of `OWNER` can be paired.
+120. **A code for each start, until a signer is paired.** Only its hash is stored, so the second start cannot
+     print the first one again. It prints a new one, and the one before is worth nothing. After the first
+     pairing no start prints any, also when that pairing was ended: an old log should open nothing.
+121. **Five codes a minute from one client**, not from all together. Nobody guesses 128 bits either way, but
+     with one limit for all a stranger could keep the owner out.
+122. **Whoever can write to the database can open the page.** The commands of the admin tool make themselves a
+     session of a minute there and then use the page's own addresses on the loopback. A second door, a
+     socket or a port, would need its own lock. They have the machine already.
+123. **The commands ask the running gateway** (`LISTEN_HOST` and `PORT`). `unpair` works without it: it deletes the
+     pairing in the database, says that the signer has not been told, and a gateway that runs all the
+     same notices within a minute and does the rest.
+124. **No relay of ours for `nostrconnect://`.** Whoever pairs with an address of the gateway has to name a relay
+     that their signer uses, or the operator names some (`SIGNER_RELAYS`). A default in the program would
+     send everybody's first contact to one stranger who never agreed. An address of the signer
+     (`bunker://`) brings its relays along.
+125. **"Delete everything"** ends the pairing, stops, and deletes the database and the file with the keys. Then
+     the program ends. If something starts it again it is a new gateway with a new code. What the
+     operator has set by hand (keys in the environment, `OWNER_KEY_FILE`) it cannot delete, and says so.
+126. **Keys made by the gateway itself** are for this mode only. A gateway for many has an operator who backs up
+     its keys apart from the database; the person who runs one for themselves loses the paper they are
+     written on. The price: a copy of the whole volume holds the key and what is sealed with it, so it
+     is as good as the pairing. A copy of the database alone is not.
+127. **`403` before `404`.** The NIP answers `404` for a subscription of somebody else. At a personal gateway
+     everybody but its user is somebody else, whatever they ask for, so every request another key signed is
+     `403 closed`. Requests with a bearer token are answered as everywhere: only the user's devices have one.
+128. **Metrics of one person.** Counters of a gateway for many say how it is; those of a gateway for one say
+     when that person gets a message. So a personal gateway answers `401` at `/metrics` until there is a
+     `METRICS_TOKEN`. A proxy of one's own would not pass `/metrics` on, a hosting platform passes everything.
+129. **An address nobody knows beforehand.** Platforms give a service its address when they make it, and say it
+     in a variable of their own. `GATEWAY_ORIGIN` may therefore name another variable (`$NAME`), for the
+     program and for its commands alike. The program knows no platform by name.
+130. **Who the client is, behind somebody else's proxy.** With `TRUST_PROXY=1` it is the last address in
+     `X-Forwarded-For`. On some platforms that one is the platform's own, so all clients would share the five
+     tries for a code (121). There `TRUST_PROXY` takes the name of the header that has the client: at Fly.io
+     `Fly-Client-IP`, at Render `CF-Connecting-IP`, which [its guide](https://render.com/articles/host-pocketbase-on-render)
+     says to trust, unlike the first address in `X-Forwarded-For`, which a client can make up. Neither was
+     tried on a running service.
+131. **Started as root, for a moment.** Some platforms mount a volume for root alone, and the image's user could not
+     write to it. Only there the image starts as root (`START_AS`, or the user the platform sets), hands the
+     volume over and gives up its rights before the program begins. By default it never has them.
+132. **Two volumes in the compose file**, one of them worth keeping. In one alone the proxy, which faces the
+     Internet, could read the gateway's keys. The other has the certificate, and the proxy gets a new one
+     without it.
+133. **No secret key at a platform.** Whoever runs the platform can read what a program there reads, also a file
+     that is called a secret. A pairing can be ended, a key cannot be taken back, so the files for
+     platforms do not ask for one, and the page for hosts says never to take one.

@@ -796,7 +796,7 @@ deleted, and what was signed in closes at once, also while the signer is away. I
 the signer counts too, and is what counts if the machine is lost**; what is signed in by then stays so
 until its connection ends.
 With a file, take `OWNER_KEY_FILE` out, delete the file and restart. Either way the gateway signs in nowhere
-any more, and forgets how far it had read as you. It cannot forget the secret key for whoever has copied it.
+any more, and forgets how far it had read as you; relays that answer without a sign-in it reads on. It cannot forget the secret key for whoever has copied it.
 
 **"Delete everything"** on the page ends the pairing, deletes the database and the keys the gateway made, and
 ends the program. If Docker starts it again it is a new gateway with a new code. Your backups are yours to

@@ -38,6 +38,8 @@
  * loses nothing that can be dated. Gift wraps cannot be dated, so a DM replay from a
  * boundary older than the margin reports the window as a `gap`. Signed in as a person, whose first
  * sign-in may take an hour, one that is dated after the boundary rings, and any other is a `gap` (`#missed`).
+ * What a relay shows of a person's messages before the sign-in, or without one, proves nothing, since it may
+ * hold others back. How far that was read is `priv-u` all the same, so that it is told from what is new (`#openly`).
  */
 import {
   CATEGORY_KINDS,
@@ -109,7 +111,7 @@ const WITHOUT_TAPS = WITH_TAPS.filter(
 const BOTH: readonly FilterGroup[] = ["public", "dm"];
 
 /** A first sign-in that took longer than this may have cost messages (seconds). */
-const A_MOMENT = 60;
+export const A_MOMENT = 60;
 
 const NO_ROOM = "this server has no room for more people at this relay";
 const NO_SIGN_IN = "the relay asks for a sign-in, and this server signs in at its own relays only";
@@ -173,8 +175,11 @@ interface ReqState {
   eoseReceived: boolean;
   /** dm: an event of the group was delivered on this connection. */
   delivered: boolean;
-  /** dm, signed in as a person: a message that may have been new was taken for read, and a `gap` says so. */
-  missed: boolean;
+  /**
+   * dm: since when a message may be new though it is taken for read; `Infinity` if none may, or once a `gap`
+   * says so. Not known before there is such a message.
+   */
+  missedSince: number | undefined;
   /** An event of this attempt failed to commit: never advance its checkpoint. */
   failed: boolean;
   /**
@@ -302,6 +307,8 @@ export interface WatcherDeps {
   now: () => number;
   /** A newer list of a subscription was read and stored. */
   onList: (subId: string) => void;
+  /** Since when another relay has not brought a subscription's messages; `Infinity` if none is late. */
+  owed: (subId: string) => number;
 }
 
 /** A relay the gateway does not belong to. */
@@ -383,11 +390,6 @@ export class RelayWatcher {
   readonly #groups = new Map<string, readonly FilterGroup[]>();
   /** Outside: logical REQs that were sent before, which newcomers must not push out. */
   readonly #placed = new Set<string>();
-  /**
-   * Of a person: questions for messages that the relay has answered without a sign-in. What it shows that way
-   * was taken for read then, so what it shows that way later is new.
-   */
-  readonly #openly = new Set<string>();
   /** Current attempt per logical key. */
   readonly #reqs = new Map<string, ReqState>();
   /** Open (and relay-closed, until dropped) wires by wire id. */
@@ -655,6 +657,26 @@ export class RelayWatcher {
       return "priv-u";
     }
     return false;
+  }
+
+  /**
+   * Whether an attempt has brought all that the relay shows of a person's messages without a sign-in, and
+   * goes on doing so. That covers nothing, but it was read: what the relay shows that way later is new.
+   */
+  #openly(r: ReqState): boolean {
+    return (
+      this.#outside?.person !== undefined &&
+      r.group === "dm" &&
+      r.trust !== "auth" &&
+      r.eoseReceived &&
+      !this.#stopped &&
+      this.#reqs.get(r.key) === r &&
+      r.gen === this.priv.generation &&
+      this.priv.ready &&
+      r.closed === null &&
+      !r.failed &&
+      r.wire.paging === undefined
+    );
   }
 
   /** The privileged socket's AUTH standing for a REQ sent now. */
@@ -934,7 +956,6 @@ export class RelayWatcher {
         this.#noAnswer.delete(key);
         this.#pending[c].delete(key);
         this.#placed.delete(key);
-        this.#openly.delete(key);
       }
     }
     // A wire left with no live member is closed at once.
@@ -1400,6 +1421,8 @@ export class RelayWatcher {
     let boundary: number | undefined;
     /** Unverified coverage was claimed since the boundary (an EOSE before the challenge). */
     let claimed = false;
+    /** How far a person's messages were read without a sign-in. */
+    let openly: number | undefined;
     if (conn === "anon") {
       cp = store.getCheckpoint(sub.id, this.url, group, "anon");
       if (cp === undefined && this.#outside) {
@@ -1411,10 +1434,9 @@ export class RelayWatcher {
       // only, except on a relay that has not challenged (then also unverified coverage).
       const verified = store.getCheckpoint(sub.id, this.url, group, "priv");
       const unverified = store.getCheckpoint(sub.id, this.url, group, "priv-u");
-      cp =
-        trust === "unverified" && unverified !== undefined
-          ? Math.max(verified ?? unverified, unverified)
-          : verified;
+      openly = this.#outside?.person && group === "dm" ? unverified : undefined;
+      const shown = trust === "unverified" ? unverified : trust === "none" ? openly : undefined;
+      cp = shown !== undefined ? Math.max(verified ?? shown, shown) : verified;
       if (cp === undefined) {
         boundary = store.getCheckpoint(sub.id, this.url, group, "priv-b");
         claimed = trust === "auth" && unverified !== undefined;
@@ -1430,8 +1452,10 @@ export class RelayWatcher {
       // coverage: catch up from that baseline's boundary, with the margin. At an outside relay
       // nothing was read before the boundary, and what is older is not to ring.
       phase = "catchup";
-      since = group === "dm" ? boundary - TWO_DAYS - M : boundary - (this.#outside ? 0 : M);
-      cp = boundary;
+      // A relay that showed messages without a sign-in may have more since then, if it has not shown
+      // that again before the sign-in: then what is older than the boundary is a `gap` (`#missed`).
+      cp = Math.min(boundary, openly ?? boundary);
+      since = group === "dm" ? cp - TWO_DAYS - M : cp - (this.#outside ? 0 : M);
     } else if (cp === undefined) {
       phase = "baseline";
       since = group === "dm" ? now - TWO_DAYS - M : now;
@@ -1847,7 +1871,7 @@ export class RelayWatcher {
       eose: false,
       eoseReceived: false,
       delivered: p.delivered,
-      missed: false,
+      missedSince: undefined,
       failed: m ? m.failed : false,
       covered: false,
       advanced: false,
@@ -2061,7 +2085,7 @@ export class RelayWatcher {
         const outcome = await this.#d.intake.process(ctx, event);
         if (outcome === "deferred") {
           fail();
-        } else if (outcome === "baseline" && person) {
+        } else if (outcome === "baseline" && r.group === "dm") {
           this.#missed(r, event);
         }
       } catch (e) {
@@ -2080,32 +2104,25 @@ export class RelayWatcher {
     if (r.boundary === undefined) {
       return false;
     }
-    if (event.kind === KIND.sealedGiftWrap) {
-      if (!this.#outside?.person) {
-        return true;
-      }
-      if (r.trust !== "auth" && this.#openly.has(r.key)) {
-        return false;
-      }
+    if (event.kind === KIND.sealedGiftWrap && !this.#outside?.person) {
+      return true;
     }
     return event.created_at < r.boundary;
   }
 
   /**
-   * A person's message was taken for read, for its date does not say whether it was there before they gave us
-   * their signer. If their first sign-in was not a matter of a moment, it may have come meanwhile.
+   * A message was taken for read, since it was there when the relay was first asked. It may be new all the
+   * same: if a person's first sign-in was not a matter of a moment, it may have come meanwhile, and if
+   * another relay has not brought what it got lately, it does not ring from there any more either.
    */
   #missed(r: ReqState, event: NostrEvent): void {
-    const from = r.boundary;
-    if (
-      !r.missed &&
-      event.kind === KIND.sealedGiftWrap &&
-      from !== undefined &&
-      r.sentAt - from > A_MOMENT &&
-      event.created_at >= from - TWO_DAYS
-    ) {
-      r.missed = true;
-      this.#d.store.setGap(r.subId, from, r.sentAt);
+    const { frozen = r.sentAt, sentAt } = r;
+    const late = this.#outside?.person !== undefined && sentAt - frozen > A_MOMENT;
+    r.missedSince ??= Math.min(late ? frozen : Number.POSITIVE_INFINITY, this.#d.owed(r.subId));
+    const early = event.kind === KIND.sealedGiftWrap ? TWO_DAYS : 0;
+    if (event.created_at >= r.missedSince - early) {
+      this.#d.store.setGap(r.subId, r.missedSince, sentAt);
+      r.missedSince = Number.POSITIVE_INFINITY;
     }
   }
 
@@ -2145,7 +2162,7 @@ export class RelayWatcher {
           (r) =>
             r.conn === conn &&
             r.gen === probe.gen &&
-            r.covered &&
+            (r.covered || this.#openly(r)) &&
             !r.failed &&
             r.closed === null &&
             r.sentAt <= probe.sentAt,
@@ -2365,9 +2382,6 @@ export class RelayWatcher {
           }
           r.eose = true;
           r.phase = "live";
-          if (this.#outside?.person && r.group === "dm" && r.trust !== "auth" && !r.failed) {
-            this.#openly.add(r.key);
-          }
         }
         // The wire may now be movable: place what waited for room.
         const conn = due[0]?.r.conn;
@@ -2398,9 +2412,10 @@ export class RelayWatcher {
       });
       store.advanceCheckpoints(
         this.url,
-        due.flatMap(({ r, role }) =>
-          role ? [{ subId: r.subId, grp: r.group, conn: role, ts: to(r) }] : [],
-        ),
+        due.flatMap(({ r, role }) => {
+          const conn = role || (this.#openly(r) && "priv-u");
+          return conn ? [{ subId: r.subId, grp: r.group, conn, ts: to(r) }] : [];
+        }),
       );
       done(due);
     };
@@ -2708,13 +2723,15 @@ export class RelayWatcher {
     return { state: "caught-up", message: null };
   }
 
-  /** Whether every REQ of a subscription has caught up here. */
-  covers(subId: string): boolean {
+  /** Whether every REQ of a subscription has caught up here, or those for one group. */
+  covers(subId: string, group?: FilterGroup): boolean {
     const sub = this.#subs.get(subId);
     return (
       sub !== undefined &&
       this.required(sub).every(
-        (n) => this.#reqs.get(this.#key(n.group, n.conn, subId))?.covered === true,
+        (n) =>
+          (group !== undefined && n.group !== group) ||
+          this.#reqs.get(this.#key(n.group, n.conn, subId))?.covered === true,
       )
     );
   }

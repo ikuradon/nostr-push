@@ -523,6 +523,10 @@ The draft was read once more before this was written: PR #2194 still stands at `
     gateway keeps the time at which a registration came to want an outside relay (`anon-b` among
     the checkpoints) and begins there. For messages, whose dates are blurred, nothing can be told from
     before the first REQ: they are marked as seen, and a wait of more than an hour is a `gap`.
+    They are seen for the whole registration, so that no copy rings from elsewhere. But if a relay that was
+    read before is away, or waits for a phone that sleeps (107), one of them may be what it got meanwhile,
+    and it does not ring from there any more: that is a `gap` too, if its date allows it. To let it ring,
+    the seen ids would have to say where they were found.
 76. **Lists and readiness.** The NIP wants "no list the group needs" missing, and says which only for
     relays without outside sources. Read here: the relay list of an enabled source, and
     `kind:3` where `follows` is used. A missing mute list does not count, because a client cannot
@@ -648,6 +652,8 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
   any outside relay. One case is left out: the relay sent a challenge, there was no sign-in, and it has never
   sent an `EOSE` without one. There is nothing to read there, and it waits until the signer may be asked, or
   for an hour, in case the connection was only cut off too early to tell.
+- How far messages were shown without a sign-in is kept in a checkpoint of its own (`priv-u`), which claims
+  nothing and is no coverage (107).
 - "Restricted" is what some relays say to whoever is not signed in ("does not serve kind-4 to unauthenticated
   users"). Taken for a refusal, it ended the connection on which the signer was being asked, each time anew.
   Said after the sign-in, it means the user. Said before any challenge, there is nothing to sign.
@@ -690,12 +696,16 @@ gateway at an outside relay, whose signer may be asked only now and then (105).
      blurred into the past, never into the future: a gift wrap dated after the moment is new, and rings. One
      dated in the two days before it may be either. It does not ring, and if the first sign-in took more
      than a minute it is told as a `gap`, without the hour of note 75. Where there is none, nothing was
-     missed, and no `gap` stays for ever. The exception is a relay that shows messages without a sign-in
-     too: what it had was seen when it first answered, so what it shows after a lost connection is new. The
-     gateway knows that until its next start.
+     missed, and no `gap` stays for ever. The exception is a relay that answers for messages without a sign-in
+     too. What it had was seen when it first did, so what it shows that way later is new, and rings: after
+     a lost connection, a restart, or a signer that came meanwhile. A connection is always asked before the
+     sign-in, so this needs no knowledge whether a relay shows all, some or nothing without one. If the
+     sign-in is faster than that first answer, what is not seen yet may be either, and is a `gap`.
 108. **Without a signer again** the person's checkpoints go. They say how far their messages were read as
-     them, and who takes the right away should not find it in the database. Another signer for the
-     same person goes on where the one before was.
+     them, and who takes the right away should not find it in the database. Where the relay has also
+     answered without the sign-in, it is asked so from then on, and that goes on where the reading was; the
+     time stands for the anonymous question then, and moves on with it. Another signer for the same
+     person goes on where the one before was.
 109. **Both connections bring a post** where the relay shows some of it to everybody: the seen ids sort that
      out. If the signed-in one is first, the event is asked for by its id on the anonymous one, and rings
      with name and text if it is there.

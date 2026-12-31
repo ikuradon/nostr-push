@@ -11,13 +11,14 @@
  */
 import type { FilterGroup, NostrEvent } from "@nostr-push/protocol";
 import type { GatewayConfig } from "../config.ts";
-import type { Store, SubscriptionRow } from "../db.ts";
+import type { ConnRole, Store, SubscriptionRow } from "../db.ts";
 import type { Logger } from "../log.ts";
 import type { Doors } from "./doors.ts";
 import { Patience } from "./patience.ts";
 import type { SignIns } from "./sign-in.ts";
 import { type LeftOut, type Watched, type WatchedRelays, watchedRelays } from "./sources.ts";
 import {
+  A_MOMENT,
   type GroupState,
   type Outside,
   type Person,
@@ -76,7 +77,7 @@ export interface RelayState extends Watched {
   states: Partial<Record<FilterGroup, GroupState>>;
 }
 
-export interface WatchSetDeps extends Omit<WatcherDeps, "onList"> {
+export interface WatchSetDeps extends Omit<WatcherDeps, "onList" | "owed"> {
   doors: Doors;
   /** Who can be signed in as. */
   signIns: SignIns;
@@ -127,14 +128,20 @@ export class WatchSet {
   }
 
   #make(url: string, outside?: Outside): RelayWatcher {
-    return new RelayWatcher(url, { ...this.#d, onList: (id) => this.listChanged(id) }, outside);
+    const onList = (id: string) => this.listChanged(id);
+    const owed = (id: string) => this.#owed(id, url);
+    return new RelayWatcher(url, { ...this.#d, onList, owed }, outside);
   }
 
   #patienceWith({ url, person }: Wish): Patience {
     const key = placeOf({ url, person });
     let patience = this.#patience.get(key);
     if (!patience) {
-      const known = this.#config.fallbackRelays.includes(url) || this.#known.has(url);
+      const known =
+        this.#config.fallbackRelays.includes(url) ||
+        this.#known.has(url) ||
+        // Somebody who signs in now where they were read without it: it is the same relay.
+        this.#patience.get(url)?.known === true;
       patience = new Patience(known, this.#d.now);
       this.#patience.set(key, patience);
       if (this.#patience.size > MAX_REMEMBERED) {
@@ -316,6 +323,9 @@ export class WatchSet {
         this.#leave(p, sub.id);
       }
     }
+    if (this.#config.owner !== undefined) {
+      this.#dropSides(sub.id, relays, wishes);
+    }
     for (const wish of wishes) {
       const { url, person, groups } = wish;
       const key = placeOf(wish);
@@ -340,9 +350,6 @@ export class WatchSet {
         this.#store.initCheckpoint(sub.id, url, g, ...this.#from(sub.id, wish, g, now));
       }
       p.watcher?.setSubscription(sub, groups);
-    }
-    if (this.#config.owner !== undefined) {
-      this.#dropSides(sub.id, relays, wishes);
     }
     // Wanted again one day, a relay begins anew. This also ends what a stop cut short.
     this.#store.keepCheckpoints(sub.id, [
@@ -373,20 +380,57 @@ export class WatchSet {
 
   /**
    * How far a relay was read as the person, or for their messages without a sign-in, says nothing any
-   * more once it is read the other way.
+   * more once it is read the other way, but for what it shows without a sign-in: that is read both ways.
    */
   #dropSides(id: string, { watch }: WatchedRelays, wishes: readonly Wish[]): void {
     for (const [url, { groups }] of watch) {
       for (const g of this.#config.attachedRelays.includes(url) ? [] : groups) {
         const here = wishes.filter((w) => w.url === url && w.groups.includes(g));
+        const read = (conn: ConnRole) => this.#store.getCheckpoint(id, url, g, conn);
         if (!here.some((w) => w.person !== undefined)) {
+          const openly = g === "dm" ? read("priv-u") : undefined;
+          if (openly !== undefined) {
+            const until = Math.max(openly, read("priv") ?? openly);
+            this.#store.advanceCheckpoint(id, url, g, "anon", until);
+          }
           this.#store.dropCheckpoints(id, url, g, "priv");
         }
         if (!here.some((w) => w.person === undefined)) {
+          const openly = read("anon");
+          if (openly !== undefined) {
+            this.#store.advanceCheckpoint(id, url, g, "priv-u", openly);
+          }
           this.#store.dropCheckpoints(id, url, g, "anon");
         }
       }
     }
+  }
+
+  /**
+   * Since when another relay than `here` has not brought the messages of a registration that it was read for,
+   * or is to be read for once its person has signed in; `Infinity` if none owes any. What a new relay has
+   * already may be one of those.
+   */
+  #owed(id: string, here: string): number {
+    const { relays, wishes = [] } = this.#subs.get(id) ?? {};
+    const since = [...(relays?.watch ?? [])].map(([url, { groups }]) => {
+      const wish = wishes.find((w) => w.url === url && w.groups.includes("dm"));
+      const watcher = wish
+        ? this.#places.get(placeOf(wish))?.watcher
+        : this.attached.find((w) => w.url === url);
+      if (url === here || !groups.includes("dm") || watcher?.covers(id, "dm")) {
+        return Number.POSITIVE_INFINITY;
+      }
+      const read = (conn: ConnRole) => this.#store.getCheckpoint(id, url, "dm", conn);
+      const wanted = read("priv-b") ?? Number.POSITIVE_INFINITY;
+      return (
+        read("priv") ??
+        read("anon") ??
+        read("priv-u") ??
+        (this.#d.now() - wanted > A_MOMENT ? wanted : Number.POSITIVE_INFINITY)
+      );
+    });
+    return Math.min(...since);
   }
 
   #leave(p: Place, id: string): void {

@@ -402,6 +402,133 @@ describe("a signer that does not do what it should", () => {
   });
 });
 
+describe("a relay that sends a challenge and shows messages to everybody", () => {
+  const quick = { timing: { signerTimeoutSeconds: 0.2 } };
+  /** Dated nearly two days too early, as may be. */
+  const blurred = () => {
+    const at = unixNow() + ahead - 2 * 86400 + 300;
+    return note(TEST_SECRET_KEYS.bob, [["p", pk]], "sealed", at, 1059);
+  };
+  const open = async () => {
+    const r = await relay();
+    r.servesAnyway = true;
+    return r;
+  };
+  const startWith = (has: boolean) =>
+    world.h.start(settings(quick), { now: options().now, ...(has ? { signer } : {}) } as never);
+
+  it.each([
+    ["comes", false, true],
+    ["goes", true, false],
+    ["stays and says no", true, true],
+  ])("rings for what came while the gateway was stopped and a signer %s", async (how, was, is) => {
+    const r = await open();
+    signer.does = how === "goes" ? "sign" : "refuse";
+    await startWith(was);
+    const p = await me([], [r]);
+    const [before, meanwhile] = [wrap(), blurred()];
+    await waitFor(() => r.openSubs().some((c) => c.subs.length > 0));
+    await waitFor(() => !was || questions("signed") + questions("refused") === 1);
+    r.publish(before);
+    await waitFor(() => told(p).includes(before.id));
+    await world.h.gateway.stop();
+    r.store(meanwhile);
+    ahead = 7200;
+    signer.does = how === "comes" ? "sign" : "refuse";
+    await startWith(is);
+    await waitFor(() => told(p).includes(meanwhile.id));
+    expect(told(p)).toEqual([before.id, meanwhile.id]);
+    expect((await diagnostics(p)).gap).toBeNull();
+  });
+
+  it("tells of a gap if the sign-in was faster than what it shows without one", async () => {
+    const r = await open();
+    await startWith(false);
+    const p = await me([], [r]);
+    await waitFor(() => r.openSubs().some((c) => c.subs.length > 0));
+    await sleep(200);
+    await world.h.gateway.stop();
+    r.store(blurred());
+    ahead = 7200;
+    r.holdReqs = (id) => id === "rp:1";
+    await startWith(true);
+    await becomes(p, r, "dm", "caught-up");
+    expect(r.held).toHaveLength(1);
+    expect((await diagnostics(p)).gap?.from).toBeLessThanOrEqual(unixNow());
+  });
+
+  it("rings for what came while its connection was lost and a signer was paired", async () => {
+    const r = await open();
+    await startWith(false);
+    const p = await me([], [r]);
+    const [before, meanwhile] = [wrap(), blurred()];
+    await waitFor(() => r.openSubs().some((c) => c.subs.length > 0));
+    r.publish(before);
+    await waitFor(() => told(p).includes(before.id));
+    r.refuse = { status: 503 };
+    r.dropConnections();
+    r.store(meanwhile);
+    world.h.gateway.signIns.set(signer);
+    await sleep(300);
+    r.refuse = undefined;
+    await waitFor(() => told(p).includes(meanwhile.id));
+    expect((await diagnostics(p)).gap).toBeNull();
+  });
+
+  it("tells of no gap after days in which the signer said no and nothing was missed", async () => {
+    const r = await open();
+    signer.does = "refuse";
+    const often = { signerTimeoutSeconds: 0.2, probeIntervalSeconds: 0.1 };
+    await start({ timing: often });
+    const p = await me([], [r]);
+    await waitFor(() => questions("refused") === 1);
+    for (let day = 1; day <= 4; day++) {
+      ahead = day * 20 * 3600;
+      const { length } = r.reqs;
+      await waitFor(() => r.reqs.length > length + 3);
+    }
+    r.dropConnections();
+    const message = blurred();
+    r.store(message);
+    // The push service refuses what is signed days ahead, so what counts is that it is on its way.
+    await waitFor(() => /outcome="queued"} 1\n/.test(world.h.gateway.metricsText()));
+    expect((await diagnostics(p)).gap).toBeNull();
+  });
+});
+
+it("a message that a new relay had already, and another one still owes, is told as a gap", async () => {
+  const [owes, old, added] = [await membersOnly(), await relay(), await relay()];
+  added.servesAnyway = true;
+  await start({ timing: { signerTimeoutSeconds: 0.2 } });
+  const p = await me([], [owes]);
+  await becomes(p, owes, "dm", "quiet");
+  const list = async (later: number, ...relays: (typeof owes)[]) =>
+    world.h.bearer(p.token, "POST", `/subscriptions/${p.id}/lists`, {
+      lists: [listOf(sk, relays, unixNow() + later, 10050)],
+    });
+  // Nothing is owed yet: what a new relay has is old.
+  old.store(wrap());
+  await list(5, owes, old);
+  await becomes(p, old, "dm", "caught-up");
+  expect((await diagnostics(p)).gap).toBeNull();
+
+  signer.does = "hold";
+  owes.dropConnections();
+  await waitFor(() => questions("silent") === 1);
+  const message = wrap();
+  owes.store(message);
+  added.store(message);
+  await list(10, owes, old, added);
+  await waitFor(() => questions("silent") === 2);
+  await sleep(100);
+  signer.does = "sign";
+  await test(p);
+  await becomes(p, owes, "dm", "caught-up");
+  await becomes(p, added, "dm", "caught-up");
+  expect(told(p)).not.toContain(message.id);
+  expect((await diagnostics(p)).gap?.from).toBeLessThanOrEqual(unixNow());
+});
+
 describe("a relay that asks too much", () => {
   it("a challenge each minute costs one question", async () => {
     const r = await relay();

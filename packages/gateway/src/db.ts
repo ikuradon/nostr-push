@@ -134,7 +134,8 @@ export interface CheckpointRow {
  * - `priv-b`: when the first privileged REQ was sent (its baseline boundary); fixed. The
  *   authenticated replay of a REQ with no `priv` checkpoint catches up from here.
  *   At an outside relay `priv` is the REQ signed in as the registration's user (GUIDE §1.15), and
- *   `priv-b` since when it is read so.
+ *   `priv-b` since when it is read so. For their messages `priv-u` is how far the relay has shown them
+ *   without that sign-in, also where it asks for one: no coverage, but what it shows so later is new.
  * - `anon-b`: since when the registration wants this outside relay (GUIDE §1.14); fixed. The first
  *   anonymous REQ there catches up from here, and none goes further back.
  */
